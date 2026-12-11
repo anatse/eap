@@ -48,7 +48,9 @@ impl AgentGateway {
             return Ok(None);
         };
         let source: Option<ReviewContextSource> = sqlx::query_as(
-            "SELECT r.id, r.mr_id, r.head_sha, r.base_sha, mr.source_repo_id, mr.source_branch, mr.title, mr.description,
+            "SELECT r.id, r.mr_id, r.head_sha, r.base_sha, mr.source_repo_id, mr.source_branch,
+                    COALESCE(r.mr_snapshot->>'title', mr.title) AS title,
+                    COALESCE(r.mr_snapshot->>'description', mr.description) AS description,
                     r.context_manifest, r.context_blocker
              FROM ai_review_process_task pt
              JOIN ai_review_run r ON r.id = pt.review_run_id

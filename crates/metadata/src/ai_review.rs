@@ -68,6 +68,8 @@ pub enum AiReviewCondition {
 pub struct AiReviewConditionContext<'a> {
     pub task_type: Option<&'a str>,
     pub tag: &'a str,
+    pub tags: &'a [String],
+    pub saved_branches: &'a std::collections::HashMap<Vec<i32>, i32>,
     pub outcomes: &'a std::collections::HashMap<Uuid, String>,
     pub finding_counts: &'a std::collections::HashMap<Uuid, u32>,
 }
@@ -102,7 +104,7 @@ impl AiReviewCondition {
     pub fn matches(&self, context: &AiReviewConditionContext<'_>) -> bool {
         match self {
             Self::TaskType { value } => context.task_type == Some(value.as_str()),
-            Self::Tag { value } => context.tag == value,
+            Self::Tag { value } => context.tag == value || context.tags.contains(value),
             Self::StageOutcome { stage_id, is } => context.outcomes.get(stage_id) == Some(is),
             Self::FindingCount { stage_id, minimum } => context
                 .finding_counts
@@ -329,17 +331,22 @@ impl AiReviewBlock {
                     }
                 }
                 AiReviewBlock::Branch { cases, default } => {
-                    let mut selected = None;
-                    for (index, case) in cases.iter().enumerate() {
-                        if !case.condition.is_ready(context) {
-                            *pending_branch = true;
-                            return;
+                    let selected = if let Some(saved) = context.saved_branches.get(path) {
+                        usize::try_from(*saved).ok()
+                    } else {
+                        let mut selected = None;
+                        for (index, case) in cases.iter().enumerate() {
+                            if !case.condition.is_ready(context) {
+                                *pending_branch = true;
+                                return;
+                            }
+                            if case.condition.matches(context) {
+                                selected = Some(index);
+                                break;
+                            }
                         }
-                        if case.condition.matches(context) {
-                            selected = Some(index);
-                            break;
-                        }
-                    }
+                        selected
+                    };
                     branches.push((path.clone(), selected.map(|index| index as i32)));
                     for (index, case) in cases.iter().enumerate() {
                         if Some(index) != selected {
@@ -465,25 +472,24 @@ impl AiReviewBlock {
                 "review process has too many stages".to_owned(),
             ));
         }
-        fn terminal_stages(block: &AiReviewBlock) -> Vec<Uuid> {
+        fn has_one_terminal_stage(block: &AiReviewBlock) -> bool {
             match block {
-                AiReviewBlock::Stage { id, .. } => vec![*id],
+                AiReviewBlock::Stage { .. } => true,
                 AiReviewBlock::Sequence { blocks } => {
-                    blocks.last().map(terminal_stages).unwrap_or_default()
+                    blocks.last().is_some_and(has_one_terminal_stage)
                 }
                 AiReviewBlock::Parallel { blocks } => {
-                    blocks.iter().flat_map(terminal_stages).collect()
+                    matches!(blocks.as_slice(), [block] if has_one_terminal_stage(block))
                 }
-                AiReviewBlock::Branch { cases, default } => cases
-                    .iter()
-                    .flat_map(|case| terminal_stages(&case.block))
-                    .chain(terminal_stages(default))
-                    .collect(),
+                AiReviewBlock::Branch { cases, default } => {
+                    has_one_terminal_stage(default)
+                        && cases.iter().all(|case| has_one_terminal_stage(&case.block))
+                }
             }
         }
-        if terminal_stages(self).len() != 1 {
+        if !has_one_terminal_stage(self) {
             return Err(Error::InvalidInput(
-                "review process needs one common terminal supervisor stage".to_owned(),
+                "review process needs exactly one terminal supervisor stage per execution".to_owned(),
             ));
         }
         fn validate_conditions(
@@ -1002,8 +1008,9 @@ impl PostgresAiReviewRuleRepository {
             ))
         })?;
         let row: ManualAiReviewRunRow = sqlx::query_as(
-            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true) \
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run, mr_snapshot) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, \
+                 (SELECT jsonb_build_object('title', title, 'description', description, 'task_type', change_intent, 'tags', tags) FROM merge_request WHERE id = $3)) \
              RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(id)
@@ -1095,8 +1102,9 @@ impl PostgresAiReviewRuleRepository {
         .await
         .map_err(|error| Error::Other(format!("failed to advance AI review generation: {error}")))?;
         let row: ManualAiReviewRunRow = sqlx::query_as(
-            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, mr_snapshot) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                 (SELECT jsonb_build_object('title', title, 'description', description, 'task_type', change_intent, 'tags', tags) FROM merge_request WHERE id = $3)) \
              RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(id)
@@ -1200,6 +1208,20 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
 /// Performs the deterministic rule-shape checks before provider admission work.
 pub fn validate_ai_review_rule(config: &AiReviewRuleConfig) -> Result<()> {
     validate(config)
+}
+
+async fn cancel_managed_review_tasks(conn: &mut sqlx::PgConnection, run_ids: &[Uuid]) -> Result<()> {
+    if run_ids.is_empty() {
+        return Ok(());
+    }
+    let task_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT agent_task_id FROM ai_review_process_task WHERE review_run_id = ANY($1)",
+    )
+    .bind(run_ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|error| Error::Other(format!("failed to find cancelled review tasks: {error}")))?;
+    crate::agent_task::cancel_review_tasks(conn, &task_ids).await
 }
 
 #[async_trait]
@@ -1557,8 +1579,9 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             generation,
         } = run;
         let row: Option<(Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+            "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, mr_snapshot) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                 (SELECT jsonb_build_object('title', title, 'description', description, 'task_type', change_intent, 'tags', tags) FROM merge_request WHERE id = $3)) \
              ON CONFLICT (repo_id, mr_id, head_sha, base_sha, generation, selected_tag) WHERE dry_run = false DO NOTHING \
              RETURNING id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
@@ -1719,18 +1742,20 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         mr_id: Uuid,
         keep_head_sha: Option<&str>,
     ) -> Result<u64> {
-        let updated = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let updated: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE ai_review_run SET state = 'cancelled', updated_at = now() \
-             WHERE repo_id = $1 AND mr_id = $2 AND state IN ('queued', 'running') AND ($3::text IS NULL OR head_sha <> $3)",
+             WHERE repo_id = $1 AND mr_id = $2 AND NOT dry_run AND state IN ('queued', 'running') AND ($3::text IS NULL OR head_sha <> $3) RETURNING id",
         )
         .bind(repo_id.as_uuid())
         .bind(mr_id)
         .bind(keep_head_sha)
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(|e| Error::Other(format!("failed to cancel the AI review runs: {e}")))?
-        .rows_affected();
-        Ok(updated)
+        .map_err(|e| Error::Other(format!("failed to cancel the AI review runs: {e}")))?;
+        cancel_managed_review_tasks(&mut tx, &updated).await?;
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        Ok(updated.len() as u64)
     }
 
     async fn cancel_runs_except_identity(
@@ -1742,10 +1767,11 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         generation: i64,
         selected_tag: &str,
     ) -> Result<u64> {
-        let updated = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let updated: Vec<Uuid> = sqlx::query_scalar(
             "UPDATE ai_review_run SET state = 'cancelled', updated_at = now() \
-             WHERE repo_id = $1 AND mr_id = $2 AND state IN ('queued', 'running') \
-               AND NOT (head_sha = $3 AND base_sha = $4 AND generation = $5 AND selected_tag = $6)",
+             WHERE repo_id = $1 AND mr_id = $2 AND NOT dry_run AND state IN ('queued', 'running') \
+               AND NOT (head_sha = $3 AND base_sha = $4 AND generation = $5 AND selected_tag = $6) RETURNING id",
         )
         .bind(repo_id.as_uuid())
         .bind(mr_id)
@@ -1753,11 +1779,12 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .bind(base_sha)
         .bind(generation)
         .bind(selected_tag)
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(|e| Error::Other(format!("failed to cancel superseded AI review runs: {e}")))?
-        .rows_affected();
-        Ok(updated)
+        .map_err(|e| Error::Other(format!("failed to cancel superseded AI review runs: {e}")))?;
+        cancel_managed_review_tasks(&mut tx, &updated).await?;
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        Ok(updated.len() as u64)
     }
 
     async fn set_run_state(
@@ -1766,17 +1793,21 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         expected: Option<AiReviewRunState>,
         next: AiReviewRunState,
     ) -> Result<bool> {
-        let updated = sqlx::query(
-            "UPDATE ai_review_run SET state = $2, updated_at = now() WHERE id = $1 AND ($3::text IS NULL OR state = $3)",
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let updated: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE ai_review_run SET state = $2, updated_at = now() WHERE id = $1 AND ($3::text IS NULL OR state = $3) RETURNING id",
         )
         .bind(id)
         .bind(next.as_str())
         .bind(expected.map(|state| state.as_str()))
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await
-        .map_err(|e| Error::Other(format!("failed to move the AI review run: {e}")))?
-        .rows_affected();
-        Ok(updated == 1)
+        .map_err(|e| Error::Other(format!("failed to move the AI review run: {e}")))?;
+        if matches!(next, AiReviewRunState::Cancelled | AiReviewRunState::Failed) {
+            cancel_managed_review_tasks(&mut tx, &updated).await?;
+        }
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        Ok(!updated.is_empty())
     }
 }
 
@@ -1817,6 +1848,8 @@ mod tests {
         let context = AiReviewConditionContext {
             task_type: None,
             tag: "review",
+            tags: &[],
+            saved_branches: &Default::default(),
             outcomes: &outcomes,
             finding_counts: &finding_counts,
         };
@@ -1871,6 +1904,8 @@ mod tests {
         let context = AiReviewConditionContext {
             task_type: Some("bugfix"),
             tag: "review",
+            tags: &[],
+            saved_branches: &Default::default(),
             outcomes: &outcomes,
             finding_counts: &finding_counts,
         };
@@ -1883,6 +1918,14 @@ mod tests {
         let fallback = tree.selected_stages(&no_intent);
         assert_eq!(fallback.stages[0].1, default_id);
         assert_eq!(fallback.skipped_paths, vec![vec![0, 0]]);
+
+        let saved = std::collections::HashMap::from([(vec![0], 0)]);
+        let resumed = tree.selected_stages(&AiReviewConditionContext {
+            saved_branches: &saved,
+            ..no_intent
+        });
+        assert_eq!(resumed, selected);
+
     }
 
     #[test]
@@ -1918,6 +1961,8 @@ mod tests {
         let pending = tree.selected_stages(&AiReviewConditionContext {
             task_type: None,
             tag: "review",
+            tags: &[],
+            saved_branches: &Default::default(),
             outcomes: &outcomes,
             finding_counts: &finding_counts,
         });
@@ -1929,6 +1974,8 @@ mod tests {
         let ready = tree.selected_stages(&AiReviewConditionContext {
             task_type: None,
             tag: "review",
+            tags: &[],
+            saved_branches: &Default::default(),
             outcomes: &outcomes,
             finding_counts: &finding_counts,
         });
@@ -2050,6 +2097,8 @@ mod tests {
         let selection = parallel.selected_stages(&AiReviewConditionContext {
             task_type: None,
             tag: "review",
+            tags: &[],
+            saved_branches: &Default::default(),
             outcomes: &outcomes,
             finding_counts: &finding_counts,
         });
@@ -2087,6 +2136,8 @@ mod tests {
         let selection = tree.selected_stages(&AiReviewConditionContext {
             task_type: None,
             tag: "review",
+            tags: &[],
+            saved_branches: &Default::default(),
             outcomes: &outcomes,
             finding_counts: &finding_counts,
         });

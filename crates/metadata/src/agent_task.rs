@@ -489,11 +489,53 @@ pub async fn cancel_pending_retries(conn: &mut sqlx::PgConnection, task_ids: &[U
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| Error::Other(e.to_string()))?;
-    // evidence-graph REQ-EVG-003: a run cancelled here is terminal like any other, so it leaves its report too, in this transaction.
+    finish_cancelled_runs(conn, cancelled).await
+}
+
+pub(crate) async fn cancel_review_tasks(
+    conn: &mut sqlx::PgConnection,
+    task_ids: &[Uuid],
+) -> Result<()> {
+    if task_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE agent_task SET status = 'cancelled', blocked_reason = NULL, updated_at = now()
+         WHERE id = ANY($1) AND status IN ('open', 'in_progress', 'blocked')",
+    )
+    .bind(task_ids)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    cancel_pending_retries(conn, task_ids).await?;
+    let cancelled: Vec<CancelledRun> = sqlx::query_as(
+        "UPDATE agent_run SET status = 'cancelled', outcome = 'cancelled', finished_at = now(), updated_at = now()
+         WHERE agent_task_id = ANY($1) AND status IN ('created', 'running', 'waiting_feedback', 'waiting_human', 'waiting_external')
+         RETURNING id, repo_id, subject, repository_change_id, agent_task_id, grant_id",
+    )
+    .bind(task_ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    finish_cancelled_runs(conn, cancelled).await
+}
+
+async fn finish_cancelled_runs(
+    conn: &mut sqlx::PgConnection,
+    cancelled: Vec<CancelledRun>,
+) -> Result<()> {
     for run in &cancelled {
         evidence::record_agent_reported(
             &mut *conn,
-            &evidence::AgentReport { repo_id: RepoId::new(run.repo_id), run_id: run.id, subject: &run.subject, status: "cancelled", outcome: Some("cancelled"), repository_change_id: run.repository_change_id, agent_task_id: run.agent_task_id },
+            &evidence::AgentReport {
+                repo_id: RepoId::new(run.repo_id),
+                run_id: run.id,
+                subject: &run.subject,
+                status: "cancelled",
+                outcome: Some("cancelled"),
+                repository_change_id: run.repository_change_id,
+                agent_task_id: run.agent_task_id,
+            },
         )
         .await?;
     }

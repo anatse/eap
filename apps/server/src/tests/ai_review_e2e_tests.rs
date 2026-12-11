@@ -759,14 +759,11 @@ async fn publish_process_stage(
     }
 }
 
-#[tokio::test]
-async fn a_tagged_managed_process_drains_both_parallel_stages_through_the_supervisors() {
-    let f = fixture(100_000).await;
+async fn prepare_managed_review(f: &Fixture, tag: &str) -> (axum::Router, String, common::Oid) {
     bind_and_invalidate(&f.state, f.org_id, "process-reviewer", metadata::Role::Developer, metadata::Effect::Allow).await;
     let agent = auth::pat::create_agent(&f.pool, "process-reviewer", "process-reviewer", None).await.unwrap();
     let caller = format!("Bearer {}", agent.token);
     let app = build_app(f.state.clone());
-    let tag = "AI Review";
     let business_description = "## Business goals\n\nValidate managed review stages.\n";
     f.state.merge_requests.update_fields_with_tags(
         f.mr, None, Some(business_description), Some(&[tag.to_owned()]),
@@ -780,6 +777,15 @@ async fn a_tagged_managed_process_drains_both_parallel_stages_through_the_superv
         git::Signature { name: "T".into(), email: "t@example.invalid".into() }, "Add review checks",
     ).await.unwrap();
     f.state.git_backend.update_ref(f.repo, "refs/heads/feature", original_head, head.clone()).await.unwrap();
+
+    (app, caller, head)
+}
+
+#[tokio::test]
+async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
+    let f = fixture(100_000).await;
+    let tag = "AI Review";
+    let (app, caller, head) = prepare_managed_review(&f, tag).await;
 
     let profiles = ["dba", "architect", "support", "cybersec", "supervisor"];
     let mut profile_ids = Vec::with_capacity(profiles.len());
@@ -829,4 +835,123 @@ async fn a_tagged_managed_process_drains_both_parallel_stages_through_the_superv
     assert_eq!(f.run_state(run_id).await, AiReviewRunState::Published);
     assert_eq!(f.comments().await, 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 0, "tag-triggered review uses managed process tasks, not direct gateway calls");
+}
+
+#[tokio::test]
+async fn managed_tree_uses_saved_conditions_waits_for_parallel_and_cancels_active_children() {
+    use metadata::{AiReviewBlock, AiReviewBranchCase, AiReviewCondition, AiReviewProcessTaskKind};
+
+    let f = fixture(100_000).await;
+    let tag = "AI Review";
+    let (app, caller, head) = prepare_managed_review(&f, tag).await;
+    sqlx::query("UPDATE merge_request SET change_intent = 'bugfix' WHERE id = $1")
+        .bind(f.mr)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let reviewer = add_process_profile(&f.pool, f.org_id, "tree-reviewer").await;
+    let supervisor = add_process_profile(&f.pool, f.org_id, "tree-supervisor").await;
+    let first = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    let stage = |id| AiReviewBlock::Stage {
+        id,
+        reviewers: metadata::AiReviewProcessStage {
+            profiles: vec![reviewer],
+            mode: AiReviewSequenceMode::Sequential,
+        },
+        supervisor_profile_id: supervisor,
+    };
+    let task_type = || AiReviewCondition::TaskType { value: "bugfix".into() };
+    let outcome = || AiReviewCondition::StageOutcome { stage_id: first, is: "completed".into() };
+    let tree = AiReviewBlock::Sequence {
+        blocks: vec![
+            AiReviewBlock::Parallel {
+                blocks: vec![
+                    stage(first),
+                    AiReviewBlock::Branch {
+                        cases: vec![
+                            AiReviewBranchCase { condition: task_type(), block: stage(Uuid::new_v4()) },
+                            AiReviewBranchCase { condition: task_type(), block: stage(Uuid::new_v4()) },
+                        ],
+                        default: Box::new(stage(Uuid::new_v4())),
+                    },
+                ],
+            },
+            AiReviewBlock::Branch {
+                cases: vec![
+                    AiReviewBranchCase { condition: outcome(), block: stage(terminal) },
+                    AiReviewBranchCase { condition: outcome(), block: stage(Uuid::new_v4()) },
+                ],
+                default: Box::new(stage(Uuid::new_v4())),
+            },
+        ],
+    };
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let process = rules.save_process(metadata::AiReviewProcessConfig {
+        org_id: None, repo_id: Some(f.repo), tag: tag.into(), stages: vec![],
+        tree: Some(tree), supervisor_profile_id: supervisor, updated_by: "test".into(),
+    }).await.unwrap();
+    sqlx::query("UPDATE ai_review_rule SET trigger_mode = 'tags' WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    let generation = rules.observe_selection(metadata::AiReviewSelection {
+        repo_id: f.repo, mr_id: f.mr, trigger_mode: metadata::AiReviewTriggerMode::Tags,
+        selected_tag: Some(tag), process_id: Some(process.id),
+        process_version: Some(process.version), active: true,
+    }).await.unwrap().generation;
+    let run = rules.enqueue_run(metadata::NewAiReviewRun {
+        id: Uuid::new_v4(), repo_id: f.repo, mr_id: f.mr, head_sha: head.as_str(),
+        base_sha: &f.base, selected_tag: tag, process_id: Some(process.id),
+        process_version: Some(process.version), generation,
+    }).await.unwrap().unwrap();
+
+    sqlx::query("UPDATE merge_request SET change_intent = 'feature' WHERE id = $1")
+        .bind(f.mr).execute(&f.pool).await.unwrap();
+    let process_tasks = PostgresAiReviewProcessTaskRepository::new(f.pool.clone());
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    assert_eq!(process_tasks.list_stage(run.id, 0).await.unwrap().len(), 1);
+    assert_eq!(process_tasks.list_stage(run.id, 1).await.unwrap().len(), 1);
+    assert!(process_tasks.list_stage(run.id, 4).await.unwrap().is_empty());
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    let choices: Vec<(Vec<i32>, String, Option<i32>)> = sqlx::query_as(
+        "SELECT block_path, status, selected_case FROM ai_review_block_task
+         WHERE run_id = $1 AND block_path IN (ARRAY[0,1], ARRAY[0,1,1], ARRAY[0,1,2])
+         ORDER BY block_path",
+    ).bind(run.id).fetch_all(&f.pool).await.unwrap();
+    assert_eq!(choices, vec![
+        (vec![0, 1], "running".into(), Some(0)),
+        (vec![0, 1, 1], "skipped".into(), None),
+        (vec![0, 1, 2], "skipped".into(), None),
+    ]);
+
+    publish_process_stage(&f, &app, &caller, run.id, 0, AiReviewProcessTaskKind::Reviewer, 1, FINDINGS).await;
+    f.drain().await;
+    publish_process_stage(&f, &app, &caller, run.id, 0, AiReviewProcessTaskKind::Supervisor, 1, FINDINGS).await;
+    f.drain().await;
+    assert!(process_tasks.list_stage(run.id, 4).await.unwrap().is_empty());
+    publish_process_stage(&f, &app, &caller, run.id, 1, AiReviewProcessTaskKind::Reviewer, 1, FINDINGS).await;
+    f.drain().await;
+    publish_process_stage(&f, &app, &caller, run.id, 1, AiReviewProcessTaskKind::Supervisor, 1, FINDINGS).await;
+    f.drain().await;
+    f.drain().await;
+    let tasks = process_tasks.list_stage(run.id, 4).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].stage_id, Some(terminal));
+    assert!(process_tasks.list_stage(run.id, 5).await.unwrap().is_empty());
+    let task_id = tasks[0].agent_task_id;
+    let trace = f.state.spec.ensure_operations_change(f.repo).await.unwrap();
+    let created = mcp_as(&app, &caller, "create_agent_run", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "harness": "review-test",
+        "agent_task_id": task_id, "repository_change_id": trace.id,
+    })).await;
+    let child: Uuid = serde_json::from_value(created["result"]["structuredContent"]["id"].clone())
+        .unwrap_or_else(|error| panic!("{error}: {created}"));
+
+    let next_base = head.as_str();
+    assert_eq!(rules.cancel_runs_except_identity(
+        f.repo, f.mr, head.as_str(), next_base, generation, tag,
+    ).await.unwrap(), 1);
+    assert_eq!(f.run_state(run.id).await, AiReviewRunState::Cancelled);
+    assert_eq!(f.state.agent_tasks.get(task_id).await.unwrap().status, metadata::AgentTaskStatus::Cancelled);
+    assert_eq!(f.state.agent_runs.get(child).await.unwrap().status, metadata::AgentRunStatus::Cancelled);
+    assert_eq!(f.comments().await, 0);
 }
