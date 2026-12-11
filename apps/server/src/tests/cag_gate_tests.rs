@@ -1799,3 +1799,63 @@ async fn authorization_plus_exact_sha_acceptance_passes_the_ordinary_gate() {
     let blockers = f.blockers().await;
     assert!(blockers.is_empty(), "authorization + exact-SHA evidence must pass the ordinary gate: {blockers:?}");
 }
+
+/// Follow-up (owner finding 2026-12-11, REQ-SDEL-002): the two no-delta cases must be
+/// distinguished in an ACCEPTED baseline — a file explicitly declaring "Normative
+/// delta: none" is a legitimate no-delta correction and must not permanently block
+/// every amendment of that change, while an unrecognized zero-row file stays
+/// fail-closed. The same stub in a CANDIDATE tree stays fail-closed either way
+/// (design D8, REQ-CAG-007).
+#[tokio::test]
+async fn accepted_no_delta_stubs_are_distinguished_from_unrecognized_baselines() {
+    let f = correction_fixture(FixProv::CurrentMr, true).await;
+
+    // Declared-none stub in the accepted baseline: tolerated, obligations still held.
+    let tree = f.state.git_backend.write_tree_with_files(
+        f.repo_id, f.seed_sha.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{}/specs/stub-cap/spec.md", f.slug),
+            mode: git::FileMode::Regular,
+            content: b"# stub-cap Specification\n\n> Normative delta: none.\n".to_vec(),
+        }],
+    ).await.unwrap();
+    let seed_with_stub = f.state.git_backend.create_commit(
+        f.repo_id, tree, std::slice::from_ref(&f.seed_sha),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "accepted declared-none stub",
+    ).await.unwrap();
+    let seed_with_stub = common::Oid::new(seed_with_stub.to_string()).unwrap();
+    sqlx::query("UPDATE spec_change SET created_from_sha = $2 WHERE id = $1")
+        .bind(f.spec_change_id).bind(seed_with_stub.to_string())
+        .execute(&f.pool).await.unwrap();
+    let held = f.blockers().await;
+    assert!(
+        !held.iter().any(|b| b.contains("carries no recognizable delta") || b.contains("declares no normative-delta exemption")),
+        "a declared-none stub must not block amendments: {held:?}"
+    );
+    assert!(f.removed_blocker(&held).is_some(), "real obligations must still be held: {held:?}");
+
+    // Unrecognized zero-row prose in the accepted baseline: fail-closed.
+    let tree = f.state.git_backend.write_tree_with_files(
+        f.repo_id, f.seed_sha.clone(),
+        &[git::FileOp::Write {
+            path: format!("openspec/changes/{}/specs/stub-cap/spec.md", f.slug),
+            mode: git::FileMode::Regular,
+            content: b"# stub-cap Specification\n\nSome prose without any declaration.\n".to_vec(),
+        }],
+    ).await.unwrap();
+    let seed_unrecognized = f.state.git_backend.create_commit(
+        f.repo_id, tree, std::slice::from_ref(&f.seed_sha),
+        git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+        "accepted unrecognized prose",
+    ).await.unwrap();
+    let seed_unrecognized = common::Oid::new(seed_unrecognized.to_string()).unwrap();
+    sqlx::query("UPDATE spec_change SET created_from_sha = $2 WHERE id = $1")
+        .bind(f.spec_change_id).bind(seed_unrecognized.to_string())
+        .execute(&f.pool).await.unwrap();
+    let blocked = f.blockers().await;
+    assert!(
+        blocked.iter().any(|b| b.contains("declares no normative-delta exemption")),
+        "an unrecognized zero-row accepted file must fail closed: {blocked:?}"
+    );
+}

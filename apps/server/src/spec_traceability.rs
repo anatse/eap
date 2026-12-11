@@ -452,7 +452,7 @@ pub async fn required_scenario_blockers(
         // Read the candidate deltas for this slug from the tree at the pinned head. Any
         // read/parse failure is an explicit blocker: the gate never falls back to the
         // DB projection (that fallback is exactly what it exists to remove).
-        let deltas = match read_change_deltas(git_backend, repo_id, sha, &slug).await {
+        let deltas = match read_change_deltas(git_backend, repo_id, sha, &slug, BaselineMode::Strict).await {
             Ok(deltas) => deltas,
             Err(message) => {
                 blockers.push(message);
@@ -515,7 +515,7 @@ pub async fn required_scenario_blockers(
                 continue;
             };
             match Oid::new(created_from.to_string()) {
-                    Ok(accepted_oid) => match read_change_deltas(git_backend, repo_id, &accepted_oid, &slug).await {
+                    Ok(accepted_oid) => match read_change_deltas(git_backend, repo_id, &accepted_oid, &slug, BaselineMode::Accepted).await {
                         Ok(accepted_deltas) => {
                             for delta in accepted_deltas.iter().filter(|delta| delta.operation != spec::ChangeOperation::Removed) {
                                 collect_required_scenarios(&delta.requirement_key, &delta.text, &mut obligations);
@@ -811,11 +811,34 @@ async fn candidate_change_slugs(
     Ok(slugs)
 }
 
+/// How strict `read_change_deltas` is about a delta file that parses to zero
+/// requirement rows (CAG correction follow-up, REQ-SDEL-002 alignment):
+/// - `Strict` (candidate trees, design D8): zero rows is an explicit blocker — a
+///   mutated candidate whose delta says nothing must never silently pass. A candidate
+///   placeholder is never accepted, marker or not.
+/// - `Accepted` (immutable accepted baselines): a zero-row file is tolerated ONLY when
+///   it explicitly declares the absence of a normative delta (`Normative delta: none`
+///   — the file the proposal validator forces onto no-delta implementation
+///   corrections). Prose WITHOUT the declaration is an unrecognized normative delta:
+///   fail-closed. Read/parse errors stay fail-closed in both modes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaselineMode {
+    Strict,
+    Accepted,
+}
+
+/// The explicit marker distinguishing a declared no-normative-delta file (REQ-SDEL-002)
+/// from an unrecognized one. The proposal validator forces exactly this file into every
+/// no-delta implementation correction today (known REQ-SDEL-002 gap, recorded
+/// separately — the validator fix belongs to the remaining SDEL work).
+const NO_NORMATIVE_DELTA_MARKER: &str = "Normative delta: none";
+
 async fn read_change_deltas(
     git_backend: &dyn GitBackend,
     repo_id: RepoId,
     oid: &Oid,
     slug: &str,
+    mode: BaselineMode,
 ) -> std::result::Result<Vec<spec::ChangeDelta>, String> {
     let specs_dir = format!("{CHANGES_DIR}/{slug}/specs");
     let entries = git_backend
@@ -845,9 +868,21 @@ async fn read_change_deltas(
         // unparseable for gating purposes — silently treating it as "no obligations" would
         // be exactly the fallback this gate exists to remove.
         if rows.is_empty() {
-            return Err(format!(
-                "candidate delta {path:?} carries no recognizable delta at pinned head {oid} (fail-closed)"
-            ));
+            match mode {
+                BaselineMode::Strict => {
+                    return Err(format!(
+                        "candidate delta {path:?} carries no recognizable delta at pinned head {oid} (fail-closed)"
+                    ));
+                }
+                BaselineMode::Accepted => {
+                    if content.contains(NO_NORMATIVE_DELTA_MARKER) {
+                        continue;
+                    }
+                    return Err(format!(
+                        "accepted delta {path:?} parses to no requirements and declares no normative-delta exemption (fail-closed, REQ-CAG-007)"
+                    ));
+                }
+            }
         }
         deltas.extend(rows);
     }
