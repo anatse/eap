@@ -10,12 +10,12 @@
 
 #### Scenario: Обязательство фикстуры держится без авторизации
 <!-- acceptance: required -->
-<!-- verify: context=cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->
+<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->
 - **WHEN** candidate сохраняет сценарий фикстуры обязательным без evidence
 - **THEN** merge заблокирован до исполнения verify
 
 #### Scenario: Обязательство фикстуры остаётся обязательным на amendment
 <!-- acceptance: required -->
-<!-- verify: context=cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->
+<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->
 - **WHEN** amendment-MR оставляет этот сценарий обязательным
 - **THEN** merge требует доверенное acceptance evidence на точном head SHA amendment-MR
