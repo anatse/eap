@@ -296,16 +296,23 @@ pub async fn required_scenario_blockers(
 ) -> Result<Vec<String>> {
     // Which changes this MR carries: the provenance join stays the *identity* source
     // (slug + spec_change), while the *content* always comes from the candidate tree.
+    // CAG correction (owner decision 2026-12-11, design D1): a replacement MR — the same
+    // branch re-opened as a new merge request — keeps the commits' own provenance rows,
+    // whose `merge_request_id` still names the *previous* MR. Joining by the head commit's
+    // own provenance (`propose_file_change` records it) keeps the binding alive; an
+    // ambiguous slug→change resolution stays fail-closed below. Historical provenance
+    // rows are read, never rewritten.
     let slugs: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(
         "SELECT DISTINCT sc.slug, sc.id, sc.created_from_sha \
          FROM agent_provenance ap \
          JOIN repository_change rc ON rc.id = ap.repository_change_id \
          JOIN spec_change sc ON sc.id = rc.spec_change_id \
-         WHERE ap.merge_request_id = $1 AND rc.repo_id = $2 \
+         WHERE rc.repo_id = $2 AND (ap.merge_request_id = $1 OR ap.commit_sha = $3) \
          ORDER BY sc.slug",
     )
     .bind(mr_id)
     .bind(repo_id.as_uuid())
+    .bind(sha.as_str())
     .fetch_all(db_pool)
     .await
     .map_err(|e| {
@@ -398,6 +405,46 @@ pub async fn required_scenario_blockers(
             ));
         }
     }
+
+    // CAG correction (design D2): neither leg of the identity join resolved anything,
+    // yet the candidate tree carries the change dir of a slug this repository's System
+    // registers. A silent pass here would let an accepted delta change without any
+    // traceability — fail closed instead (REQ-CAG-007).
+    if slugs.is_empty() {
+        match candidate_change_slugs(git_backend, repo_id, sha).await {
+            Ok(candidate_slugs) if !candidate_slugs.is_empty() => {
+                let registered: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT sc.slug, count(DISTINCT sc.id) \
+                     FROM spec_change sc \
+                     JOIN spec_source ss ON ss.system_id = sc.system_id \
+                     WHERE ss.repo_id = $1 AND sc.slug = ANY($2) \
+                     GROUP BY sc.slug",
+                )
+                .bind(repo_id.as_uuid())
+                .bind(&candidate_slugs)
+                .fetch_all(db_pool)
+                .await
+                .map_err(|e| {
+                    common::Error::Other(format!(
+                        "failed to resolve candidate change slugs for repo {repo_id}: {e}"
+                    ))
+                })?;
+                for (slug, changes) in registered {
+                    if changes > 1 {
+                        blockers.push(format!(
+                            "change {slug:?} resolves to {changes} different spec changes for this repository — ambiguous traceability (fail-closed)"
+                        ));
+                    } else {
+                        blockers.push(format!(
+                            "candidate carries change {slug:?} but no provenance resolves it to this merge request (neither the MR's own provenance nor its head commit's) — no traceability (fail-closed, REQ-CAG-002/007)"
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(message) => blockers.push(message),
+        }
+    }
     for (slug, spec_change_id, created_from_sha) in slugs {
         if ambiguous_slugs.contains(&slug) {
             continue;
@@ -405,7 +452,7 @@ pub async fn required_scenario_blockers(
         // Read the candidate deltas for this slug from the tree at the pinned head. Any
         // read/parse failure is an explicit blocker: the gate never falls back to the
         // DB projection (that fallback is exactly what it exists to remove).
-        let deltas = match read_change_deltas(git_backend, repo_id, sha, &slug).await {
+        let deltas = match read_change_deltas(git_backend, repo_id, sha, &slug, BaselineMode::Strict).await {
             Ok(deltas) => deltas,
             Err(message) => {
                 blockers.push(message);
@@ -468,7 +515,7 @@ pub async fn required_scenario_blockers(
                 continue;
             };
             match Oid::new(created_from.to_string()) {
-                    Ok(accepted_oid) => match read_change_deltas(git_backend, repo_id, &accepted_oid, &slug).await {
+                    Ok(accepted_oid) => match read_change_deltas(git_backend, repo_id, &accepted_oid, &slug, BaselineMode::Accepted).await {
                         Ok(accepted_deltas) => {
                             for delta in accepted_deltas.iter().filter(|delta| delta.operation != spec::ChangeOperation::Removed) {
                                 collect_required_scenarios(&delta.requirement_key, &delta.text, &mut obligations);
@@ -481,6 +528,30 @@ pub async fn required_scenario_blockers(
                     )),
                 }
         } else {
+            // CAG correction (design D3, owner decision 2026-12-11): a missing snapshot is
+            // NOT sufficient to classify the change as genuinely new. If its change dir
+            // already exists at the *pinned* target base, the change was accepted (its
+            // seed merge landed); the immutable accepted snapshot is simply missing, and
+            // the gate must not invent a baseline from a mutable branch — fail closed and
+            // name the штатное recovery action (REQ-CAG-002/007).
+            match git_backend
+                .list_tree(repo_id, target_base_sha.clone(), &format!("{CHANGES_DIR}/{slug}/specs"))
+                .await
+            {
+                Ok(Some(entries)) if !entries.is_empty() => {
+                    blockers.push(format!(
+                        "change {slug:?} is already accepted (its change dir exists at the pinned target base) but has no accepted snapshot in this repository (fail-closed, REQ-CAG-002/007); recover the baseline via create_spec_change_snapshot against the accepted seed merge before merging"
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    blockers.push(format!(
+                        "accepted-baseline detection for change {slug:?} failed at pinned target base (fail-closed): {error}"
+                    ));
+                    continue;
+                }
+            }
             // New change: the accepted projection at the pinned target base is the baseline
             // for every requirement the candidate MODIFIES or REMOVES.
             let touched: std::collections::BTreeMap<&str, Vec<&str>> = deltas
@@ -708,11 +779,66 @@ pub async fn required_scenario_blockers(
 /// Reads and parses every delta file under `openspec/changes/<slug>/specs/` at `oid`.
 /// `Err` carries a fail-closed blocker message; the gate never falls back to the DB
 /// projection on a read or parse failure.
+/// CAG correction (design D2): the change slugs whose `specs/` dir the candidate tree
+/// carries, so an untraceable modification of a registered change can be named in a
+/// fail-closed blocker instead of silently passing. A read failure is an error the
+/// caller turns into a blocker — never an empty list.
+async fn candidate_change_slugs(
+    git_backend: &dyn GitBackend,
+    repo_id: RepoId,
+    sha: &Oid,
+) -> std::result::Result<Vec<String>, String> {
+    let entries = git_backend
+        .list_tree(repo_id, sha.clone(), CHANGES_DIR)
+        .await
+        .map_err(|error| {
+            format!("candidate tree {CHANGES_DIR:?} unreadable at pinned head {sha} (fail-closed): {error}")
+        })?
+        .unwrap_or_default();
+    let mut slugs = Vec::new();
+    for entry in entries.iter().filter(|entry| entry.is_dir) {
+        let specs_dir = format!("{CHANGES_DIR}/{}/specs", entry.name);
+        match git_backend.list_tree(repo_id, sha.clone(), &specs_dir).await {
+            Ok(Some(spec_entries)) if !spec_entries.is_empty() => slugs.push(entry.name.clone()),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "candidate tree {specs_dir:?} unreadable at pinned head {sha} (fail-closed): {error}"
+                ));
+            }
+        }
+    }
+    Ok(slugs)
+}
+
+/// How strict `read_change_deltas` is about a delta file that parses to zero
+/// requirement rows (CAG correction follow-up, REQ-SDEL-002 alignment):
+/// - `Strict` (candidate trees, design D8): zero rows is an explicit blocker — a
+///   mutated candidate whose delta says nothing must never silently pass. A candidate
+///   placeholder is never accepted, marker or not.
+/// - `Accepted` (immutable accepted baselines): a zero-row file is tolerated ONLY when
+///   it explicitly declares the absence of a normative delta (`Normative delta: none`
+///   — the file the proposal validator forces onto no-delta implementation
+///   corrections). Prose WITHOUT the declaration is an unrecognized normative delta:
+///   fail-closed. Read/parse errors stay fail-closed in both modes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaselineMode {
+    Strict,
+    Accepted,
+}
+
+/// The explicit marker distinguishing a declared no-normative-delta file (REQ-SDEL-002)
+/// from an unrecognized one. The proposal validator forces exactly this file into every
+/// no-delta implementation correction today (known REQ-SDEL-002 gap, recorded
+/// separately — the validator fix belongs to the remaining SDEL work).
+const NO_NORMATIVE_DELTA_MARKER: &str = "Normative delta: none";
+
 async fn read_change_deltas(
     git_backend: &dyn GitBackend,
     repo_id: RepoId,
     oid: &Oid,
     slug: &str,
+    mode: BaselineMode,
 ) -> std::result::Result<Vec<spec::ChangeDelta>, String> {
     let specs_dir = format!("{CHANGES_DIR}/{slug}/specs");
     let entries = git_backend
@@ -742,9 +868,21 @@ async fn read_change_deltas(
         // unparseable for gating purposes — silently treating it as "no obligations" would
         // be exactly the fallback this gate exists to remove.
         if rows.is_empty() {
-            return Err(format!(
-                "candidate delta {path:?} carries no recognizable delta at pinned head {oid} (fail-closed)"
-            ));
+            match mode {
+                BaselineMode::Strict => {
+                    return Err(format!(
+                        "candidate delta {path:?} carries no recognizable delta at pinned head {oid} (fail-closed)"
+                    ));
+                }
+                BaselineMode::Accepted => {
+                    if content.contains(NO_NORMATIVE_DELTA_MARKER) {
+                        continue;
+                    }
+                    return Err(format!(
+                        "accepted delta {path:?} parses to no requirements and declares no normative-delta exemption (fail-closed, REQ-CAG-007)"
+                    ));
+                }
+            }
         }
         deltas.extend(rows);
     }
