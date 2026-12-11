@@ -2148,6 +2148,18 @@ export async function saveOrgAiReviewProcess(orgId: string, process: AiReviewPro
   return (await res.json()) as AiReviewProcess;
 }
 
+export type AiReviewLanguage = "en" | "ru";
+
+export async function getOrgAiReviewLanguage(orgId: string): Promise<AiReviewLanguage> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ai-review-language`), "GET organization AI review language");
+  return ((await res.json()) as { language: AiReviewLanguage }).language;
+}
+
+export async function saveOrgAiReviewLanguage(orgId: string, language: AiReviewLanguage): Promise<AiReviewLanguage> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/ai-review-language`, "PUT", { language }), "PUT organization AI review language");
+  return ((await res.json()) as { language: AiReviewLanguage }).language;
+}
+
 export interface AiReviewDataPolicy {
   configured: boolean;
   provider_ids: string[];
@@ -2190,6 +2202,40 @@ export async function saveRepoAiReviewProcess(repoId: string, process: AiReviewP
   const res = await apiMutate(`/repos/${repoId}/ai-review-processes`, "PUT", process);
   await expectOk(res, "PUT repository AI review process");
   return (await res.json()) as AiReviewProcess;
+}
+
+export interface MrAiReviewProcess {
+  run_id: string;
+  state: string;
+  tag: string;
+  process_version: number;
+  tree: AiReviewBlock;
+  blocks: { path: number[]; status: string; selected_case: number | null }[];
+  attempts: {
+    stage: number;
+    stage_id: string | null;
+    kind: "reviewer" | "supervisor";
+    profile_id: string;
+    profile: string;
+    task_status: string;
+    run_id: string | null;
+    run_status: string | null;
+    started_at: string | null;
+    finished_at: string | null;
+    cost_micros: number | null;
+  }[];
+}
+
+export async function getMrAiReviewProcess(repoId: string, mrId: string): Promise<MrAiReviewProcess | null> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/ai-review-runs`), "GET MR AI review process");
+  return (await res.json()) as MrAiReviewProcess | null;
+}
+
+export async function retryMrAiReviewStage(repoId: string, mrId: string, runId: string, stageId: string, idempotencyKey: string): Promise<void> {
+  await expectOk(await apiMutate(
+    `/repos/${repoId}/merge-requests/${mrId}/ai-review-stage-retries`,
+    "POST", { run_id: runId, stage_id: stageId }, { "Idempotency-Key": idempotencyKey },
+  ), "POST retry AI review stage");
 }
 
 export interface AiReviewDryRun {

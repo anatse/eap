@@ -139,14 +139,13 @@ impl AiReviewBlock {
         ) -> bool {
             match block {
                 AiReviewBlock::Stage { .. } => {
-                    if statuses
-                        .get(path)
-                        .is_some_and(|status| status == "done" || status == "skipped")
-                    {
-                        true
-                    } else {
-                        ready.push(path.clone());
-                        false
+                    match statuses.get(path).map(String::as_str) {
+                        Some("done" | "skipped") => true,
+                        Some("failed") => false,
+                        _ => {
+                            ready.push(path.clone());
+                            false
+                        }
                     }
                 }
                 AiReviewBlock::Sequence { blocks } => {
@@ -231,6 +230,27 @@ impl AiReviewBlock {
         let mut paths = Vec::new();
         walk(self, &mut Vec::new(), &mut paths);
         paths
+    }
+
+    pub fn stage_path(&self, stage_id: Uuid) -> Option<Vec<i32>> {
+        fn find(block: &AiReviewBlock, id: Uuid, path: &mut Vec<i32>) -> bool {
+            let children: Vec<&AiReviewBlock> = match block {
+                AiReviewBlock::Stage { id: candidate, .. } => return *candidate == id,
+                AiReviewBlock::Parallel { blocks } | AiReviewBlock::Sequence { blocks } => blocks.iter().collect(),
+                AiReviewBlock::Branch { cases, default } => cases.iter().map(|case| &case.block)
+                    .chain(std::iter::once(default.as_ref())).collect(),
+            };
+            for (index, child) in children.into_iter().enumerate() {
+                path.push(index as i32);
+                if find(child, id, path) {
+                    return true;
+                }
+                path.pop();
+            }
+            false
+        }
+        let mut path = Vec::new();
+        find(self, stage_id, &mut path).then_some(path)
     }
 
     pub fn stages(&self) -> Vec<AiReviewProcessStage> {
@@ -1001,6 +1021,94 @@ impl PostgresAiReviewRuleRepository {
         run_from_manual_row(row)
     }
 
+    pub async fn retry_stage(
+        &self,
+        run: &AiReviewRun,
+        stage_id: Uuid,
+        requested_by: &str,
+        key: &str,
+    ) -> Result<()> {
+        if key.trim().is_empty() || key.len() > 191 {
+            return Err(Error::InvalidInput("Idempotency-Key must contain 1 to 191 characters".to_owned()));
+        }
+        let process = match (run.process_id, run.process_version) {
+            (Some(id), Some(version)) => self.get_process_version(id, version).await?,
+            _ => None,
+        }.ok_or_else(|| Error::NotFound("the run has no pinned managed review process".to_owned()))?;
+        let path = process.tree.stage_path(stage_id)
+            .ok_or_else(|| Error::NotFound(format!("review stage {stage_id}")))?;
+        let stage = process.tree.stage_ids().iter().position(|id| *id == stage_id)
+            .and_then(|index| i16::try_from(index).ok())
+            .ok_or_else(|| Error::InvalidInput("invalid review stage identity".to_owned()))?;
+
+        let mut tx = self.pool.begin().await.map_err(review_retry_error)?;
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM ai_review_run WHERE id = $1 AND NOT dry_run FOR UPDATE",
+        ).bind(run.id).fetch_optional(&mut *tx).await.map_err(review_retry_error)?
+            .ok_or_else(|| Error::NotFound(format!("review run {}", run.id)))?;
+        let repeated: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM ai_review_stage_retry
+             WHERE run_id = $1 AND block_path = $2 AND idempotency_key = $3)",
+        ).bind(run.id).bind(&path).bind(key).fetch_one(&mut *tx).await.map_err(review_retry_error)?;
+        if repeated {
+            return Ok(());
+        }
+        if state != "failed" {
+            return Err(Error::Conflict("the review run is not failed".to_owned()));
+        }
+        let block_changed = sqlx::query(
+            "UPDATE ai_review_block_task SET status = 'pending', updated_at = now()
+             WHERE run_id = $1 AND block_path = $2 AND status = 'failed'",
+        ).bind(run.id).bind(&path).execute(&mut *tx).await.map_err(review_retry_error)?.rows_affected();
+        if block_changed != 1 {
+            return Err(Error::Conflict("the selected stage is not failed".to_owned()));
+        }
+        let latest_and_current: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM ai_review_generation generation
+                JOIN merge_request mr ON mr.id = generation.mr_id
+                JOIN ai_review_rule rule ON rule.repo_id = generation.repo_id
+                WHERE generation.repo_id = $1 AND generation.mr_id = $2
+                  AND generation.generation = $3 AND generation.marker_present
+                  AND generation.selected_tag = $4 AND rule.enabled AND rule.trigger_mode = 'tags'
+                  AND mr.status = 'open' AND NOT mr.is_draft AND $4 = ANY(mr.tags)
+                  AND $5 = (SELECT id FROM ai_review_run WHERE repo_id = $1 AND mr_id = $2 AND NOT dry_run
+                            ORDER BY created_at DESC, id DESC LIMIT 1)
+                FOR SHARE OF generation, mr, rule
+            )",
+        ).bind(run.repo_id.as_uuid()).bind(run.mr_id).bind(run.generation).bind(&run.selected_tag).bind(run.id)
+            .fetch_one(&mut *tx).await.map_err(review_retry_error)?;
+        if !latest_and_current {
+            return Err(Error::Conflict("the review snapshot has been superseded".to_owned()));
+        }
+        let tasks: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT binding.agent_task_id FROM ai_review_process_task binding
+             JOIN agent_task task ON task.id = binding.agent_task_id
+             WHERE binding.review_run_id = $1 AND binding.stage = $2 AND task.status = 'cancelled'",
+        ).bind(run.id).bind(stage).fetch_all(&mut *tx).await.map_err(review_retry_error)?;
+        sqlx::query(
+            "UPDATE managed_job_intent intent
+             SET state = 'blocked', last_error = 'the review attempted the stage again',
+                 lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+             FROM agent_run run
+             WHERE intent.task_id = ANY($1) AND intent.run_id = run.id
+               AND intent.state IN ('run_created', 'job_created')
+               AND run.status IN ('completed', 'failed', 'cancelled', 'timed_out')",
+        ).bind(&tasks).execute(&mut *tx).await.map_err(review_retry_error)?;
+        for task_id in &tasks {
+            crate::agent_task::reopen_cancelled_task(&mut tx, *task_id).await?;
+        }
+        sqlx::query(
+            "UPDATE ai_review_process_task SET result_body = NULL, completed_at = NULL WHERE agent_task_id = ANY($1)",
+        ).bind(&tasks).execute(&mut *tx).await.map_err(review_retry_error)?;
+        sqlx::query(
+            "INSERT INTO ai_review_stage_retry (run_id, block_path, idempotency_key, requested_by) VALUES ($1, $2, $3, $4)",
+        ).bind(run.id).bind(&path).bind(key).bind(requested_by).execute(&mut *tx).await.map_err(review_retry_error)?;
+        sqlx::query("UPDATE ai_review_run SET state = 'queued', updated_at = now() WHERE id = $1")
+            .bind(run.id).execute(&mut *tx).await.map_err(review_retry_error)?;
+        tx.commit().await.map_err(review_retry_error)
+    }
+
     pub async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun> {
         let ManualAiReviewRerun {
             id,
@@ -1077,7 +1185,9 @@ impl PostgresAiReviewRuleRepository {
         let row: ManualAiReviewRunRow = sqlx::query_as(
             "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run, mr_snapshot) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, \
-                 (SELECT jsonb_build_object('title', title, 'description', description, 'task_type', change_intent, 'tags', tags) FROM merge_request WHERE id = $3)) \
+                 (SELECT jsonb_build_object('title', mr.title, 'description', mr.description, 'task_type', mr.change_intent, 'tags', mr.tags, 'language', COALESCE(org.ai_review_language, 'en')) \
+                  FROM merge_request mr JOIN repository repo ON repo.id = mr.target_repo_id \
+                  LEFT JOIN organization org ON org.id = repo.org_id WHERE mr.id = $3)) \
              RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(id)
@@ -1171,7 +1281,9 @@ impl PostgresAiReviewRuleRepository {
         let row: ManualAiReviewRunRow = sqlx::query_as(
             "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, mr_snapshot) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
-                 (SELECT jsonb_build_object('title', title, 'description', description, 'task_type', change_intent, 'tags', tags) FROM merge_request WHERE id = $3)) \
+                 (SELECT jsonb_build_object('title', mr.title, 'description', mr.description, 'task_type', mr.change_intent, 'tags', mr.tags, 'language', COALESCE(org.ai_review_language, 'en')) \
+                  FROM merge_request mr JOIN repository repo ON repo.id = mr.target_repo_id \
+                  LEFT JOIN organization org ON org.id = repo.org_id WHERE mr.id = $3)) \
              RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
         .bind(id)
@@ -1275,6 +1387,10 @@ fn validate(config: &AiReviewRuleConfig) -> Result<()> {
 /// Performs the deterministic rule-shape checks before provider admission work.
 pub fn validate_ai_review_rule(config: &AiReviewRuleConfig) -> Result<()> {
     validate(config)
+}
+
+fn review_retry_error(error: sqlx::Error) -> Error {
+    Error::Other(format!("failed to retry AI review stage: {error}"))
 }
 
 async fn cancel_managed_review_tasks(conn: &mut sqlx::PgConnection, run_ids: &[Uuid]) -> Result<()> {
@@ -1648,7 +1764,9 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         let row: Option<(Uuid, Uuid, String, String, String, Option<Uuid>, Option<i32>, i16, i64, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "INSERT INTO ai_review_run (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, mr_snapshot) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
-                 (SELECT jsonb_build_object('title', title, 'description', description, 'task_type', change_intent, 'tags', tags) FROM merge_request WHERE id = $3)) \
+                 (SELECT jsonb_build_object('title', mr.title, 'description', mr.description, 'task_type', mr.change_intent, 'tags', mr.tags, 'language', COALESCE(org.ai_review_language, 'en')) \
+                  FROM merge_request mr JOIN repository repo ON repo.id = mr.target_repo_id \
+                  LEFT JOIN organization org ON org.id = repo.org_id WHERE mr.id = $3)) \
              ON CONFLICT (repo_id, mr_id, head_sha, base_sha, generation, selected_tag) WHERE dry_run = false DO NOTHING \
              RETURNING id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
         )
@@ -1870,6 +1988,12 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to move the AI review run: {e}")))?;
+        if next == AiReviewRunState::Failed && !updated.is_empty() {
+            sqlx::query("UPDATE ai_review_block_task SET status = 'failed', updated_at = now()
+                         WHERE run_id = ANY($1) AND status = 'running'")
+                .bind(&updated).execute(&mut *tx).await
+                .map_err(|error| Error::Other(format!("failed to mark stopped review blocks: {error}")))?;
+        }
         if matches!(next, AiReviewRunState::Cancelled | AiReviewRunState::Failed) {
             cancel_managed_review_tasks(&mut tx, &updated).await?;
         }

@@ -811,6 +811,46 @@ pub struct AiReviewDataPolicyRequest {
     pub allowed_regions: Vec<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct AiReviewLanguageSetting {
+    language: metadata::AiReviewLanguage,
+}
+
+pub async fn get_org_ai_review_language(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(response) = authorize_org(&state, &headers, id, Action::Read).await {
+        return response;
+    }
+    match sqlx::query_scalar::<_, String>("SELECT ai_review_language FROM organization WHERE id = $1")
+        .bind(id).fetch_optional(&state.db_pool).await
+    {
+        Ok(Some(language)) => Json(serde_json::json!({ "language": language })).into_response(),
+        Ok(None) => error_response(Error::NotFound(format!("organization {id}"))),
+        Err(error) => error_response(Error::Other(format!("failed to read organization AI review language: {error}"))),
+    }
+}
+
+pub async fn put_org_ai_review_language(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(setting): Json<AiReviewLanguageSetting>,
+) -> Response {
+    if let Err(response) = authorize_org(&state, &headers, id, Action::Admin).await {
+        return response;
+    }
+    match sqlx::query("UPDATE organization SET ai_review_language = $2 WHERE id = $1")
+        .bind(id).bind(setting.language.as_str()).execute(&state.db_pool).await
+    {
+        Ok(result) if result.rows_affected() == 1 => Json(setting).into_response(),
+        Ok(_) => error_response(Error::NotFound(format!("organization {id}"))),
+        Err(error) => error_response(Error::Other(format!("failed to update organization AI review language: {error}"))),
+    }
+}
+
 pub async fn get_org_ai_review_data_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -964,6 +1004,148 @@ pub async fn put_ai_review_rule(
 }
 
 /// Requests a manual review rerun. Repeating one Idempotency-Key returns the same run.
+#[derive(Serialize, sqlx::FromRow)]
+struct ReviewProcessAttempt {
+    stage: i16,
+    stage_id: Option<Uuid>,
+    kind: String,
+    profile_id: Uuid,
+    profile: String,
+    task_status: String,
+    run_id: Option<Uuid>,
+    run_status: Option<String>,
+    started_at: Option<chrono::DateTime<chrono::Utc>>,
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    cost_micros: Option<i64>,
+}
+
+pub async fn get_mr_ai_review_process(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    let run: Option<(Uuid, String, String, Uuid, i32)> = match sqlx::query_as(
+        "SELECT id, state, selected_tag, process_id, process_version FROM ai_review_run
+         WHERE repo_id = $1 AND mr_id = $2 AND NOT dry_run
+           AND process_id IS NOT NULL AND process_version IS NOT NULL
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(mr_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    {
+        Ok(run) => run,
+        Err(error) => return error_response(Error::Other(format!("failed to read MR review run: {error}"))),
+    };
+    let Some((run_id, state_name, tag, process_id, version)) = run else {
+        return Json(serde_json::Value::Null).into_response();
+    };
+    let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
+    let process = match rules.get_process_version(process_id, version).await {
+        Ok(Some(process)) => process,
+        Ok(None) => return error_response(Error::NotFound(format!("AI review process {process_id} version {version}"))),
+        Err(error) => return error_response(error),
+    };
+    let blocks: Vec<(Vec<i32>, String, Option<i32>)> = match sqlx::query_as(
+        "SELECT block_path, status, selected_case FROM ai_review_block_task WHERE run_id = $1 ORDER BY block_path",
+    )
+    .bind(run_id)
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return error_response(Error::Other(format!("failed to read MR review blocks: {error}"))),
+    };
+    let attempts: Vec<ReviewProcessAttempt> = match sqlx::query_as(
+        "SELECT binding.stage, binding.stage_id, binding.kind, binding.profile_id,
+                COALESCE(profile.slug, binding.profile_id::text) AS profile,
+                task.status AS task_status, run.id AS run_id, run.status AS run_status,
+                run.started_at, run.finished_at, run.reported_cost_micros AS cost_micros
+         FROM ai_review_process_task binding
+         JOIN agent_task task ON task.id = binding.agent_task_id
+         LEFT JOIN catalog_entity profile ON profile.id = binding.profile_id
+         LEFT JOIN agent_run run ON run.agent_task_id = task.id AND run.repo_id = task.repo_id
+         WHERE binding.review_run_id = $1
+         ORDER BY binding.stage, (binding.kind = 'supervisor'), binding.position, run.created_at, run.id",
+    )
+    .bind(run_id)
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return error_response(Error::Other(format!("failed to read MR review attempts: {error}"))),
+    };
+    Json(serde_json::json!({
+        "run_id": run_id,
+        "state": state_name,
+        "tag": tag,
+        "process_version": version,
+        "tree": process.tree,
+        "blocks": blocks.into_iter().map(|(path, status, selected_case)| serde_json::json!({
+            "path": path, "status": status, "selected_case": selected_case,
+        })).collect::<Vec<_>>(),
+        "attempts": attempts,
+    })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RetryAiReviewStage {
+    run_id: Uuid,
+    stage_id: Uuid,
+}
+
+pub async fn retry_mr_ai_review_stage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<RetryAiReviewStage>,
+) -> Response {
+    let repo_id = RepoId::new(id);
+    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let Some(key) = headers.get("idempotency-key").and_then(|value| value.to_str().ok()).map(str::trim) else {
+        return error_response(Error::InvalidInput("Idempotency-Key header is required".to_owned()));
+    };
+    let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
+    let run = match rules.get_run(request.run_id).await {
+        Ok(Some(run)) if run.repo_id == repo_id && run.mr_id == mr_id => run,
+        Ok(_) => return error_response(Error::NotFound(format!("AI review run {}", request.run_id))),
+        Err(error) => return error_response(error),
+    };
+    let mr = match state.merge_requests.get(mr_id).await {
+        Ok(mr) if mr.target_repo_id == repo_id => mr,
+        Ok(_) => return error_response(Error::NotFound(format!("merge request {mr_id}"))),
+        Err(error) => return error_response(error),
+    };
+    let git = state.git_backend.as_ref();
+    let head = match resolve_branch_tip(git, mr.source_repo_id, &mr.source_branch).await {
+        Ok(head) => head,
+        Err(error) => return error_response(error),
+    };
+    let target = match resolve_branch_tip(git, mr.target_repo_id, &mr.target_branch).await {
+        Ok(target) => target,
+        Err(error) => return error_response(error),
+    };
+    let base = match git.merge_base(mr.target_repo_id, target, head.clone(), None).await {
+        Ok(base) => base,
+        Err(error) => return error_response(error),
+    };
+    if head.as_str() != run.head_sha || base.as_str() != run.base_sha {
+        return error_response(Error::Conflict("the review snapshot has been superseded".to_owned()));
+    }
+    match rules.retry_stage(&run, request.stage_id, &claims.subject, key).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
 pub async fn rerun_ai_review(
     State(state): State<AppState>,
     headers: HeaderMap,

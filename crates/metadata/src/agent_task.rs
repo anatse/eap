@@ -548,6 +548,37 @@ async fn finish_cancelled_runs(
     Ok(())
 }
 
+pub(crate) async fn reopen_cancelled_task(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<AgentTask> {
+    // The row is locked for the whole move: a claim or a dispatch cannot start a run between the check and the write.
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
+        .bind(id).fetch_optional(&mut *conn).await.map_err(|e| Error::Other(e.to_string()))?;
+    let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
+    // A task a person closed by mistake (`done`) returns by the same decision as a cancelled one.
+    if status != "cancelled" && status != "done" {
+        return Err(Error::Conflict(format!("agent task {id} is {status}, neither cancelled nor done")));
+    }
+    if task_has_live_run(conn, id).await? {
+        return Err(Error::Conflict(format!("agent task {id} has a run under way; it cannot return to the queue now")));
+    }
+    // Free the keys of the intents that ended: the key is unique, so a closed intent would answer every new reservation of
+    // this task as "already reconciled". The row, its retries and runs stay as history.
+    sqlx::query(
+        "UPDATE managed_job_intent
+            SET dedup_key = dedup_key || ':returned:' || id, operation_key = operation_key || ':returned:' || id, updated_at = now()
+          WHERE task_id = $1 AND state = 'blocked' AND dedup_key NOT LIKE '%:returned:%'",
+    ).bind(id).execute(&mut *conn).await.map_err(|e| Error::Other(e.to_string()))?;
+    let unblocked = unblocked_predicate();
+    let query = format!(
+        "UPDATE agent_task
+            SET status = CASE WHEN {unblocked} THEN 'open' ELSE 'blocked' END,
+                blocked_reason = CASE WHEN {unblocked} THEN NULL ELSE 'dependencies' END,
+                claimed_by = NULL, claimed_at = NULL, completed_at = NULL, updated_at = now()
+          WHERE id = $1 RETURNING {TASK_COLUMNS}"
+    );
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(&mut *conn).await.map_err(|e| Error::Other(e.to_string()))?;
+    row_to_task(row)
+}
+
 pub struct PostgresAgentTaskRepository {
     pool: PgPool,
 }
@@ -1290,35 +1321,9 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
 
     async fn reopen_cancelled(&self, id: Uuid) -> Result<AgentTask> {
         let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
-        // The row is locked for the whole move: a claim or a dispatch cannot start a run between the check and the write.
-        let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
-            .bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
-        // A task a person closed by mistake (`done`) returns by the same decision as a cancelled one.
-        if status != "cancelled" && status != "done" {
-            return Err(Error::Conflict(format!("agent task {id} is {status}, neither cancelled nor done")));
-        }
-        if task_has_live_run(&mut tx, id).await? {
-            return Err(Error::Conflict(format!("agent task {id} has a run under way; it cannot return to the queue now")));
-        }
-        // Free the keys of the intents that ended: the key is unique, so a closed intent would answer every new reservation of
-        // this task as "already reconciled". The row, its retries and runs stay as history.
-        sqlx::query(
-            "UPDATE managed_job_intent
-                SET dedup_key = dedup_key || ':returned:' || id, operation_key = operation_key || ':returned:' || id, updated_at = now()
-              WHERE task_id = $1 AND state = 'blocked' AND dedup_key NOT LIKE '%:returned:%'",
-        ).bind(id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        let unblocked = unblocked_predicate();
-        let query = format!(
-            "UPDATE agent_task
-                SET status = CASE WHEN {unblocked} THEN 'open' ELSE 'blocked' END,
-                    blocked_reason = CASE WHEN {unblocked} THEN NULL ELSE 'dependencies' END,
-                    claimed_by = NULL, claimed_at = NULL, completed_at = NULL, updated_at = now()
-              WHERE id = $1 RETURNING {TASK_COLUMNS}"
-        );
-        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let task = reopen_cancelled_task(&mut tx, id).await?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-        row_to_task(row)
+        Ok(task)
     }
 
     async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask> {

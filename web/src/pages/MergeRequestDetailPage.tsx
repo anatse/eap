@@ -54,6 +54,7 @@ import {
   type MrDiff,
   type MrReviewInfo,
 } from "@/api";
+import { MrAiReviewProcessPanel } from "@/components/MrAiReviewProcessPanel";
 import { CheckRunsPanel } from "@/components/CheckRunsPanel";
 import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
 import { hasMoreReplies, loadMoreReplies } from "@/lib/replies";
@@ -739,6 +740,7 @@ function OverviewTab({
       </Card>
 
       <MrReviewersPanel repoId={repoId} mrId={mrId} reviews={reviews ?? []} />
+      <MrAiReviewProcessPanel repoId={repoId} mrId={mrId} />
 
       {tasks && tasks.length > 0 && (
         <Card className="p-4">

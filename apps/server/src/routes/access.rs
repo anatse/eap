@@ -36,6 +36,11 @@ pub(super) fn routes() -> Router<AppState> {
                 .put(ai_review_admin::put_org_ai_review_process),
         )
         .route(
+            "/orgs/{id}/ai-review-language",
+            get(ai_review_admin::get_org_ai_review_language)
+                .put(ai_review_admin::put_org_ai_review_language),
+        )
+        .route(
             "/orgs/{id}/ai-review-data-policy",
             get(ai_review_admin::get_org_ai_review_data_policy)
                 .put(ai_review_admin::put_org_ai_review_data_policy),

@@ -53,6 +53,7 @@ pub(crate) async fn publish_review(
     findings: &[ValidatedFinding],
     follow_up_allowed: bool,
     outcome: Option<(&str, Option<&str>)>,
+    language: metadata::AiReviewLanguage,
 ) -> Result<AiReviewPublishOutcome, Error> {
     let run = deps
         .runs
@@ -79,7 +80,11 @@ pub(crate) async fn publish_review(
     if mr.status != MergeRequestStatus::Open {
         return refuse(deps, &run, "the merge request is not open").await;
     }
-    if !title_carries_marker(&mr.title) {
+    if run.process_id.is_some() {
+        if !mr.tags.contains(&run.selected_tag) {
+            return refuse(deps, &run, "the selected AI review tag is no longer present").await;
+        }
+    } else if !title_carries_marker(&mr.title) {
         return refuse(
             deps,
             &run,
@@ -95,6 +100,13 @@ pub(crate) async fn publish_review(
             "the merge request head moved since the review started",
         )
         .await;
+    }
+    if run.process_id.is_some() {
+        let target = resolve_branch_tip(deps.git_backend, mr.target_repo_id, &mr.target_branch).await?;
+        let base = deps.git_backend.merge_base(mr.target_repo_id, target, head, None).await?;
+        if base.as_str() != run.base_sha {
+            return refuse(deps, &run, "the merge base moved since the review started").await;
+        }
     }
     if let Some(existing) = deps
         .summaries
@@ -128,7 +140,7 @@ pub(crate) async fn publish_review(
                 mr_id: run.mr_id,
                 file: finding.file.clone(),
                 category: finding.category.as_str().to_owned(),
-                normalized_title: normalize_title(&finding.title),
+                normalized_title: normalize_title(finding.identity_title()),
             };
             let task_id = deps.follow_ups.deterministic_task_id(&key).await?;
             if deps.agent_tasks.get(task_id).await.is_err() {
@@ -167,7 +179,7 @@ pub(crate) async fn publish_review(
             ));
         }
     }
-    let body = render_summary(&run, findings, &tracked, outcome);
+    let body = render_summary(&run, findings, &tracked, outcome, language);
     let comment = deps
         .comments
         .create_comment(
@@ -285,14 +297,14 @@ async fn publish_inline_comments(
             run.id,
             finding.file,
             finding.category.as_str(),
-            normalize_title(&finding.title)
+            normalize_title(finding.identity_title())
         );
         let comment_id = deterministic_uuid(Uuid::NAMESPACE_OID, key.as_bytes());
         let marker = format!(
             "<!-- ai-review-inline:g{}:{}:{} -->",
             run.generation,
             comment_id,
-            fingerprint_token(&finding.file, finding.category, &finding.title)
+            fingerprint_token(&finding.file, finding.category, finding.identity_title())
         );
         let body = format!(
             "**{}: {}**\n\n{}\n\nReviewers: {}\n{}",
@@ -427,7 +439,7 @@ fn filter_dismissed_findings(
             !dismissed.contains(&fingerprint_token(
                 &finding.file,
                 finding.category,
-                &finding.title,
+                finding.identity_title(),
             ))
         })
         .cloned()
@@ -485,37 +497,47 @@ pub(crate) fn render_summary(
     findings: &[ValidatedFinding],
     tracked: &[(String, String, String, Uuid)],
     outcome: Option<(&str, Option<&str>)>,
+    language: metadata::AiReviewLanguage,
 ) -> String {
+    let russian = language == metadata::AiReviewLanguage::Ru;
+    let text = |en, ru| if russian { ru } else { en };
     let selected: Vec<&ValidatedFinding> = findings
         .iter()
         .filter(|finding| PUBLISHED_SEVERITIES.contains(&finding.severity))
         .collect();
     let mut body = format!(
-        "## AI review — generation {}, `{}`\n\n",
+        "## {} {}, `{}`\n\n",
+        text("AI review — generation", "AI-ревью — поколение"),
         run.generation,
         short_sha(&run.head_sha)
     );
     if let Some((status, reason)) = outcome
         && matches!(status, "incomplete" | "unavailable")
     {
-        body.push_str(&format!("**Review status: {status}.**\n"));
+        let label = text("Review status", "Статус ревью");
+        let status = match status {
+            "incomplete" => text("incomplete", "не завершено"),
+            _ => text("unavailable", "недоступно"),
+        };
+        body.push_str(&format!("**{label}: {status}.**\n"));
         if let Some(reason) = reason {
             body.push_str(&format!("{reason}\n"));
         }
         body.push('\n');
     }
     if selected.is_empty() {
-        body.push_str("No major or critical findings.\n");
+        body.push_str(text("No major or critical findings.\n", "Серьёзных и критических находок нет.\n"));
         return body;
     }
-    body.push_str(&format!(
-        "{} finding(s) need attention:\n\n",
-        selected.len()
-    ));
+    if russian {
+        body.push_str(&format!("Находок, требующих внимания: {}\n\n", selected.len()));
+    } else {
+        body.push_str(&format!("{} finding(s) need attention:\n\n", selected.len()));
+    }
     for finding in selected {
         let anchor = match finding.line {
             Some(line) => format!("{}:{}", finding.file, line),
-            None => format!("{} (file level)", finding.file),
+            None => format!("{} ({})", finding.file, text("file level", "уровень файла")),
         };
         body.push_str(&format!(
             "- **{}** {} — {}\n",
@@ -533,15 +555,15 @@ pub(crate) fn render_summary(
             .collect::<Vec<_>>()
             .join(", ");
         body.push_str(&format!(
-            "  reviewers: {provenance}; category: {}\n",
-            finding.category.as_str()
+            "  {}: {provenance}; {}: {}\n",
+            text("reviewers", "ревьюеры"), text("category", "категория"), finding.category.as_str()
         ));
         if let Some((_, _, _, task_id)) = tracked.iter().find(|(file, category, title, _)| {
             *file == finding.file
                 && *category == finding.category.as_str()
-                && *title == normalize_title(&finding.title)
+                && *title == normalize_title(finding.identity_title())
         }) {
-            body.push_str(&format!("  tracked as task `{task_id}`\n"));
+            body.push_str(&format!("  {} `{task_id}`\n", text("tracked as task", "задача")));
         }
     }
     body
@@ -586,6 +608,7 @@ mod tests {
             &[],
             &[],
             Some(("incomplete", Some("provider unavailable"))),
+            metadata::AiReviewLanguage::En,
         );
         assert!(body.contains("Review status: incomplete"));
         assert!(body.contains("provider unavailable"));
@@ -600,6 +623,7 @@ mod tests {
             file: "src/lib.rs".to_owned(),
             line: Some(12),
             title: "Handle error".to_owned(),
+            identity_title: None,
             reason: "reason".to_owned(),
             provenance: vec![1],
         };
@@ -736,7 +760,7 @@ mod tests {
                 agent_tasks: self.state.agent_tasks.as_ref(),
                 follow_ups: &follow_ups,
             };
-            let outcome = publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed, None)
+            let outcome = publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed, None, metadata::AiReviewLanguage::En)
                 .await
                 .expect("test operation succeeds");
             if matches!(outcome, AiReviewPublishOutcome::Published(_)) {
@@ -793,6 +817,7 @@ mod tests {
             file: "a.rs".to_owned(),
             line,
             title: title.to_owned(),
+            identity_title: None,
             reason: "why".to_owned(),
             provenance: vec![1],
         }

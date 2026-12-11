@@ -20,6 +20,7 @@ struct ReviewContextSource {
     source_branch: String,
     title: String,
     description: String,
+    review_language: String,
     context_manifest: Option<Value>,
     context_blocker: Option<String>,
 }
@@ -51,6 +52,7 @@ impl AgentGateway {
             "SELECT r.id, r.mr_id, r.head_sha, r.base_sha, mr.source_repo_id, mr.source_branch,
                     COALESCE(r.mr_snapshot->>'title', mr.title) AS title,
                     COALESCE(r.mr_snapshot->>'description', mr.description) AS description,
+                    COALESCE(r.mr_snapshot->>'language', 'en') AS review_language,
                     r.context_manifest, r.context_blocker
              FROM ai_review_process_task pt
              JOIN ai_review_run r ON r.id = pt.review_run_id
@@ -478,6 +480,7 @@ impl AgentGateway {
             "identity": format!("review:{}", input.id),
             "source": { "repository_id": repo_id.as_uuid(), "source_sha": input.head_sha, "source_repository_id": source_repo.as_uuid(), "base_sha": input.base_sha },
             "merge_request": { "id": input.mr_id, "title": input.title, "description": input.description },
+            "language": input.review_language,
             "files": files, "diff_coverage": diff_coverage, "change": change, "provenance": provenance, "architecture": architecture,
             "business_goals": goals, "active_requirements": requirements,
             "repository_checks": { "tasks": checks, "runs": check_runs },

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { getOrgAiReviewDataPolicy, listCatalog, saveOrgAiReviewDataPolicy, type AiReviewDataPolicy, type CatalogEntity } from "@/api";
+import { getOrgAiReviewDataPolicy, getOrgAiReviewLanguage, listCatalog, saveOrgAiReviewDataPolicy, saveOrgAiReviewLanguage, type AiReviewDataPolicy, type AiReviewLanguage, type CatalogEntity } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -11,9 +11,12 @@ export function OrgAiReviewDataPolicyPanel({ orgId }: { orgId: string }) {
   const [providerIds, setProviderIds] = useState<Set<string>>(new Set());
   const [regions, setRegions] = useState("");
   const [busy, setBusy] = useState(false);
+  const [language, setLanguage] = useState<AiReviewLanguage | null>(null);
+  const [languageBusy, setLanguageBusy] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
 
   useEffect(() => {
+    void getOrgAiReviewLanguage(orgId).then(setLanguage).catch((error: unknown) => setMessage({ error: true, text: String(error) }));
     void Promise.all([getOrgAiReviewDataPolicy(orgId), listCatalog(orgId, "provider")]).then(([loaded, catalog]) => {
       setPolicy(loaded);
       setProviderIds(new Set(loaded.provider_ids));
@@ -39,10 +42,29 @@ export function OrgAiReviewDataPolicyPanel({ orgId }: { orgId: string }) {
     }
   }
 
+  async function updateLanguage(next: AiReviewLanguage) {
+    setLanguageBusy(true);
+    setMessage(null);
+    try {
+      setLanguage(await saveOrgAiReviewLanguage(orgId, next));
+    } catch (error) {
+      setMessage({ error: true, text: String(error) });
+    } finally {
+      setLanguageBusy(false);
+    }
+  }
+
   return (
     <section className="mt-5 border-t pt-4" data-testid="org-ai-review-data-policy">
       <h3 className="text-sm font-medium">{t("org_ai_review_policy.title")}</h3>
       <p className="mt-1 text-xs text-muted-foreground">{t("org_ai_review_policy.description")}</p>
+      {language && <label className="mt-3 flex items-center gap-2 text-xs font-medium">
+        {t("org_ai_review_policy.language")}
+        <select className="rounded-md border bg-background px-2 py-1" value={language} disabled={languageBusy} onChange={(event) => void updateLanguage(event.target.value as AiReviewLanguage)}>
+          <option value="en">English</option>
+          <option value="ru">Русский</option>
+        </select>
+      </label>}
       {!policy && <p className="mt-3 text-sm text-muted-foreground">{t("org_ai_review_policy.loading")}</p>}
       {policy && !policy.configured && <p className="mt-3 text-sm text-destructive">{t("org_ai_review_policy.unconfigured")}</p>}
       {providers.length === 0 && <p className="mt-3 text-sm text-muted-foreground">{t("org_ai_review_policy.no_providers")}</p>}

@@ -2756,6 +2756,32 @@
     "all_code": "All code results for “{{q}}”",
     "all_commits": "Search commits for “{{q}}”"
   },
+  "mr_ai_review": {
+    "retry": "Retry stage",
+    "stage": "Stage",
+    "sequence": "Sequence",
+    "reviewer": "Reviewer",
+    "supervisor": "Supervisor",
+    "cost": "Cost {{value}}",
+    "cost_pending": "Cost unavailable",
+    "state": {
+      "pending": "Pending",
+      "queued": "Queued",
+      "running": "Running",
+      "done": "Succeeded",
+      "skipped": "Skipped",
+      "failed": "Failed",
+      "published": "Published",
+      "cancelled": "Cancelled",
+      "stale": "Stale",
+      "created": "Created",
+      "open": "Open",
+      "in_progress": "In progress",
+      "blocked": "Blocked",
+      "completed": "Completed",
+      "timed_out": "Timed out"
+    }
+  },
   "org_ai_review": {
     "branch": "Branch",
     "default_case": "Otherwise",
@@ -2804,6 +2830,7 @@
     "saved": "Review process saved."
   },
   "org_ai_review_policy": {
+    "language": "Findings language",
     "title": "Provider and residency policy",
     "description": "Review data is sent only to selected organization providers whose declared data residency is included below. Unknown regions block review.",
     "loading": "Loading provider policy…",
