@@ -1672,7 +1672,8 @@ async fn a_replacement_mr_with_an_extra_technical_head_commit_still_resolves() {
 }
 
 /// Case 6: changing an accepted delta with no resolvable traceability at all is a
-/// fail-closed blocker — never an arbitrary pick, never an empty blocker list.
+/// fail-closed blocker; the same slug registered under two Systems is ambiguous and
+/// fail-closed too — never an arbitrary pick, never an empty blocker list.
 #[tokio::test]
 async fn an_untraceable_accepted_delta_change_fails_closed() {
     let f = correction_fixture(FixProv::None, true).await;
