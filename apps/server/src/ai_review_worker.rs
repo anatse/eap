@@ -291,6 +291,19 @@ pub(crate) async fn drain_one(
         .fetch_one(deps.pool)
         .await
         .map_err(|error| Error::Other(format!("failed to read AI review run mode: {error}")))?;
+    if dry_run {
+        let mr = deps.merge_requests.get(run.mr_id).await?;
+        if mr.target_repo_id != run.repo_id || mr.source_repo_id != run.repo_id {
+            return cancel(deps, &run, "the dry-run's merge request belongs to another repository").await;
+        }
+        let base = common::Oid::new(run.base_sha.clone())?;
+        let head = common::Oid::new(run.head_sha.clone())?;
+        let diff = match deps.git_backend.diff_tree(run.repo_id, base, head, git::DiffBudget::default()).await {
+            Ok(diff) => diff,
+            Err(error) => return fail(deps, &run, &format!("the saved diff cannot be read: {error}")).await,
+        };
+        return drain_managed_process(deps, &run, &mr, &diff, &render_diff(&diff), true).await;
+    }
     let Some(rule) = deps.runs.get_rule(run.repo_id).await? else {
         return cancel(deps, &run, "the repository has no AI review rule").await;
     };
@@ -410,7 +423,7 @@ pub(crate) async fn drain_one(
     };
     let rendered = render_diff(&diff);
     if rule.trigger_mode == AiReviewTriggerMode::Tags {
-        return drain_managed_process(deps, &run, &mr, &diff, &rendered, dry_run).await;
+        return drain_managed_process(deps, &run, &mr, &diff, &rendered, false).await;
     }
     let subject = AiReviewSubject {
         title: &mr.title,
@@ -685,16 +698,22 @@ async fn drain_managed_process(
         let result = serde_json::to_value(findings).map_err(|error| {
             Error::Other(format!("failed to serialize dry-run findings: {error}"))
         })?;
-        let changed = sqlx::query(
-            "UPDATE ai_review_run SET dry_run_result = $2, state = 'dry_run_completed', updated_at = now() WHERE id = $1 AND state = 'running' AND dry_run = true",
+        let completed: Option<uuid::Uuid> = sqlx::query_scalar(
+            "WITH completed AS (
+                UPDATE ai_review_run SET dry_run_result = $2, state = 'dry_run_completed', updated_at = now()
+                WHERE id = $1 AND state = 'running' AND dry_run RETURNING id
+             ), audit AS (
+                UPDATE ai_review_dry_run SET status = 'completed', findings = $2, finished_at = now()
+                WHERE run_id IN (SELECT id FROM completed)
+             )
+             SELECT id FROM completed",
         )
         .bind(run.id)
         .bind(result)
-        .execute(deps.pool)
+        .fetch_optional(deps.pool)
         .await
-        .map_err(|error| Error::Other(format!("failed to finish AI review dry-run: {error}")))?
-        .rows_affected();
-        if changed != 1 {
+        .map_err(|error| Error::Other(format!("failed to finish AI review dry-run: {error}")))?;
+        if completed.is_none() {
             return Err(Error::Conflict(
                 "AI review dry-run was no longer running".to_owned(),
             ));

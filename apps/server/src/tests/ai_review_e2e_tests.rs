@@ -752,6 +752,15 @@ async fn publish_process_stage(
             "repo_id": f.repo.as_uuid(), "agent_run_id": run_id, "body": body,
         })).await;
         assert!(result["error"].is_null(), "review result publication failed: {result}");
+        let started = mcp_as(app, &grant, "transition_agent_run", serde_json::json!({
+            "repo_id": f.repo.as_uuid(), "run_id": run_id, "status": "running",
+        })).await;
+        assert!(started["error"].is_null(), "review Agent Run failed to start: {started}");
+        let completed = mcp_as(app, &grant, "transition_agent_run", serde_json::json!({
+            "repo_id": f.repo.as_uuid(), "run_id": run_id, "status": "completed",
+            "input_tokens": 12, "output_tokens": 7, "reported_cost_micros": 15, "usage_source": "review-test",
+        })).await;
+        assert!(completed["error"].is_null(), "review Agent Run failed to finish: {completed}");
         assert_eq!(
             f.state.agent_tasks.get(process_task.agent_task_id).await.unwrap().status,
             metadata::AgentTaskStatus::Done,
@@ -954,4 +963,95 @@ async fn managed_tree_uses_saved_conditions_waits_for_parallel_and_cancels_activ
     assert_eq!(f.state.agent_tasks.get(task_id).await.unwrap().status, metadata::AgentTaskStatus::Cancelled);
     assert_eq!(f.state.agent_runs.get(child).await.unwrap().status, metadata::AgentRunStatus::Cancelled);
     assert_eq!(f.comments().await, 0);
+}
+
+#[tokio::test]
+async fn historical_dry_run_replays_managed_snapshot_without_mr_side_effects() {
+    use metadata::{AiReviewProcessStage, AiReviewProcessTaskKind, AiReviewSelection, AiReviewTriggerMode};
+
+    let f = fixture(100_000).await;
+    let tag = "AI Review";
+    let (app, caller, head) = prepare_managed_review(&f, tag).await;
+    let api_caller = authenticated_as(&f.pool, "process-reviewer").await;
+    let reviewer = add_process_profile(&f.pool, f.org_id, "historical-reviewer").await;
+    let supervisor = add_process_profile(&f.pool, f.org_id, "historical-supervisor").await;
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let process_config = |profiles| metadata::AiReviewProcessConfig {
+        org_id: None, repo_id: Some(f.repo), tag: tag.into(),
+        stages: vec![AiReviewProcessStage { profiles, mode: AiReviewSequenceMode::Sequential }],
+        tree: None, supervisor_profile_id: supervisor, updated_by: "test".into(),
+    };
+    let original = rules.save_process(process_config(vec![reviewer])).await.unwrap();
+    let generation = rules.observe_selection(AiReviewSelection {
+        repo_id: f.repo, mr_id: f.mr, trigger_mode: AiReviewTriggerMode::Tags, selected_tag: Some(tag),
+        process_id: Some(original.id), process_version: Some(original.version), active: true,
+    }).await.unwrap().generation;
+    let source = rules.enqueue_run(metadata::NewAiReviewRun {
+        id: Uuid::new_v4(), repo_id: f.repo, mr_id: f.mr, head_sha: head.as_str(),
+        base_sha: &f.base, selected_tag: tag, process_id: Some(original.id),
+        process_version: Some(original.version), generation,
+    }).await.unwrap().unwrap();
+    // The historical review row is the input to this test; the replay itself runs through the worker.
+    assert!(rules.set_run_state(source.id, Some(AiReviewRunState::Queued), AiReviewRunState::Published).await.unwrap());
+
+    let newer_reviewer = add_process_profile(&f.pool, f.org_id, "replacement-reviewer").await;
+    let newer = rules.save_process(process_config(vec![newer_reviewer])).await.unwrap();
+    assert_ne!(newer.version, original.version);
+    let old_base = common::Oid::new(f.base.clone()).unwrap();
+    let tree = f.state.git_backend.write_tree_with_files(f.repo, head.clone(), &[git::FileOp::Delete {
+        path: "a.rs".into(),
+    }]).await.unwrap();
+    let live_head = f.state.git_backend.create_commit(
+        f.repo, tree, std::slice::from_ref(&head),
+        git::Signature { name: "T".into(), email: "t@example.invalid".into() }, "Remove the reviewed file",
+    ).await.unwrap();
+    f.state.git_backend.update_ref(f.repo, "refs/heads/main", old_base.clone(), head.clone()).await.unwrap();
+    f.state.git_backend.update_ref(f.repo, "refs/heads/feature", head.clone(), live_head.clone()).await.unwrap();
+    f.state.merge_requests.update_fields_with_tags(f.mr, Some("Changed MR"), Some("No business goals here"), Some(&[])).await.unwrap();
+    f.state.merge_requests.close(f.mr).await.unwrap();
+    sqlx::query("UPDATE ai_review_rule SET enabled = false WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+
+    let path = format!("/repos/{}/merge-requests/{}/ai-review-dry-runs", f.repo, f.mr);
+    let post = || Request::builder().method("POST").uri(&path).header("authorization", &api_caller)
+        .header("content-type", "application/json").header("idempotency-key", "historical-replay")
+        .body(axum::body::Body::from(serde_json::json!({ "source_run_id": source.id }).to_string())).unwrap();
+    let response = app.clone().oneshot(post()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let queued: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let run_id: Uuid = serde_json::from_value(queued["run_id"].clone()).unwrap();
+    assert_eq!(queued["head_sha"], head.as_str());
+    assert_eq!(queued["base_sha"], f.base);
+    assert_eq!(queued["process_version"], original.version);
+    assert_eq!(app.clone().oneshot(post()).await.unwrap().status(), StatusCode::OK);
+
+    let tasks = PostgresAiReviewProcessTaskRepository::new(f.pool.clone());
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    let stage = tasks.list_stage(run_id, 0).await.unwrap();
+    assert_eq!(stage.len(), 1);
+    assert_eq!(stage[0].profile_id, reviewer);
+    publish_process_stage(&f, &app, &caller, run_id, 0, AiReviewProcessTaskKind::Reviewer, 1, FINDINGS).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    publish_process_stage(&f, &app, &caller, run_id, 0, AiReviewProcessTaskKind::Supervisor, 1, FINDINGS).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::DryRunComplete { run_id: completed } if completed == run_id));
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+
+    let (status, result) = get_json_as(&app, Some(&api_caller), &format!("/repos/{}/ai-review-dry-runs/{run_id}", f.repo)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["state"], "dry_run_completed");
+    assert_eq!(result["audit"]["source_run_id"], source.id.to_string());
+    assert_eq!(result["audit"]["requested_by"], "process-reviewer");
+    assert_eq!(result["selected_blocks"][0]["status"], "done");
+    assert_eq!(result["findings"][0]["file"], "a.rs");
+    assert_eq!(result["findings"][0]["line"], 1);
+    assert_eq!(result["usage"], serde_json::json!({
+        "agent_runs": 2, "runs_with_cost": 2, "input_tokens": 24, "output_tokens": 14, "cost_micros": 30,
+    }));
+    assert!(f.state.commit_comments.list_comments_for_mr(f.mr).await.unwrap().is_empty());
+    assert!(f.state.check_runs.list_check_runs(f.repo, &head).await.unwrap().is_empty());
+    assert!(f.state.check_runs.list_check_runs(f.repo, &live_head).await.unwrap().is_empty());
+    let follow_ups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_review_follow_up WHERE mr_id = $1")
+        .bind(f.mr).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(follow_ups, 0);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
 }

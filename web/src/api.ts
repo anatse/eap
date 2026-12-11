@@ -2195,12 +2195,27 @@ export async function saveRepoAiReviewProcess(repoId: string, process: AiReviewP
 export interface AiReviewDryRun {
   run_id: string;
   state: string;
+  head_sha: string;
+  base_sha: string;
+  process_id: string;
+  process_version: number;
+  audit: { source_run_id: string; requested_by: string } | null;
+  usage: {
+    agent_runs: number;
+    runs_with_cost: number;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    cost_micros: number | null;
+  };
   selected_blocks: { block_path: number[]; status: string; selected_case: number | null }[];
   findings: unknown[];
 }
 
-export async function startAiReviewDryRun(repoId: string, mrId: string, idempotencyKey: string): Promise<{ run_id: string; state: string }> {
-  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/ai-review-dry-runs`, "POST", {}, { "Idempotency-Key": idempotencyKey });
+export async function startAiReviewDryRun(repoId: string, mrId: string, idempotencyKey: string, sourceRunId?: string): Promise<{ run_id: string; state: string }> {
+  const res = await apiMutate(
+    `/repos/${repoId}/merge-requests/${mrId}/ai-review-dry-runs`,
+    "POST", { source_run_id: sourceRunId }, { "Idempotency-Key": idempotencyKey },
+  );
   await expectOk(res, "POST AI review dry-run");
   return (await res.json()) as { run_id: string; state: string };
 }
