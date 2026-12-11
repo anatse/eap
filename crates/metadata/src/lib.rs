@@ -115,6 +115,7 @@ pub use agent_write_trace_policy::{
     AgentWriteTracePolicyRepository, PostgresAgentWriteTracePolicyRepository, ResolvedTracePolicy,
     TracePolicySource,
 };
+pub use agent_controller_core::AiReviewLanguage;
 pub use ai_review::{
     AiReviewBlock, AiReviewBranchCase, AiReviewCondition, AiReviewConditionContext,
     AiReviewGeneration, AiReviewProcess, AiReviewProcessConfig, AiReviewProcessStage,

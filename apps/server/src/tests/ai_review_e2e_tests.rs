@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const FINDINGS: &str = r#"[{"category":"correctness","severity":"critical","file":"a.rs","line":1,"title":"A real problem","reason":"why it matters"}]"#;
+const FINDINGS_RU: &str = r#"[{"category":"correctness","severity":"critical","file":"a.rs","line":1,"title":"Ошибка в коде","identity_title":"A real problem","reason":"Нарушается инвариант"}]"#;
 
 async fn fake_gateway() -> (String, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -30,14 +31,19 @@ async fn fake_gateway() -> (String, Arc<AtomicUsize>) {
     // (the bug live verification found) now 404s instead of passing.
     let app = axum::Router::new().route(
         "/v1/deployments/{deployment_id}/diagnostics/{operation_id}/{origin}/chat/completions",
-        post(move |axum::extract::Path((_deployment, _operation, origin)): axum::extract::Path<(String, String, String)>| {
+        post(move |axum::extract::Path((_deployment, _operation, origin)): axum::extract::Path<(String, String, String)>, Json(request): Json<serde_json::Value>| {
             let counter = counter.clone();
             async move {
                 if origin != "ai_review" {
                     return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid_origin" })));
                 }
                 counter.fetch_add(1, Ordering::SeqCst);
-                (axum::http::StatusCode::OK, Json(serde_json::json!({ "choices": [{ "message": { "content": FINDINGS } }] })))
+                let findings = if request["messages"][0]["content"].as_str().is_some_and(|prompt| prompt.contains("in Russian")) {
+                    FINDINGS_RU
+                } else {
+                    FINDINGS
+                };
+                (axum::http::StatusCode::OK, Json(serde_json::json!({ "choices": [{ "message": { "content": findings } }] })))
             }
         }),
     );
@@ -775,7 +781,7 @@ async fn prepare_managed_review(f: &Fixture, tag: &str) -> (axum::Router, String
     let app = build_app(f.state.clone());
     let business_description = "## Business goals\n\nValidate managed review stages.\n";
     f.state.merge_requests.update_fields_with_tags(
-        f.mr, None, Some(business_description), Some(&[tag.to_owned()]),
+        f.mr, Some("Validate managed review"), Some(business_description), Some(&[tag.to_owned()]),
     ).await.unwrap();
     let original_head = common::Oid::new(f.head.clone()).unwrap();
     let tasks_yaml = "tasks:\n  - id: review-context\n    type: test\n    command: [\"true\"]\n";
@@ -837,6 +843,38 @@ async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
     assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
     assert_eq!(rules.get_run(run_id).await.unwrap().unwrap().current_stage, 1);
     assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+
+    let task_store = PostgresAiReviewProcessTaskRepository::new(f.pool.clone());
+    let first_stage = task_store.list_stage(run_id, 0).await.unwrap();
+    let second_stage = task_store.list_stage(run_id, 1).await.unwrap();
+    sqlx::query("UPDATE ai_review_run SET created_at = now() - interval '11 minutes' WHERE id = $1")
+        .bind(run_id).execute(&f.pool).await.unwrap();
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Failed { run_id: failed, .. } if failed == run_id));
+    let reader = authenticated_as(&f.pool, "process-reviewer").await;
+    let retry_path = format!("/repos/{}/merge-requests/{}/ai-review-stage-retries", f.repo, f.mr);
+    for _ in 0..2 {
+        let response = app.clone().oneshot(Request::builder().method("POST").uri(&retry_path)
+            .header("authorization", &reader).header("content-type", "application/json")
+            .header("idempotency-key", "retry-one-stage")
+            .body(axum::body::Body::from(serde_json::json!({
+                "run_id": run_id, "stage_id": process.tree.stage_ids()[1],
+            }).to_string())).unwrap()).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&body));
+    }
+    let retries: i64 = sqlx::query_scalar("SELECT count(*) FROM ai_review_stage_retry WHERE run_id = $1")
+        .bind(run_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(retries, 1);
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
+    let preserved = task_store.list_stage(run_id, 0).await.unwrap();
+    for (before, after) in first_stage.iter().zip(&preserved) {
+        assert_eq!(before.agent_task_id, after.agent_task_id);
+        assert_eq!(before.result_body, after.result_body);
+    }
+    let retried = task_store.list_stage(run_id, 1).await.unwrap();
+    assert_eq!(retried.iter().map(|task| task.agent_task_id).collect::<Vec<_>>(),
+               second_stage.iter().map(|task| task.agent_task_id).collect::<Vec<_>>());
     publish_process_stage(&f, &app, &caller, run_id, 1, metadata::AiReviewProcessTaskKind::Reviewer, 2, FINDINGS).await;
     assert!(matches!(f.drain().await, AiReviewDrainOutcome::Nothing));
     publish_process_stage(&f, &app, &caller, run_id, 1, metadata::AiReviewProcessTaskKind::Supervisor, 1, FINDINGS).await;
@@ -844,6 +882,27 @@ async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
     assert_eq!(f.run_state(run_id).await, AiReviewRunState::Published);
     assert_eq!(f.comments().await, 1);
     assert_eq!(f.calls.load(Ordering::SeqCst), 0, "tag-triggered review uses managed process tasks, not direct gateway calls");
+
+    let child: Uuid = sqlx::query_scalar(
+        "SELECT run.id FROM agent_run run
+         JOIN ai_review_process_task task ON task.agent_task_id = run.agent_task_id
+         WHERE task.review_run_id = $1 AND task.stage = 1 AND task.kind = 'supervisor'",
+    ).bind(run_id).fetch_one(&f.pool).await.unwrap();
+    let (status, graph) = get_json_as(
+        &app, Some(&reader), &format!("/repos/{}/merge-requests/{}/ai-review-runs", f.repo, f.mr),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{graph}");
+    assert_eq!(graph["run_id"], run_id.to_string());
+    assert_eq!(graph["tree"]["type"], "sequence");
+    assert_eq!(graph["blocks"][0]["status"], "done");
+    assert_eq!(graph["attempts"].as_array().unwrap().len(), 6);
+    let attempt = graph["attempts"].as_array().unwrap().iter()
+        .find(|attempt| attempt["run_id"] == child.to_string()).expect("supervisor journal run");
+    assert_eq!(attempt["run_status"], "completed");
+    assert_eq!(attempt["profile_id"], profile_ids[4].to_string());
+    assert!(attempt["started_at"].is_string());
+    assert!(attempt["finished_at"].is_string());
+    assert_eq!(attempt["cost_micros"], 15);
 }
 
 #[tokio::test]
@@ -1054,4 +1113,44 @@ async fn historical_dry_run_replays_managed_snapshot_without_mr_side_effects() {
         .bind(f.mr).fetch_one(&f.pool).await.unwrap();
     assert_eq!(follow_ups, 0);
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn organization_review_language_is_pinned_and_preserves_finding_identity() {
+    let f = fixture(100_000).await;
+    bind_and_invalidate(&f.state, f.org_id, "language-owner", metadata::Role::Owner, metadata::Effect::Allow).await;
+    let owner = authenticated_as(&f.pool, "language-owner").await;
+    let app = build_app(f.state.clone());
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let first = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    f.enqueue(first, &f.head).await;
+    let path = format!("/orgs/{}/ai-review-language", f.org_id.as_uuid());
+    let (status, settings) = get_json_as(&app, Some(&owner), &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["language"], "en");
+    let (status, saved) = put_json_as(&app, Some(&owner), &path, serde_json::json!({ "language": "ru" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["language"], "ru");
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { .. }));
+    let summary: String = sqlx::query_scalar("SELECT body FROM ai_review_summary WHERE mr_id = $1 AND stale_at IS NULL")
+        .bind(f.mr).fetch_one(&f.pool).await.unwrap();
+    assert!(summary.contains("A real problem"));
+    assert!(summary.contains("a.rs:1"));
+    let first_tasks: Vec<Uuid> = sqlx::query_scalar("SELECT task_id FROM ai_review_follow_up WHERE mr_id = $1")
+        .bind(f.mr).fetch_all(&f.pool).await.unwrap();
+    assert_eq!(first_tasks.len(), 1);
+
+    rules.observe_title(f.repo, f.mr, false).await.unwrap();
+    let next = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    f.enqueue(next, &f.head).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { .. }));
+    let localized: String = sqlx::query_scalar("SELECT body FROM ai_review_summary WHERE mr_id = $1 AND stale_at IS NULL")
+        .bind(f.mr).fetch_one(&f.pool).await.unwrap();
+    assert!(localized.contains("AI-ревью — поколение"));
+    assert!(localized.contains("Ошибка в коде"));
+    assert!(localized.contains("Нарушается инвариант"));
+    assert!(localized.contains("a.rs:1"));
+    let next_tasks: Vec<Uuid> = sqlx::query_scalar("SELECT task_id FROM ai_review_follow_up WHERE mr_id = $1")
+        .bind(f.mr).fetch_all(&f.pool).await.unwrap();
+    assert_eq!(next_tasks, first_tasks);
 }

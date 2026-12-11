@@ -425,10 +425,12 @@ pub(crate) async fn drain_one(
     if rule.trigger_mode == AiReviewTriggerMode::Tags {
         return drain_managed_process(deps, &run, &mr, &diff, &rendered, false).await;
     }
+    let snapshot = load_review_snapshot(deps.pool, run.id).await?;
     let subject = AiReviewSubject {
-        title: &mr.title,
-        description: &mr.description,
+        title: &snapshot.title,
+        description: &snapshot.description,
         diff: &rendered,
+        language: snapshot.language,
     };
     let outcome = match run_review(
         &rule,
@@ -448,7 +450,7 @@ pub(crate) async fn drain_one(
         .iter()
         .map(|reviewer| (reviewer.position, reviewer.text.as_str()))
         .collect();
-    let (findings, _rejected) = validate_and_reject(&reviewers, &diff);
+    let (findings, _rejected) = validate_and_reject(&reviewers, &diff, snapshot.language);
     let publish_deps = AiReviewPublishDeps {
         runs: deps.runs,
         merge_requests: deps.merge_requests,
@@ -465,6 +467,7 @@ pub(crate) async fn drain_one(
         &findings,
         deps.follow_up_allowed,
         Some(("completed", None)),
+        snapshot.language,
     )
     .await?
     {
@@ -497,7 +500,14 @@ async fn drain_managed_process(
     rendered_diff: &str,
     dry_run: bool,
 ) -> Result<AiReviewDrainOutcome, Error> {
-    if chrono::Utc::now() - run.created_at >= chrono::Duration::minutes(10) {
+    let retry: Option<(Vec<i32>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT block_path, requested_at FROM ai_review_stage_retry
+         WHERE run_id = $1 ORDER BY requested_at DESC LIMIT 1",
+    )
+    .bind(run.id).fetch_optional(deps.pool).await
+    .map_err(|error| Error::Other(format!("failed to read the review retry deadline: {error}")))?;
+    let started_at = retry.as_ref().map_or(run.created_at, |(_, started)| *started);
+    if chrono::Utc::now() - started_at >= chrono::Duration::minutes(10) {
         return fail(deps, run, "the managed review exceeded its ten-minute deadline").await;
     }
     let (Some(process_id), Some(process_version)) = (run.process_id, run.process_version) else {
@@ -515,13 +525,7 @@ async fn drain_managed_process(
         )
         .await;
     };
-    let snapshot: sqlx::types::Json<ReviewMrSnapshot> = sqlx::query_scalar(
-        "SELECT mr_snapshot FROM ai_review_run WHERE id = $1",
-    )
-    .bind(run.id)
-    .fetch_one(deps.pool)
-    .await
-    .map_err(|error| Error::Other(format!("failed to read the review snapshot: {error}")))?;
+    let snapshot = load_review_snapshot(deps.pool, run.id).await?;
     let mut block_states = std::collections::HashMap::new();
     let mut saved_branches = std::collections::HashMap::new();
     for path in process.tree.block_paths() {
@@ -589,7 +593,12 @@ async fn drain_managed_process(
             .await?;
         block_states.insert(path.clone(), "skipped".to_owned());
     }
-    let frontier = process.tree.execution_frontier(&selection, &block_states);
+    let mut frontier = process.tree.execution_frontier(&selection, &block_states);
+    if let Some((retry_path, _)) = &retry
+        && block_states.get(retry_path).is_some_and(|status| status == "pending" || status == "running")
+    {
+        frontier.ready_paths.retain(|path| path == retry_path);
+    }
     let all_stage_ids = process.tree.stage_ids();
     let mut batch_pending = false;
     let mut highest_stage = None;
@@ -629,10 +638,13 @@ async fn drain_managed_process(
         )
         .await?
         {
-            Some(_) => {
+            ManagedStageProgress::Done => {
                 block_states.insert(path.clone(), "done".to_owned());
             }
-            None => batch_pending = true,
+            ManagedStageProgress::Pending => batch_pending = true,
+            ManagedStageProgress::Failed => {
+                return fail(deps, run, "a managed review stage failed").await;
+            }
         }
     }
     if batch_pending {
@@ -650,6 +662,11 @@ async fn drain_managed_process(
     }
     let after_batch = process.tree.execution_frontier(&selection, &block_states);
     if pending_branch || !after_batch.complete {
+        if after_batch.ready_paths.is_empty()
+            && block_states.values().any(|status| status == "failed")
+        {
+            return fail(deps, run, "the review still has a failed stage").await;
+        }
         deps.runs
             .set_run_state(
                 run.id,
@@ -683,7 +700,7 @@ async fn drain_managed_process(
             Error::Conflict("the terminal review stage has no durable supervisor result".to_owned())
         })?;
     let reviewer_output = [(0_i16, supervisor_result.as_str())];
-    let (findings, _rejected) = validate_and_reject(&reviewer_output, diff);
+    let (findings, _rejected) = validate_and_reject(&reviewer_output, diff, snapshot.language);
     if dry_run {
         for path in process.tree.block_paths() {
             if !selection.skipped_paths.contains(&path) {
@@ -736,6 +753,7 @@ async fn drain_managed_process(
         &findings,
         deps.follow_up_allowed,
         Some(("completed", None)),
+        snapshot.language,
     )
     .await?
     {
@@ -776,6 +794,19 @@ struct ReviewMrSnapshot {
     description: String,
     task_type: Option<String>,
     tags: Vec<String>,
+    #[serde(default)]
+    language: metadata::AiReviewLanguage,
+}
+
+async fn load_review_snapshot(pool: &PgPool, run_id: uuid::Uuid) -> Result<ReviewMrSnapshot, Error> {
+    let snapshot: sqlx::types::Json<ReviewMrSnapshot> = sqlx::query_scalar(
+        "SELECT mr_snapshot FROM ai_review_run WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read the review snapshot: {error}")))?;
+    Ok(snapshot.0)
 }
 
 struct ProcessTaskContext<'a> {
@@ -802,11 +833,17 @@ struct ManagedStageContext<'a> {
     rendered_diff: &'a str,
 }
 
+enum ManagedStageProgress {
+    Pending,
+    Done,
+    Failed,
+}
+
 async fn run_managed_stage(
     deps: &AiReviewWorkerDeps<'_>,
     run: &AiReviewRun,
     context: ManagedStageContext<'_>,
-) -> Result<Option<String>, Error> {
+) -> Result<ManagedStageProgress, Error> {
     let ManagedStageContext {
         process,
         snapshot,
@@ -842,6 +879,9 @@ async fn run_managed_stage(
             },
         )
         .await?;
+        if matches!(task.status, AgentTaskStatus::Cancelled | AgentTaskStatus::Blocked) {
+            return Ok(ManagedStageProgress::Failed);
+        }
         if task.status != AgentTaskStatus::Done {
             reviewers_pending = true;
             if stage.mode == AiReviewSequenceMode::Sequential {
@@ -859,7 +899,7 @@ async fn run_managed_stage(
         reviewer_results.push((position, result));
     }
     if reviewers_pending || reviewer_results.len() != stage.profiles.len() {
-        return Ok(None);
+        return Ok(ManagedStageProgress::Pending);
     }
     let reviewer_summary = reviewer_results
         .iter()
@@ -882,16 +922,16 @@ async fn run_managed_stage(
         },
     )
     .await?;
-    if supervisor_task.status != AgentTaskStatus::Done {
-        return Ok(None);
+    if matches!(supervisor_task.status, AgentTaskStatus::Cancelled | AgentTaskStatus::Blocked) {
+        return Ok(ManagedStageProgress::Failed);
     }
-    let Some(result) = supervisor.result_body else {
-        return Ok(None);
-    };
+    if supervisor_task.status != AgentTaskStatus::Done || supervisor.result_body.is_none() {
+        return Ok(ManagedStageProgress::Pending);
+    }
     deps.process_tasks
         .set_block_status(run.id, stage_path, "done", None)
         .await?;
-    Ok(Some(result))
+    Ok(ManagedStageProgress::Done)
 }
 
 async fn ensure_process_task(
