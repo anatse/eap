@@ -934,6 +934,73 @@ impl PostgresAiReviewRuleRepository {
         Self { pool }
     }
 
+    pub async fn replay_review(
+        &self,
+        mr_id: Uuid,
+        repo_id: RepoId,
+        source_run_id: Uuid,
+        requested_by: &str,
+        key: &str,
+    ) -> Result<AiReviewRun> {
+        if key.trim().is_empty() || key.len() > 191 {
+            return Err(Error::InvalidInput(
+                "Idempotency-Key must contain 1 to 191 characters".to_owned(),
+            ));
+        }
+        let key = format!("replay:{key}");
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("ai-review-rerun:{repo_id}:{mr_id}:{key}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| Error::Other(format!("failed to lock historical review key: {error}")))?;
+        let existing: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT request.review_run_id, dry.source_run_id
+             FROM ai_review_manual_request request JOIN ai_review_dry_run dry ON dry.run_id = request.review_run_id
+             WHERE request.repo_id = $1 AND request.mr_id = $2 AND request.idempotency_key = $3",
+        )
+        .bind(repo_id.as_uuid()).bind(mr_id).bind(&key)
+        .fetch_optional(&mut *tx).await
+        .map_err(|error| Error::Other(format!("failed to read historical review key: {error}")))?;
+        if let Some((existing_run, existing_source)) = existing {
+            if existing_source != source_run_id {
+                return Err(Error::Conflict("the dry-run key already identifies a different source run".to_owned()));
+            }
+            tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+            return self.get_run(existing_run).await?
+                .ok_or_else(|| Error::NotFound(format!("AI review dry-run {existing_run}")));
+        }
+
+        let run_id = Uuid::new_v4();
+        let row: Option<ManualAiReviewRunRow> = sqlx::query_as(
+            "INSERT INTO ai_review_run
+                 (id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, generation, dry_run, mr_snapshot, context_manifest)
+             SELECT $1, source.repo_id, source.mr_id, source.head_sha, source.base_sha, source.selected_tag,
+                    source.process_id, source.process_version, source.generation, true,
+                    source.mr_snapshot, source.context_manifest
+             FROM ai_review_run source
+             JOIN merge_request mr ON mr.id = source.mr_id AND mr.target_repo_id = source.repo_id AND mr.source_repo_id = source.repo_id
+             WHERE source.id = $2 AND source.repo_id = $3 AND source.mr_id = $4
+               AND NOT source.dry_run AND source.state IN ('published', 'stale')
+               AND source.process_id IS NOT NULL AND source.process_version IS NOT NULL AND source.mr_snapshot IS NOT NULL
+             RETURNING id, repo_id, mr_id, head_sha, base_sha, selected_tag, process_id, process_version, current_stage, generation, state, created_at, updated_at",
+        )
+        .bind(run_id).bind(source_run_id).bind(repo_id.as_uuid()).bind(mr_id)
+        .fetch_optional(&mut *tx).await
+        .map_err(|error| Error::Other(format!("failed to queue historical review: {error}")))?;
+        let row = row.ok_or_else(|| Error::NotFound("the MR has no matching completed managed review snapshot".to_owned()))?;
+        sqlx::query("INSERT INTO ai_review_dry_run (id, run_id, source_run_id, requested_by) VALUES ($1, $1, $2, $3)")
+            .bind(run_id).bind(source_run_id).bind(requested_by)
+            .execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to record historical review audit: {error}")))?;
+        sqlx::query("INSERT INTO ai_review_manual_request (repo_id, mr_id, idempotency_key, review_run_id) VALUES ($1, $2, $3, $4)")
+            .bind(repo_id.as_uuid()).bind(mr_id).bind(key).bind(run_id)
+            .execute(&mut *tx).await
+            .map_err(|error| Error::Other(format!("failed to record historical review key: {error}")))?;
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        run_from_manual_row(row)
+    }
+
     pub async fn enqueue_dry_run(&self, request: ManualAiReviewRerun<'_>) -> Result<AiReviewRun> {
         let ManualAiReviewRerun {
             id,
