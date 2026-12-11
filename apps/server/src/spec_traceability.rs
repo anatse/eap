@@ -172,6 +172,28 @@ struct EvidenceLookup<'a> {
     trusted_executions: &'a [(Uuid, String)],
 }
 
+/// The one acceptance context only the platform may produce (CAG Stage B, design D4). A
+/// repository task declaring the same context runs candidate-controlled code, so its
+/// execution must never satisfy this obligation: the evidence has to carry the server
+/// verifier's own producer marker, or it is not trusted at all.
+pub(crate) const SERVER_VERIFIED_CONTEXT: &str = "cag-stage-b-live";
+
+/// Filters the succeeded executions of one SHA down to the ones whose producer is allowed to
+/// speak for the context they claim: a repository validation may attest a repository
+/// verification, while `SERVER_VERIFIED_CONTEXT` is reserved for the registered server
+/// verifier's own execution.
+fn trusted_executions_for(
+    rows: Vec<(Uuid, String, Option<String>)>,
+) -> Vec<(Uuid, String)> {
+    rows.into_iter()
+        .filter(|(_, context, producer)| {
+            let reserved = context.ends_with(&format!("/{SERVER_VERIFIED_CONTEXT}"));
+            !reserved || producer.as_deref() == Some("platform_server_verifier")
+        })
+        .map(|(id, context, _)| (id, context))
+        .collect()
+}
+
 fn build_scenario_evidence(
     requirement: &str,
     requirement_text: &str,
@@ -367,8 +389,8 @@ pub async fn required_scenario_blockers(
     let allocation = spec::scenario_identity::ScenarioAllocation::from_pairs(allocation_rows);
     // Trust (design D6, owner review §2): succeeded validation executions for the pinned
     // SHA are the only source a check run's claimed execution id may be verified against.
-    let trusted_executions: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, manifest->>'check_context' FROM validation_execution \
+    let trusted_executions: Vec<(Uuid, String)> = trusted_executions_for(sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+        "SELECT id, manifest->>'check_context', manifest->'producer'->>'kind' FROM validation_execution \
          WHERE repo_id = $1 AND implementation_sha = $2 AND status = 'succeeded'",
     )
     .bind(repo_id.as_uuid())
@@ -379,7 +401,7 @@ pub async fn required_scenario_blockers(
         common::Error::Other(format!(
             "failed to read validation executions for repo {repo_id}: {e}"
         ))
-    })?;
+    })?);
     // Design D8: one slug resolving to more than one spec change (two Systems carrying the
     // same slug, both pinned to this merge request through this repository) is an ambiguous
     // binding — fail-closed, never an arbitrary pick of one baseline. The current schema
@@ -1040,8 +1062,8 @@ pub async fn run_and_publish(
     // Trust (design D6, owner review §2): the same succeeded-execution verification the
     // synchronous gate applies — the structural check must not trust check-run details
     // either.
-    let trusted_executions: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, manifest->>'check_context' FROM validation_execution \
+    let trusted_executions: Vec<(Uuid, String)> = trusted_executions_for(sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+        "SELECT id, manifest->>'check_context', manifest->'producer'->>'kind' FROM validation_execution \
          WHERE repo_id = $1 AND implementation_sha = $2 AND status = 'succeeded'",
     )
     .bind(repo_id.as_uuid())
@@ -1052,7 +1074,7 @@ pub async fn run_and_publish(
         common::Error::Other(format!(
             "failed to read validation executions for repo {repo_id}: {e}"
         ))
-    })?;
+    })?);
     type ChangeRow = (Uuid, Uuid, String, String);
     let rows: Vec<ChangeRow> = sqlx::query_as(
         "SELECT rc.id, rc.spec_change_id, sc.slug, rc.status \

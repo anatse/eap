@@ -980,3 +980,41 @@ async fn live_fixture_verifier_is_idempotent_and_recomputes() {
 
     let _ = (f.system_id, f.fixture_repository_change_id);
 }
+
+/// (l) The reserved live context cannot be self-attested: replacing the verifier's own
+/// execution with a repository-validation row of the SAME id and context — leaving the
+/// verifier's fully-formed check run untouched — must still leave the obligation held,
+/// because only the producer marker can speak for the reserved context.
+#[tokio::test]
+async fn live_fixture_verifier_context_cannot_be_self_attested_by_a_repository_validation() {
+    let f = live_fixture().await;
+    let verdict = f.verify().await;
+    assert!(verdict.passed, "{:?}", verdict.gaps);
+
+    sqlx::query("DELETE FROM validation_execution WHERE id = $1")
+        .bind(verdict.execution_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let manifest = serde_json::json!({ "check_context": verdict.check_context });
+    sqlx::query(
+        "INSERT INTO validation_execution (id, repo_id, subject, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage) \
+         VALUES ($1, $2, 'validation-runner', $3, $4, $5, $6, 'succeeded', 'terminal')",
+    )
+    .bind(verdict.execution_id)
+    .bind(f.repo_id.as_uuid())
+    .bind(f.acceptance_sha.to_string())
+    .bind(&manifest)
+    .bind(Sha256::digest(manifest.to_string()).iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    .bind(format!("validation-{}", Uuid::new_v4().simple()))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let blocked = f.blockers_at(&f.acceptance_sha).await;
+    assert!(
+        blocked.iter().any(|b| b.contains("Живой fixture-MR проходит обычный Merge Gate до acceptance")),
+        "a repository validation must not speak for the reserved live context: {blocked:?}"
+    );
+}
