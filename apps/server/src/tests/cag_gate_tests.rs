@@ -1687,6 +1687,35 @@ async fn an_untraceable_accepted_delta_change_fails_closed() {
     // defense-in-depth guard (the existing design D8 comment), not a reachable state.
 }
 
+#[tokio::test]
+async fn inherited_deltas_need_no_provenance_but_moving_them_out_of_specs_does() {
+    let mut f = correction_fixture(FixProv::None, true).await;
+    let git = f.state.git_backend.as_ref();
+    let signature = git::Signature { name: "Test".to_owned(), email: "test@example.invalid".to_owned() };
+    let tree = git.write_tree_with_files(f.repo_id, f.seed_sha.clone(), &[git::FileOp::Write {
+        path: "web/ui.txt".to_owned(), mode: git::FileMode::Regular, content: b"UI only\n".to_vec(),
+    }]).await.unwrap();
+    f.head = git.create_commit(f.repo_id, tree, std::slice::from_ref(&f.seed_sha), signature.clone(), "UI only")
+        .await.unwrap();
+    let blockers = f.blockers().await;
+    assert!(blockers.is_empty(), "inherited deltas do not belong to the UI change: {blockers:?}");
+
+    let path = format!("openspec/changes/{}/specs/trace-cap/spec.md", f.slug);
+    let tree = git.write_tree_with_files(f.repo_id, f.head.clone(), &[
+        git::FileOp::Delete { path },
+        git::FileOp::Write {
+            path: "notes.md".to_owned(), mode: git::FileMode::Regular, content: FIX_ACCEPTED.as_bytes().to_vec(),
+        },
+    ]).await.unwrap();
+    f.head = git.create_commit(f.repo_id, tree, std::slice::from_ref(&f.head), signature, "move the accepted delta")
+        .await.unwrap();
+    let blockers = f.blockers().await;
+    assert!(
+        blockers.iter().any(|blocker| blocker.contains(&f.slug) && blocker.contains("no traceability")),
+        "moving the accepted delta outside specs still changes its original slug: {blockers:?}",
+    );
+}
+
 /// Cases 7 + 8 — the live fixture sequence, end to end: seed merge → missing snapshot →
 /// adoption → replacement amendment → trusted exact-SHA acceptance for the kept scenario →
 /// attempt to drop the unauthorized scenario. Before the correction this silently passed;
