@@ -363,7 +363,7 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
     fact!(
         eval,
         "trusted_acceptance_kept",
-        check_trusted_acceptance(state, repo_id, &candidate_sha, &baseline_kept).await
+        check_trusted_acceptance(state, repo_id, &candidate_sha, candidate_kept).await
     );
     fact!(
         eval,
