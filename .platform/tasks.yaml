@@ -188,3 +188,8 @@ tasks:
     contexts: [ci/cag-gate-suite]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "cag_gate_tests::", "--", "--test-threads=1"]
+  - id: noop-evidence
+    type: test
+    contexts: [ci/noop-evidence]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "checks_review_tests::the_declared_check_of_a_task_runs_on_its_base_and_its_log_decides_the_verdict", "--", "--test-threads=1"]
