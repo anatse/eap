@@ -2835,6 +2835,8 @@
     "description": "Review data is sent only to selected organization providers whose declared data residency is included below. Unknown regions block review.",
     "loading": "Loading provider policy…",
     "unconfigured": "No provider policy is configured; managed review stays disabled.",
+    "allowed_providers": "Allowed providers for AI review",
+    "select_provider": "Select at least one provider to save the policy.",
     "no_providers": "No providers are registered in this organization.",
     "residency": "region: {{region}}",
     "unknown": "unknown",
