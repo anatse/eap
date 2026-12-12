@@ -71,7 +71,25 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
             problems.push(problem("missing_file", name, format!("{name} is empty")));
         }
     }
-    if files.specs.is_empty() || files.specs.iter().all(|(_, text)| text.trim().is_empty()) {
+    // D-01 (REQ-SDEL-001): the classification a proposal declares governs what it must
+    // carry, and it cannot route around the specification of new functionality. An absent
+    // `change.yaml` is a `functional` change (the historical default).
+    let class_file = if files.change.trim().is_empty() {
+        Default::default()
+    } else {
+        match parse_change_class_file(files.change) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                problems.push(problem("change_class_unreadable", "change.yaml", error));
+                Default::default()
+            }
+        }
+    };
+    let class = class_file.change_class.clone().unwrap_or_else(|| "functional".to_owned());
+    // REQ-SDEL-002: a correction that cites the stable requirements it corrects needs no
+    // normative delta -- not even a `specs/` stub. Every other class still does.
+    let no_delta_correction = class == "implementation_correction" && !class_file.requirements.is_empty();
+    if (files.specs.is_empty() || files.specs.iter().all(|(_, text)| text.trim().is_empty())) && !no_delta_correction {
         problems.push(problem("missing_file", "specs", "the change carries no spec delta"));
     }
 
@@ -121,21 +139,7 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
         }
     }
 
-    // D-01 (REQ-SDEL-001): the classification a proposal declares governs what it must
-    // carry, and it cannot route around the specification of new functionality. An absent
-    // `change.yaml` is a `functional` change (the historical default).
-    let class_file = if files.change.trim().is_empty() {
-        Default::default()
-    } else {
-        match parse_change_class_file(files.change) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                problems.push(problem("change_class_unreadable", "change.yaml", error));
-                Default::default()
-            }
-        }
-    };
-    let class = class_file.change_class.clone().unwrap_or_else(|| "functional".to_owned());
+    // D-01 (REQ-SDEL-001): the class rules below share the parsed file above.
     if class == "functional" && delta_requirements == 0 {
         problems.push(problem(
             "functional_without_delta",
@@ -356,6 +360,33 @@ mod tests {
         assert!(found.iter().any(|p| p.code == "correction_without_refs"), "{found:?}");
         let with_refs = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\n";
         assert!(!run_class(with_refs, "").iter().any(|p| p.code == "correction_without_refs"), "{:?}", run_class(with_refs, ""));
+    }
+
+    /// REQ-SDEL-002: refs to existing requirements are the whole contract of a
+    /// no-delta correction; it is accepted with no `specs/` file at all, and with
+    /// the explicit no-normative-delta stub an adopted baseline may carry.
+    #[test]
+    fn an_implementation_correction_with_refs_is_accepted_without_a_normative_delta() {
+        let with_refs = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\n";
+        assert_eq!(run_class(with_refs, ""), vec![], "a no-delta correction with refs must be accepted");
+        let declared_none = "# model-display Specification\n\n> Normative delta: none.\n";
+        assert_eq!(run_class(with_refs, declared_none), vec![], "the explicit no-delta stub must stay accepted");
+    }
+
+    /// REQ-SDEL-001/002: only a correction with refs earns the no-delta exemption;
+    /// a functional change without a delta is still refused, and a real normative
+    /// delta on another class is still validated as before.
+    #[test]
+    fn a_normative_delta_is_still_required_and_validated_outside_the_correction_exemption() {
+        assert!(run_class("", "").iter().any(|p| p.code == "functional_without_delta"));
+        let with_refs_but_functional = "change_class: functional\nrequirements:\n  - id: REQ-XYZ-001\n    relation: touches\n";
+        assert!(run_class(with_refs_but_functional, "").iter().any(|p| p.code == "functional_without_delta"));
+
+        let violation = SPEC.replace("## ADDED Requirements", "## MODIFIED Requirements").replace(" MUST ", " ");
+        for class in ["technical_improvement", "operational"] {
+            let found = run_class(&format!("change_class: {class}\n"), &violation);
+            assert!(found.iter().any(|p| p.code == "requirement_without_normative_word"), "{class}: {found:?}");
+        }
     }
 
     #[test]
