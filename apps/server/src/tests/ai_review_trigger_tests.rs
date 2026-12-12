@@ -441,6 +441,73 @@ async fn a_new_head_supersedes_the_previous_run_and_redelivery_is_a_no_op() {
 }
 
 #[tokio::test]
+async fn target_push_requeues_the_same_head_at_its_new_merge_base() {
+    let fixture = fixture(false, "Add a thing AI Review").await;
+    let git = fixture.state.git_backend.as_ref();
+    let base = crate::merge_requests::resolve_branch_tip(git, fixture.repo, "main")
+        .await
+        .unwrap();
+    let intermediate = common::Oid::new(fixture.head.clone()).unwrap();
+    let tree = git
+        .write_tree_with_files(
+            fixture.repo,
+            intermediate.clone(),
+            &[git::FileOp::Write {
+                path: "more.txt".to_owned(),
+                mode: git::FileMode::Regular,
+                content: b"source-only work\n".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    let head = git
+        .create_commit(
+            fixture.repo,
+            tree,
+            std::slice::from_ref(&intermediate),
+            git::Signature {
+                name: "Test".to_owned(),
+                email: "test@example.invalid".to_owned(),
+            },
+            "source-only work",
+        )
+        .await
+        .unwrap();
+    git.update_ref(fixture.repo, "refs/heads/feature", intermediate.clone(), head.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        fire(&fixture, crate::events::MERGE_REQUEST_OPENED_TOPIC, opened(&fixture)).await,
+        HandlerOutcome::Handled
+    ));
+
+    git.update_ref(fixture.repo, "refs/heads/main", base.clone(), intermediate.clone())
+        .await
+        .unwrap();
+    let event = serde_json::json!({
+        "repo": fixture.repo.to_string(), "ref": "refs/heads/main",
+        "old": base.as_str(), "new": intermediate.as_str(),
+    });
+    for _ in 0..2 {
+        assert!(matches!(
+            fire(&fixture, crate::events::REPOSITORY_UPDATED_TOPIC, event.clone()).await,
+            HandlerOutcome::Handled
+        ));
+    }
+
+    let snapshots: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT head_sha, base_sha, state, generation FROM ai_review_run WHERE mr_id = $1",
+    )
+    .bind(fixture.mr)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(snapshots.len(), 2, "target push must queue one replacement: {snapshots:?}");
+    assert!(snapshots.contains(&(head.to_string(), base.to_string(), "cancelled".to_owned(), 1)));
+    assert!(snapshots.contains(&(head.to_string(), intermediate.to_string(), "queued".to_owned(), 1)));
+}
+
+#[tokio::test]
 async fn reopening_with_the_marker_queues_a_run() {
     let fixture = fixture(false, "Add a thing AI Review").await;
     fixture

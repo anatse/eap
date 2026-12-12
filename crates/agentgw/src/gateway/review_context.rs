@@ -3,6 +3,7 @@
 use crate::context_search_lane::SearchLane;
 use crate::context_select::{ItemKind, ItemSource, SelectedItem, Selection, digest};
 use crate::*;
+use metadata::AgentRunPathPolicyRepository as _;
 use serde_json::{Value, json};
 
 const MAX_REVIEW_CONTEXT_BYTES: usize = 160 * 1024;
@@ -19,6 +20,7 @@ struct ReviewContextSource {
     source_branch: String,
     title: String,
     description: String,
+    review_language: String,
     context_manifest: Option<Value>,
     context_blocker: Option<String>,
 }
@@ -47,7 +49,10 @@ impl AgentGateway {
             return Ok(None);
         };
         let source: Option<ReviewContextSource> = sqlx::query_as(
-            "SELECT r.id, r.mr_id, r.head_sha, r.base_sha, mr.source_repo_id, mr.source_branch, mr.title, mr.description,
+            "SELECT r.id, r.mr_id, r.head_sha, r.base_sha, mr.source_repo_id, mr.source_branch,
+                    COALESCE(r.mr_snapshot->>'title', mr.title) AS title,
+                    COALESCE(r.mr_snapshot->>'description', mr.description) AS description,
+                    COALESCE(r.mr_snapshot->>'language', 'en') AS review_language,
                     r.context_manifest, r.context_blocker
              FROM ai_review_process_task pt
              JOIN ai_review_run r ON r.id = pt.review_run_id
@@ -259,6 +264,13 @@ impl AgentGateway {
     ) -> Result<Result<Value, String>, McpError> {
         let base = common::Oid::new(input.base_sha.clone()).map_err(read_error)?;
         let head = common::Oid::new(input.head_sha.clone()).map_err(read_error)?;
+        // The coding grant's default write scope does not define review coverage.
+        let policy = metadata::PostgresAgentRunPathPolicyRepository::new(self.db_pool.clone())
+            .resolve_for(repo_id, &["*".to_owned()])
+            .await
+            .map_err(read_error)?;
+        let allowed_path_globs = policy.allowed_path_globs;
+        let path_policy_source = policy.source.as_str();
         let diff = self
             .git_backend
             .diff_tree(
@@ -289,9 +301,7 @@ impl AgentGateway {
                 }
                 _ => &file.path,
             };
-            if !review_path_is_included(&file.path)
-                || !review_path_is_included(old_path)
-                || file.is_binary
+            if !review_diff_file_is_included(file, old_path, &allowed_path_globs)
             {
                 omitted_count += 1;
                 if omitted_paths.len() < 20 {
@@ -360,6 +370,7 @@ impl AgentGateway {
             "omitted_files": omitted_count,
             "truncated_files": truncated_count,
             "omitted_path_samples": omitted_paths,
+            "path_policy_source": path_policy_source,
         });
         let provenance: Option<ReviewChange> = sqlx::query_as(
             "SELECT rc.id AS repository_change_id, sc.id AS spec_change_id, sc.system_id,
@@ -469,6 +480,7 @@ impl AgentGateway {
             "identity": format!("review:{}", input.id),
             "source": { "repository_id": repo_id.as_uuid(), "source_sha": input.head_sha, "source_repository_id": source_repo.as_uuid(), "base_sha": input.base_sha },
             "merge_request": { "id": input.mr_id, "title": input.title, "description": input.description },
+            "language": input.review_language,
             "files": files, "diff_coverage": diff_coverage, "change": change, "provenance": provenance, "architecture": architecture,
             "business_goals": goals, "active_requirements": requirements,
             "repository_checks": { "tasks": checks, "runs": check_runs },
@@ -557,7 +569,17 @@ impl AgentGateway {
 
 const MAX_REVIEW_DIFF_BYTES: usize = 96 * 1024;
 
-fn review_path_is_included(path: &str) -> bool {
+fn review_diff_file_is_included(
+    file: &git::FileChange,
+    old_path: &str,
+    allowed_path_globs: &[String],
+) -> bool {
+    !file.is_binary
+        && review_path_is_included(&file.path, allowed_path_globs)
+        && review_path_is_included(old_path, allowed_path_globs)
+}
+
+fn review_path_is_included(path: &str, allowed_path_globs: &[String]) -> bool {
     const EXCLUDED_DIRECTORIES: &[&str] = &[
         "vendor", "third_party", "node_modules", "target", "dist", "build", "generated", "gen",
     ];
@@ -566,9 +588,11 @@ fn review_path_is_included(path: &str) -> bool {
     ];
     let mut segments = path.split('/');
     let filename = segments.next_back().unwrap_or(path);
-    !segments.any(|segment| EXCLUDED_DIRECTORIES.contains(&segment))
+    !git::has_binary_extension(path)
+        && !segments.any(|segment| EXCLUDED_DIRECTORIES.contains(&segment))
         && !matches!(filename, "Cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml")
         && !GENERATED_SUFFIXES.iter().any(|suffix| filename.ends_with(suffix))
+        && allowed_path_globs.iter().any(|glob| git::glob::glob_covers_path(glob, path))
 }
 
 fn review_file_priority(path: &str) -> u8 {
@@ -578,37 +602,6 @@ fn review_file_priority(path: &str) -> u8 {
         2
     } else {
         0
-    }
-}
-
-#[cfg(test)]
-mod review_diff_policy_tests {
-    use super::{review_file_priority, review_path_is_included};
-
-    #[test]
-    fn vendored_generated_binary_like_and_lock_paths_are_excluded() {
-        for path in [
-            "vendor/lib/src.rs",
-            "crates/app/third_party/lib.rs",
-            "web/node_modules/pkg/index.ts",
-            "target/generated.rs",
-            "src/client.generated.ts",
-            "src/types.pb.go",
-            "web/app.min.js",
-            "web/app.js.map",
-            "Cargo.lock",
-        ] {
-            assert!(!review_path_is_included(path), "{path} must be omitted");
-        }
-        assert!(review_path_is_included("crates/server/src/lib.rs"));
-        assert!(review_path_is_included("openspec/changes/example/specs/code-review/spec.md"));
-    }
-
-    #[test]
-    fn source_files_precede_tests_and_documentation_within_the_diff_budget() {
-        assert!(review_file_priority("src/review.rs") < review_file_priority("tests/review.rs"));
-        assert!(review_file_priority("tests/review.rs") < review_file_priority("README.md"));
-        assert_eq!(review_file_priority("src/review.rs"), review_file_priority("src/review.ts"));
     }
 }
 
@@ -647,4 +640,127 @@ fn proposal_goals(proposal: &str) -> Option<&str> {
         }
     }
     Some(proposal.get(start..)?.trim()).filter(|s| start > 0 && !s.is_empty())
+}
+
+#[cfg(test)]
+mod review_diff_policy_tests {
+    use super::{review_diff_file_is_included, review_file_priority, review_path_is_included};
+    use common::{Oid, RepoId};
+    use git::{DiffBudget, FileMode, FileOp, GitBackend, GitBinaryBackend, Signature};
+    use storage::LocalFilesystemRepositoryStorage;
+
+    #[test]
+    fn vendored_generated_binary_like_and_lock_paths_are_excluded() {
+        let allow_all = vec!["*".to_owned()];
+        for path in [
+            "vendor/lib/src.rs",
+            "crates/app/third_party/lib.rs",
+            "web/node_modules/pkg/index.ts",
+            "target/generated.rs",
+            "src/client.generated.ts",
+            "src/types.pb.go",
+            "web/app.min.js",
+            "web/app.js.map",
+            "Cargo.lock",
+        ] {
+            assert!(!review_path_is_included(path, &allow_all), "{path} must be omitted");
+        }
+        assert!(review_path_is_included("crates/server/src/lib.rs", &allow_all));
+        assert!(review_path_is_included("openspec/changes/example/specs/code-review/spec.md", &allow_all));
+    }
+
+    #[tokio::test]
+    async fn real_git_diff_applies_path_policy_and_fallback_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let repo_id = RepoId::generate();
+        backend.create_repo(repo_id).await.unwrap();
+
+        let base_tree = backend
+            .write_tree_with_files(
+                repo_id,
+                Oid::new(git::EMPTY_TREE_OID.to_owned()).unwrap(),
+                &[
+                    FileOp::Write {
+                        path: "src/service.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn before() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "src/generated/client.generated.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn old_generated() {}\\n".to_vec(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let author = Signature {
+            name: "review-context-test".into(),
+            email: "review-context-test@example.invalid".into(),
+        };
+        let base = backend
+            .create_commit(repo_id, base_tree, &[], author.clone(), "base")
+            .await
+            .unwrap();
+        let head_tree = backend
+            .write_tree_with_files(
+                repo_id,
+                base.clone(),
+                &[
+                    FileOp::Write {
+                        path: "src/service.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn after() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "src/generated/client.generated.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"fn new_generated() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "vendor/lib.rs".into(),
+                        mode: FileMode::Regular,
+                        content: b"pub fn vendored() {}\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "docs/guide.md".into(),
+                        mode: FileMode::Regular,
+                        content: b"documentation\\n".to_vec(),
+                    },
+                    FileOp::Write {
+                        path: "data/payload.bin".into(),
+                        mode: FileMode::Regular,
+                        content: vec![0, 1, 2, 255],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let head = backend
+            .create_commit(repo_id, head_tree, std::slice::from_ref(&base), author, "review changes")
+            .await
+            .unwrap();
+        let diff = backend
+            .diff_tree(repo_id, base, head, DiffBudget::new(262_144))
+            .await
+            .unwrap();
+
+        let policy = vec!["src/**".to_owned()];
+        let included: Vec<_> = diff
+            .files
+            .iter()
+            .filter(|file| review_diff_file_is_included(file, &file.path, &policy))
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(included, ["src/service.rs"]);
+        assert_eq!(diff.files.len() - included.len(), 4);
+    }
+
+    #[test]
+    fn source_files_precede_tests_and_documentation_within_the_diff_budget() {
+        assert!(review_file_priority("src/review.rs") < review_file_priority("tests/review.rs"));
+        assert!(review_file_priority("tests/review.rs") < review_file_priority("README.md"));
+        assert_eq!(review_file_priority("src/review.rs"), review_file_priority("src/review.ts"));
+    }
 }

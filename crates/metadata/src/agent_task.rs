@@ -325,6 +325,11 @@ pub trait AgentTaskRepository: Send + Sync {
     /// a later adoption starts released instead of re-holding. Returns the number of tasks moved.
     async fn release_execution_for_change(&self, repository_change_id: Uuid, repo_id: RepoId, actor: &str, reason: &str) -> Result<u64>;
 
+    /// SDEL L4 (REQ-SDEL-004/005): re-hold the whole repository change, stronger than any task-level release. It does not
+    /// rewrite individual task execution states (a task-specific hold survives both directions). Returns the number of
+    /// tasks now effectively held by the change.
+    async fn hold_execution_for_change(&self, repository_change_id: Uuid, repo_id: RepoId, actor: &str, reason: &str) -> Result<u64>;
+
     /// `in_progress -> blocked`, clearing the active claim. This is used when
     /// an execution cannot safely continue until a human clarifies the
     /// approved intent; it is idempotent for an already-blocked task.
@@ -484,11 +489,53 @@ pub async fn cancel_pending_retries(conn: &mut sqlx::PgConnection, task_ids: &[U
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| Error::Other(e.to_string()))?;
-    // evidence-graph REQ-EVG-003: a run cancelled here is terminal like any other, so it leaves its report too, in this transaction.
+    finish_cancelled_runs(conn, cancelled).await
+}
+
+pub(crate) async fn cancel_review_tasks(
+    conn: &mut sqlx::PgConnection,
+    task_ids: &[Uuid],
+) -> Result<()> {
+    if task_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE agent_task SET status = 'cancelled', blocked_reason = NULL, updated_at = now()
+         WHERE id = ANY($1) AND status IN ('open', 'in_progress', 'blocked')",
+    )
+    .bind(task_ids)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    cancel_pending_retries(conn, task_ids).await?;
+    let cancelled: Vec<CancelledRun> = sqlx::query_as(
+        "UPDATE agent_run SET status = 'cancelled', outcome = 'cancelled', finished_at = now(), updated_at = now()
+         WHERE agent_task_id = ANY($1) AND status IN ('created', 'running', 'waiting_feedback', 'waiting_human', 'waiting_external')
+         RETURNING id, repo_id, subject, repository_change_id, agent_task_id, grant_id",
+    )
+    .bind(task_ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    finish_cancelled_runs(conn, cancelled).await
+}
+
+async fn finish_cancelled_runs(
+    conn: &mut sqlx::PgConnection,
+    cancelled: Vec<CancelledRun>,
+) -> Result<()> {
     for run in &cancelled {
         evidence::record_agent_reported(
             &mut *conn,
-            &evidence::AgentReport { repo_id: RepoId::new(run.repo_id), run_id: run.id, subject: &run.subject, status: "cancelled", outcome: Some("cancelled"), repository_change_id: run.repository_change_id, agent_task_id: run.agent_task_id },
+            &evidence::AgentReport {
+                repo_id: RepoId::new(run.repo_id),
+                run_id: run.id,
+                subject: &run.subject,
+                status: "cancelled",
+                outcome: Some("cancelled"),
+                repository_change_id: run.repository_change_id,
+                agent_task_id: run.agent_task_id,
+            },
         )
         .await?;
     }
@@ -499,6 +546,37 @@ pub async fn cancel_pending_retries(conn: &mut sqlx::PgConnection, task_ids: &[U
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
     Ok(())
+}
+
+pub(crate) async fn reopen_cancelled_task(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<AgentTask> {
+    // The row is locked for the whole move: a claim or a dispatch cannot start a run between the check and the write.
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
+        .bind(id).fetch_optional(&mut *conn).await.map_err(|e| Error::Other(e.to_string()))?;
+    let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
+    // A task a person closed by mistake (`done`) returns by the same decision as a cancelled one.
+    if status != "cancelled" && status != "done" {
+        return Err(Error::Conflict(format!("agent task {id} is {status}, neither cancelled nor done")));
+    }
+    if task_has_live_run(conn, id).await? {
+        return Err(Error::Conflict(format!("agent task {id} has a run under way; it cannot return to the queue now")));
+    }
+    // Free the keys of the intents that ended: the key is unique, so a closed intent would answer every new reservation of
+    // this task as "already reconciled". The row, its retries and runs stay as history.
+    sqlx::query(
+        "UPDATE managed_job_intent
+            SET dedup_key = dedup_key || ':returned:' || id, operation_key = operation_key || ':returned:' || id, updated_at = now()
+          WHERE task_id = $1 AND state = 'blocked' AND dedup_key NOT LIKE '%:returned:%'",
+    ).bind(id).execute(&mut *conn).await.map_err(|e| Error::Other(e.to_string()))?;
+    let unblocked = unblocked_predicate();
+    let query = format!(
+        "UPDATE agent_task
+            SET status = CASE WHEN {unblocked} THEN 'open' ELSE 'blocked' END,
+                blocked_reason = CASE WHEN {unblocked} THEN NULL ELSE 'dependencies' END,
+                claimed_by = NULL, claimed_at = NULL, completed_at = NULL, updated_at = now()
+          WHERE id = $1 RETURNING {TASK_COLUMNS}"
+    );
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(&mut *conn).await.map_err(|e| Error::Other(e.to_string()))?;
+    row_to_task(row)
 }
 
 pub struct PostgresAgentTaskRepository {
@@ -1197,6 +1275,37 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
         Ok(u64::try_from(released).unwrap_or(u64::MAX))
     }
 
+    async fn hold_execution_for_change(&self, repository_change_id: Uuid, repo_id: RepoId, actor: &str, reason: &str) -> Result<u64> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
+        let changed = sqlx::query(
+            "UPDATE repository_change SET execution_release = 'held', execution_release_at = now(), \
+                    execution_release_by = $2, execution_release_reason = $3 \
+              WHERE id = $1 AND repo_id = $4",
+        )
+        .bind(repository_change_id)
+        .bind(actor)
+        .bind(reason)
+        .bind(repo_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?
+        .rows_affected();
+        if changed == 0 {
+            return Err(Error::NotFound(format!("repository change {repository_change_id}")));
+        }
+        // The change hold does not rewrite task rows: a task-specific hold is kept, and tasks without one are now held by
+        // the change. The count is the number of tasks whose effective state the change hold now governs.
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM agent_task WHERE repository_change_id = $1 AND (execution_release IS NULL OR execution_release = 'released')",
+        )
+        .bind(repository_change_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
+        Ok(u64::try_from(held).unwrap_or(u64::MAX))
+    }
+
     async fn block(&self, id: Uuid, claimant: &str) -> Result<AgentTask> {
         // A repeated call on an already-blocked task keeps the reason it was blocked for.
         let query = format!("UPDATE agent_task SET status = 'blocked', blocked_reason = COALESCE(blocked_reason, 'clarification'), \
@@ -1212,35 +1321,9 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
 
     async fn reopen_cancelled(&self, id: Uuid) -> Result<AgentTask> {
         let mut tx = self.pool.begin().await.map_err(|e| Error::Other(e.to_string()))?;
-        // The row is locked for the whole move: a claim or a dispatch cannot start a run between the check and the write.
-        let status: Option<String> = sqlx::query_scalar("SELECT status FROM agent_task WHERE id = $1 FOR UPDATE")
-            .bind(id).fetch_optional(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        let Some(status) = status else { return Err(Error::NotFound(format!("agent task {id}"))); };
-        // A task a person closed by mistake (`done`) returns by the same decision as a cancelled one.
-        if status != "cancelled" && status != "done" {
-            return Err(Error::Conflict(format!("agent task {id} is {status}, neither cancelled nor done")));
-        }
-        if task_has_live_run(&mut tx, id).await? {
-            return Err(Error::Conflict(format!("agent task {id} has a run under way; it cannot return to the queue now")));
-        }
-        // Free the keys of the intents that ended: the key is unique, so a closed intent would answer every new reservation of
-        // this task as "already reconciled". The row, its retries and runs stay as history.
-        sqlx::query(
-            "UPDATE managed_job_intent
-                SET dedup_key = dedup_key || ':returned:' || id, operation_key = operation_key || ':returned:' || id, updated_at = now()
-              WHERE task_id = $1 AND state = 'blocked' AND dedup_key NOT LIKE '%:returned:%'",
-        ).bind(id).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
-        let unblocked = unblocked_predicate();
-        let query = format!(
-            "UPDATE agent_task
-                SET status = CASE WHEN {unblocked} THEN 'open' ELSE 'blocked' END,
-                    blocked_reason = CASE WHEN {unblocked} THEN NULL ELSE 'dependencies' END,
-                    claimed_by = NULL, claimed_at = NULL, completed_at = NULL, updated_at = now()
-              WHERE id = $1 RETURNING {TASK_COLUMNS}"
-        );
-        let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
+        let task = reopen_cancelled_task(&mut tx, id).await?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
-        row_to_task(row)
+        Ok(task)
     }
 
     async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask> {
@@ -1709,6 +1792,42 @@ mod tests {
         let manual = tasks.create(Uuid::new_v4(), implementation_repo, "manual", "", AgentTaskPriority::Normal, "owner", None, None, &[]).await.unwrap();
         assert_eq!(manual.execution_release, "released");
         assert_eq!(tasks.claim(manual.id, "worker").await.unwrap().status, AgentTaskStatus::InProgress);
+    }
+
+    /// SDEL L4 (REQ-SDEL-004/005): re-holding the whole change after a release blocks claims again without rewriting the
+    /// task rows, and a task-specific hold survives it.
+    #[tokio::test]
+    async fn change_hold_again_does_not_rewrite_task_state_and_a_task_hold_survives() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let implementation_repo = make_repo(&pool).await;
+        let spec_repo = make_repo(&pool).await;
+        let (system_id, spec_change_id, repository_change_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')").bind(system_id).bind(format!("ecu-{system_id}")).bind(format!("ecu_{}", &system_id.simple().to_string()[..16])).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', 'sha')").bind(spec_repo.as_uuid()).bind(system_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, 'ecu-change', 'sha')").bind(spec_change_id).bind(system_id).bind(spec_repo.as_uuid()).execute(&pool).await.unwrap();
+        let mut ids = Vec::new();
+        for (position, number) in ["1.1", "1.2"].into_iter().enumerate() {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO spec_change_task (id, spec_change_id, section, number, text, done, position) VALUES ($1, $2, 'Plan', $3, 'Do it', false, $4)").bind(id).bind(spec_change_id).bind(number).bind(position as i32).execute(&pool).await.unwrap();
+            ids.push(id);
+        }
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'PLANNED')").bind(repository_change_id).bind(spec_change_id).bind(implementation_repo.as_uuid()).execute(&pool).await.unwrap();
+        let tasks = PostgresAgentTaskRepository::new(pool.clone());
+        let adopted = tasks.adopt(spec_change_id, repository_change_id, implementation_repo, "ecu-change", "adopter", &ids).await.unwrap();
+        let task_ids: Vec<Uuid> = adopted.iter().map(|task| task.id).collect();
+        tasks.release_execution_for_change(repository_change_id, implementation_repo, "owner", "ready").await.unwrap();
+        assert_eq!(tasks.hold_execution(task_ids[1], "owner", "hold me").await.unwrap().execution_release, "held");
+
+        // The change hold governs only the task without its own hold, and blocks its claim again.
+        assert_eq!(tasks.hold_execution_for_change(repository_change_id, implementation_repo, "owner", "pause").await.unwrap(), 1);
+        let (change_release,): (String,) = sqlx::query_as("SELECT execution_release FROM repository_change WHERE id = $1").bind(repository_change_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(change_release, "held");
+        assert!(tasks.claim(task_ids[0], "worker").await.is_err(), "the change hold blocks the claim again");
+        assert_eq!(tasks.get(task_ids[1]).await.unwrap().execution_release, "held", "the change hold does not rewrite the task row, and the task hold is kept");
+        assert!(tasks.claim(task_ids[1], "worker").await.is_err());
+        // A task-level release does not bypass the change hold either.
+        assert_eq!(tasks.release_execution(task_ids[1], "owner", "task ready").await.unwrap().execution_release, "released");
+        assert!(tasks.claim(task_ids[1], "worker").await.is_err(), "a task release does not bypass the change hold");
     }
 
     /// SDEL L1 (REQ-SDEL-005): release is idempotent; a released dependent waits for its DAG blocker and becomes claimable

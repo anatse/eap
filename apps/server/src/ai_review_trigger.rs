@@ -162,7 +162,7 @@ async fn handle_push(deps: &AiReviewTriggerDeps<'_>, payload: &[u8]) -> HandlerO
     let repo_id = RepoId::new(repo_uuid);
     let open = match deps
         .merge_requests
-        .find_open_by_source(repo_id, branch)
+        .find_open_touching(repo_id, branch)
         .await
     {
         Ok(open) => open,
@@ -177,7 +177,8 @@ async fn handle_push(deps: &AiReviewTriggerDeps<'_>, payload: &[u8]) -> HandlerO
             && mr.source_repo_id == repo_id
             && mr.target_repo_id == repo_id
     }) {
-        match apply(deps, &mr, Some(&event.new)).await {
+        let head_hint = (mr.source_branch == branch).then_some(event.new.as_str());
+        match apply(deps, &mr, head_hint).await {
             HandlerOutcome::Handled => {}
             other => return other,
         }
@@ -293,8 +294,8 @@ fn tag_specificity(pattern: &str, tag: &str) -> Option<(bool, usize)> {
 }
 
 /// Decides what the current state of `mr` deserves. `head_hint` is the pushed
-/// SHA for a `repository-updated` event; on a title/status event the head is
-/// resolved from the source ref, and the merge base is always recomputed live.
+/// SHA from a source-branch push. The head and merge base are resolved live
+/// for every event, including pushes to the target branch.
 async fn apply(
     deps: &AiReviewTriggerDeps<'_>,
     mr: &MergeRequest,

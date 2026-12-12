@@ -1081,7 +1081,7 @@ pub(crate) async fn verified_noop_is_legitimate(state: &AppState, repo_id: RepoI
     };
     let recorded = state.check_runs.list_check_runs(repo_id, &sha).await?;
     let detail = |run: &metadata::CheckRun, key: &str| run.details.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
-    Ok(declared.iter().all(|execution| {
+    Ok(declared.iter().all(|(_capability, execution)| {
         let binding = &execution.binding;
         let context = format!("{}{}/{}", agentgw::ACCEPTANCE_CHECK_PREFIX, binding.scenario_key, binding.context.clone().unwrap_or_default());
         recorded.iter().find(|run| run.context == context).is_some_and(|run| {

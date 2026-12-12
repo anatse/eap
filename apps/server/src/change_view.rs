@@ -119,8 +119,8 @@ pub async fn get_change_view(
         return authn::forbidden(error);
     }
 
-    let change: Option<(Uuid, Option<Uuid>, String, String)> = match sqlx::query_as(
-        "SELECT id, spec_change_id, kind, status FROM repository_change WHERE id = $1 AND repo_id = $2",
+    let change: Option<(Uuid, Option<Uuid>, String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT id, spec_change_id, kind, status, execution_release, execution_release_at::text, execution_release_by, execution_release_reason FROM repository_change WHERE id = $1 AND repo_id = $2",
     )
     .bind(change_id)
     .bind(repo_id.as_uuid())
@@ -130,7 +130,7 @@ pub async fn get_change_view(
         Ok(value) => value,
         Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };
-    let Some((id, spec_change_id, kind, status)) = change else {
+    let Some((id, spec_change_id, kind, status, change_execution_release, change_execution_release_at, change_execution_release_by, change_execution_release_reason)) = change else {
         return (
             axum::http::StatusCode::NOT_FOUND,
             "repository change not found",
@@ -138,17 +138,20 @@ pub async fn get_change_view(
             .into_response();
     };
 
-    let tasks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, Option<Uuid>, Option<String>, Option<String>, Option<Uuid>)>(
-        "SELECT t.id, t.title, t.status, t.claimed_by, t.merge_request_id, t.description, t.blocked_reason, t.product_process_execution_id
+    let change_held = change_execution_release.as_deref() == Some("held");
+    let tasks: Vec<Value> = match sqlx::query_as::<_, (Uuid, String, String, Option<String>, Option<Uuid>, Option<String>, Option<String>, Option<Uuid>, Option<String>)>(
+        "SELECT t.id, t.title, t.status, t.claimed_by, t.merge_request_id, t.description, t.blocked_reason, t.product_process_execution_id, t.execution_release
          FROM agent_task t WHERE t.repository_change_id = $1 ORDER BY t.created_at, t.id",
     )
     .bind(id)
     .fetch_all(&state.db_pool)
     .await
     {
-        Ok(rows) => rows.into_iter().map(|(task_id, title, task_status, claimed_by, mr_id, description, blocked_reason, execution_id)|
-            json!({"id": task_id, "title": title, "status": task_status, "claimed_by": claimed_by, "merge_request_id": mr_id, "description": description, "blocked_reason": blocked_reason, "product_process_execution_id": execution_id})
-        ).collect(),
+        Ok(rows) => rows.into_iter().map(|(task_id, title, task_status, claimed_by, mr_id, description, blocked_reason, execution_id, task_execution_release)| {
+            let task_held = task_execution_release.as_deref() == Some("held");
+            let effective_execution_release = if change_held || task_held { "held" } else { "released" };
+            json!({"id": task_id, "title": title, "status": task_status, "claimed_by": claimed_by, "merge_request_id": mr_id, "description": description, "blocked_reason": blocked_reason, "product_process_execution_id": execution_id, "execution_release": task_execution_release.unwrap_or_else(|| "released".to_owned()), "effective_execution_release": effective_execution_release})
+        }).collect(),
         Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     };
     let task_dependencies: Vec<Value> = match sqlx::query_as::<_, (Uuid, Uuid, String)>(
@@ -395,6 +398,10 @@ pub async fn get_change_view(
     Json(json!({
         "id": id, "repo_id": repo_id.as_uuid(), "spec_change_id": spec_change_id,
         "kind": kind, "status": status,
+        "execution_release": change_execution_release.unwrap_or_else(|| "released".to_owned()),
+        "execution_release_at": change_execution_release_at,
+        "execution_release_by": change_execution_release_by,
+        "execution_release_reason": change_execution_release_reason,
         "tasks": tasks, "task_dependencies": task_dependencies, "runs": runs,
         "artifacts": artifacts, "merge_requests": merge_requests, "checkpoints": checkpoints,
         "conversations": sessions, "blockers": blockers,

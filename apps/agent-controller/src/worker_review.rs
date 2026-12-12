@@ -2,7 +2,7 @@
 
 use super::*;
 use agent_controller_core::{
-    REVIEW_CONTEXT_TOOLS,
+    AiReviewLanguage, REVIEW_CONTEXT_TOOLS,
     review_redaction::{REVIEW_INPUT_REDACTED_EVENT, redact_request},
 };
 
@@ -54,9 +54,14 @@ impl Worker {
                     .context("the Context Pack has no pinned head")?
                     .to_owned(),
                 redacted_values,
+                if pack["manifest"]["authoritative"]["review"]["language"] == "ru" {
+                    AiReviewLanguage::Ru
+                } else {
+                    AiReviewLanguage::En
+                },
             ))
         });
-        let (user_prompt, head_sha, redacted_values) = match context {
+        let (user_prompt, head_sha, redacted_values, language) = match context {
             Ok(context) => context,
             Err(error) => {
                 let reason = truncate(&error.to_string());
@@ -69,7 +74,7 @@ impl Worker {
             }
         };
         let mut messages = vec![
-            json!({ "role": "system", "content": REVIEW_SYSTEM_PROMPT }),
+            json!({ "role": "system", "content": format!("{REVIEW_SYSTEM_PROMPT} {}", language.instruction()) }),
             json!({ "role": "user", "content": user_prompt }),
         ];
         let result = self

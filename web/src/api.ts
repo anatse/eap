@@ -204,6 +204,7 @@ export interface BranchProtectionListing {
 
 export interface MergeRequestInfo {
   tags?: string[];
+  change_intent?: string | null;
   id: string;
   target_repo_id: string;
   target_branch: string;
@@ -913,13 +914,14 @@ async function apiFetch(path: string): Promise<Response> {
 
 /// Mutating calls (`POST`/`PUT`/`PATCH`/`DELETE`) -- no Authorization header
 /// here either; the proxy injects it from the server-side session.
-async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown): Promise<Response> {
+async function apiMutate(path: string, method: "POST" | "PUT" | "PATCH" | "DELETE", body?: unknown, extraHeaders: Record<string, string> = {}): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(`${config.apiBaseUrl}/api${path}`, {
       method,
       headers: {
         "X-Requested-With": "fetch",
+        ...extraHeaders,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -1617,6 +1619,32 @@ export const cancelTask = (repoId: string, taskId: string) => taskAction(repoId,
 /// REQ-ACI-017: a person returns a task stopped for decomposition or clarification to the queue; agent tokens are refused.
 export const reopenTask = (repoId: string, taskId: string) => taskAction(repoId, taskId, "reopen");
 
+/// SDEL L4 (REQ-SDEL-005): durable task-level execution release, separate from `releaseTask` (which frees a claim).
+export async function releaseTaskExecution(repoId: string, taskId: string, reason?: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/execution-release`, "POST", { reason });
+  await expectOk(res, "POST task execution release");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+/// SDEL L4 (REQ-SDEL-004): a task-specific execution hold that a change release does not clear.
+export async function holdTaskExecution(repoId: string, taskId: string, reason?: string): Promise<AgentTaskInfo> {
+  const res = await apiMutate(`/repos/${repoId}/tasks/${taskId}/execution-hold`, "POST", { reason });
+  await expectOk(res, "POST task execution hold");
+  return (await res.json()) as AgentTaskInfo;
+}
+
+/// SDEL L4 (REQ-SDEL-005): release every held task of a change; person-only.
+export async function releaseChangeExecution(repoId: string, changeId: string, reason?: string): Promise<{ repository_change_id: string; released_tasks: number }> {
+  const res = await apiMutate(`/repos/${repoId}/repository-changes/${changeId}/execution-release`, "POST", { reason });
+  return (await expectOk(res, "POST change execution release")).json() as Promise<{ repository_change_id: string; released_tasks: number }>;
+}
+
+/// SDEL L4 (REQ-SDEL-004): re-hold a whole change; person-only.
+export async function holdChangeExecution(repoId: string, changeId: string, reason?: string): Promise<{ repository_change_id: string; held_tasks: number }> {
+  const res = await apiMutate(`/repos/${repoId}/repository-changes/${changeId}/execution-hold`, "POST", { reason });
+  return (await expectOk(res, "POST change execution hold")).json() as Promise<{ repository_change_id: string; held_tasks: number }>;
+}
+
 /// REQ-ACI-029: "continue now" for a task whose chain waits for a model limit -- its waiting retries become due at once and
 /// the pause of their deployment is lifted. A person only: an agent token gets 403. No attempt is spent.
 ///
@@ -2074,12 +2102,27 @@ export interface AiReviewProcessStage {
   mode: "sequential" | "parallel";
 }
 
+export type AiReviewCondition =
+  | { type: "task_type"; value: string }
+  | { type: "tag"; value: string }
+  | { type: "stage_outcome"; stage_id: string; is: string }
+  | { type: "finding_count"; stage_id: string; minimum: number }
+  | { type: "all" | "any"; conditions: AiReviewCondition[] }
+  | { type: "not"; condition: AiReviewCondition };
+
+export type AiReviewBlock =
+  | { type: "stage"; id: string; reviewers: AiReviewProcessStage; supervisor_profile_id: string }
+  | { type: "sequence"; blocks: AiReviewBlock[] }
+  | { type: "parallel"; blocks: AiReviewBlock[] }
+  | { type: "branch"; cases: { condition: AiReviewCondition; block: AiReviewBlock }[]; default: AiReviewBlock };
+
 export interface AiReviewProcess {
   id: string;
   tag: string;
   org_id: string | null;
   repo_id: string | null;
   stages: AiReviewProcessStage[];
+  tree: AiReviewBlock;
   supervisor_profile_id: string;
   version: number;
   updated_by: string;
@@ -2091,37 +2134,7 @@ export interface AiReviewProcessInput {
   tag: string;
   stages: AiReviewProcessStage[];
   supervisor_profile_id: string;
-}
-
-export interface AiReviewDryRunStage {
-  stage: number;
-  kind: "reviewer" | "supervisor";
-  position: number;
-  profile_id: string;
-  agent_task_id: string;
-  task_status: string;
-  result: string | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  reported_cost_micros: number | null;
-}
-
-export interface AiReviewDryRun {
-  id: string;
-  run_id: string;
-  source_run_id: string;
-  status: "queued" | "running" | "completed" | "cancelled" | "failed";
-  findings: unknown[] | null;
-  error: string | null;
-  stages: AiReviewDryRunStage[];
-  created_at: string;
-  finished_at: string | null;
-}
-
-export interface AiReviewDryRunCreated {
-  id: string;
-  run_id: string;
-  status: "queued";
+  tree?: AiReviewBlock;
 }
 
 export async function listOrgAiReviewProcesses(orgId: string): Promise<AiReviewProcess[]> {
@@ -2133,6 +2146,18 @@ export async function saveOrgAiReviewProcess(orgId: string, process: AiReviewPro
   const res = await apiMutate(`/orgs/${orgId}/ai-review-processes`, "PUT", process);
   await expectOk(res, "PUT organization AI review process");
   return (await res.json()) as AiReviewProcess;
+}
+
+export type AiReviewLanguage = "en" | "ru";
+
+export async function getOrgAiReviewLanguage(orgId: string): Promise<AiReviewLanguage> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/ai-review-language`), "GET organization AI review language");
+  return ((await res.json()) as { language: AiReviewLanguage }).language;
+}
+
+export async function saveOrgAiReviewLanguage(orgId: string, language: AiReviewLanguage): Promise<AiReviewLanguage> {
+  const res = await expectOk(await apiMutate(`/orgs/${orgId}/ai-review-language`, "PUT", { language }), "PUT organization AI review language");
+  return ((await res.json()) as { language: AiReviewLanguage }).language;
 }
 
 export interface AiReviewDataPolicy {
@@ -2179,17 +2204,70 @@ export async function saveRepoAiReviewProcess(repoId: string, process: AiReviewP
   return (await res.json()) as AiReviewProcess;
 }
 
-export async function startAiReviewDryRun(repoId: string, process: AiReviewProcess, mrId: string): Promise<AiReviewDryRunCreated> {
-  const res = await apiMutate(`/repos/${repoId}/ai-review-processes/${process.id}/dry-run`, "POST", {
-    mr_id: mrId,
-    process_version: process.version,
-  });
-  await expectOk(res, "POST AI review process dry-run");
-  return (await res.json()) as AiReviewDryRunCreated;
+export interface MrAiReviewProcess {
+  run_id: string;
+  state: string;
+  tag: string;
+  process_version: number;
+  tree: AiReviewBlock;
+  blocks: { path: number[]; status: string; selected_case: number | null }[];
+  attempts: {
+    stage: number;
+    stage_id: string | null;
+    kind: "reviewer" | "supervisor";
+    profile_id: string;
+    profile: string;
+    task_status: string;
+    run_id: string | null;
+    run_status: string | null;
+    started_at: string | null;
+    finished_at: string | null;
+    cost_micros: number | null;
+  }[];
 }
 
-export async function getAiReviewDryRun(repoId: string, id: string): Promise<AiReviewDryRun> {
-  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-dry-runs/${id}`), "GET AI review dry-run");
+export async function getMrAiReviewProcess(repoId: string, mrId: string): Promise<MrAiReviewProcess | null> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/ai-review-runs`), "GET MR AI review process");
+  return (await res.json()) as MrAiReviewProcess | null;
+}
+
+export async function retryMrAiReviewStage(repoId: string, mrId: string, runId: string, stageId: string, idempotencyKey: string): Promise<void> {
+  await expectOk(await apiMutate(
+    `/repos/${repoId}/merge-requests/${mrId}/ai-review-stage-retries`,
+    "POST", { run_id: runId, stage_id: stageId }, { "Idempotency-Key": idempotencyKey },
+  ), "POST retry AI review stage");
+}
+
+export interface AiReviewDryRun {
+  run_id: string;
+  state: string;
+  head_sha: string;
+  base_sha: string;
+  process_id: string;
+  process_version: number;
+  audit: { source_run_id: string; requested_by: string } | null;
+  usage: {
+    agent_runs: number;
+    runs_with_cost: number;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    cost_micros: number | null;
+  };
+  selected_blocks: { block_path: number[]; status: string; selected_case: number | null }[];
+  findings: unknown[];
+}
+
+export async function startAiReviewDryRun(repoId: string, mrId: string, idempotencyKey: string, sourceRunId?: string): Promise<{ run_id: string; state: string }> {
+  const res = await apiMutate(
+    `/repos/${repoId}/merge-requests/${mrId}/ai-review-dry-runs`,
+    "POST", { source_run_id: sourceRunId }, { "Idempotency-Key": idempotencyKey },
+  );
+  await expectOk(res, "POST AI review dry-run");
+  return (await res.json()) as { run_id: string; state: string };
+}
+
+export async function getAiReviewDryRun(repoId: string, runId: string): Promise<AiReviewDryRun> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-dry-runs/${runId}`), "GET AI review dry-run");
   return (await res.json()) as AiReviewDryRun;
 }
 
@@ -2257,7 +2335,7 @@ export async function getMergeRequest(repoId: string, mrId: string): Promise<Mer
 /// own source branch.
 export async function createMergeRequest(
   repoId: string,
-  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean; stackedOnMrId?: string },
+  opts: { sourceRepoId?: string; sourceBranch: string; targetBranch: string; title: string; description?: string; draft?: boolean; stackedOnMrId?: string; changeIntent?: string },
 ): Promise<MergeRequestInfo> {
   const res = await apiMutate(`/repos/${repoId}/merge-requests`, "POST", {
     source_repo_id: opts.sourceRepoId ?? repoId,
@@ -2267,6 +2345,7 @@ export async function createMergeRequest(
     description: opts.description ?? "",
     draft: opts.draft ?? false,
     stacked_on_mr_id: opts.stackedOnMrId,
+    change_intent: opts.changeIntent,
   });
   await expectOk(res, "POST merge request");
   return (await res.json()) as MergeRequestInfo;
@@ -2666,7 +2745,12 @@ export interface ChangeViewInfo {
   spec_change_id: string | null;
   kind: string;
   status: string;
-  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null }>;
+  /// SDEL L4 (REQ-SDEL-004/005): durable change-level execution state and who/when/why.
+  execution_release: string;
+  execution_release_at: string | null;
+  execution_release_by: string | null;
+  execution_release_reason: string | null;
+  tasks: Array<{ id: string; title: string; status: string; claimed_by: string | null; merge_request_id: string | null; description: string; blocked_reason: string | null; product_process_execution_id: string | null; execution_release: string; effective_execution_release: string }>;
   task_dependencies: Array<{ blocked_task_id: string; blocking_task_id: string; blocking_status: string }>;
   runs: Array<{ id: string; agent_task_id: string | null; parent_run_id: string | null; status: string; harness: string; model_id: string | null; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; usage_source: string | null }>;
   artifacts: Array<{ id: string; agent_task_id: string | null; commit_sha: string | null; merge_request_id: string | null; action: string }>;

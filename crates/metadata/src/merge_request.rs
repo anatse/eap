@@ -72,6 +72,7 @@ pub struct MergeRequest {
     pub title: String,
     pub description: String,
     pub tags: Vec<String>,
+    pub change_intent: Option<String>,
     pub author_subject: String,
     pub status: MergeRequestStatus,
     pub is_draft: bool,
@@ -107,7 +108,7 @@ pub trait MergeRequestRepository: Send + Sync {
         is_draft: bool,
         stacked_on_mr_id: Option<Uuid>,
     ) -> Result<MergeRequest> {
-        self.create_with_tags(id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, is_draft, stacked_on_mr_id, &[]).await
+        self.create_with_tags(id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, is_draft, stacked_on_mr_id, &[], None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -124,6 +125,7 @@ pub trait MergeRequestRepository: Send + Sync {
         is_draft: bool,
         stacked_on_mr_id: Option<Uuid>,
         tags: &[String],
+        change_intent: Option<&str>,
     ) -> Result<MergeRequest>;
 
     async fn get(&self, id: Uuid) -> Result<MergeRequest>;
@@ -254,6 +256,7 @@ struct Row {
     closed_at: Option<DateTime<Utc>>,
     stacked_on_mr_id: Option<Uuid>,
     tags: Vec<String>,
+    change_intent: Option<String>,
 }
 
 fn row_to_mr(row: Row) -> Result<MergeRequest> {
@@ -266,6 +269,7 @@ fn row_to_mr(row: Row) -> Result<MergeRequest> {
         title: row.title,
         description: row.description,
         tags: row.tags,
+        change_intent: row.change_intent,
         author_subject: row.author_subject,
         status: MergeRequestStatus::parse(&row.status)?,
         is_draft: row.is_draft,
@@ -365,13 +369,14 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
         is_draft: bool,
         stacked_on_mr_id: Option<Uuid>,
         tags: &[String],
+        change_intent: Option<&str>,
     ) -> Result<MergeRequest> {
         let query = "INSERT INTO merge_request \
-             (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, is_draft, stacked_on_mr_id, tags) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             (id, target_repo_id, target_branch, source_repo_id, source_branch, title, description, author_subject, is_draft, stacked_on_mr_id, tags, change_intent) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent";
         let row: std::result::Result<Row, sqlx::Error> = sqlx::query_as(query)
             .bind(id)
             .bind(target_repo_id.as_uuid())
@@ -384,6 +389,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             .bind(is_draft)
             .bind(stacked_on_mr_id)
             .bind(tags)
+            .bind(change_intent)
             .fetch_one(&self.pool)
             .await;
         let row: Row = match row {
@@ -397,7 +403,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn get(&self, id: Uuid) -> Result<MergeRequest> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
              FROM merge_request WHERE id = $1";
         let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         row_to_mr(row.ok_or_else(|| Error::NotFound(format!("merge request {id}")))?)
@@ -408,7 +414,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             Some(s) => {
                 let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
                      FROM merge_request WHERE target_repo_id = $1 AND status = $2 ORDER BY created_at DESC";
                 sqlx::query_as(query)
                     .bind(target_repo_id.as_uuid())
@@ -420,7 +426,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
             None => {
                 let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
                      FROM merge_request WHERE target_repo_id = $1 ORDER BY created_at DESC";
                 sqlx::query_as(query).bind(target_repo_id.as_uuid()).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?
             }
@@ -434,7 +440,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'open' \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent";
         let row: Option<Row> =
             sqlx::query_as(query).bind(id).bind(title).bind(description).bind(tags).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
@@ -448,7 +454,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'open' AND is_draft = true \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent";
         let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_mr(row),
@@ -461,7 +467,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'open' \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent";
         let row: Option<Row> = sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         match row {
             Some(row) => row_to_mr(row),
@@ -476,7 +482,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE id = $1 AND status = 'closed' \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent";
         let row: Option<Row> = match sqlx::query_as(query).bind(id).fetch_optional(&self.pool).await {
             Ok(row) => row,
             Err(e) => {
@@ -511,7 +517,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
                ) \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags\
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent\
          ), queued AS (\
              INSERT INTO proposal_adoption_work (merge_request_id, repo_id, session_id, spec_change_id) \
              SELECT merged.id, cs.repo_id, cs.id, sc.id \
@@ -535,7 +541,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              ON CONFLICT (merge_request_id) DO NOTHING RETURNING merge_request_id\
          ) SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                     title, description, author_subject, status, is_draft, merge_commit_oid, \
-                    created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                    created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
            FROM merged";
         let row: Option<Row> =
             sqlx::query_as(query).bind(id).bind(merge_commit_oid.as_str()).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -553,7 +559,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn find_by_merge_commit(&self, target_repo_id: RepoId, merge_commit_oid: &Oid) -> Result<Option<MergeRequest>> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
              FROM merge_request WHERE target_repo_id = $1 AND merge_commit_oid = $2";
         let row: Option<Row> = sqlx::query_as(query)
             .bind(target_repo_id.as_uuid())
@@ -567,7 +573,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn find_open_by_source(&self, source_repo_id: RepoId, source_branch: &str) -> Result<Vec<MergeRequest>> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
              FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 AND status = 'open' \
              ORDER BY created_at";
         let rows: Vec<Row> = sqlx::query_as(query)
@@ -582,7 +588,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn find_open_touching(&self, repo_id: RepoId, branch: &str) -> Result<Vec<MergeRequest>> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
              FROM merge_request WHERE status = 'open' \
                AND ((source_repo_id = $1 AND source_branch = $2) OR (target_repo_id = $1 AND target_branch = $2)) \
              ORDER BY created_at";
@@ -598,7 +604,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
     async fn list_children(&self, parent_mr_id: Uuid) -> Result<Vec<MergeRequest>> {
         let query = "SELECT id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags \
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent \
              FROM merge_request WHERE stacked_on_mr_id = $1 ORDER BY created_at DESC";
         let rows: Vec<Row> = sqlx::query_as(query).bind(parent_mr_id).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter().map(row_to_mr).collect()
@@ -609,7 +615,7 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              WHERE stacked_on_mr_id = $1 AND status = 'open' \
              RETURNING id, target_repo_id, target_branch, source_repo_id, source_branch, \
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
-                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags";
+                       created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent";
         let rows: Vec<Row> = sqlx::query_as(query)
             .bind(parent_mr_id)
             .bind(new_target_repo_id.as_uuid())

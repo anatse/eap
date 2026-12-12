@@ -100,6 +100,8 @@ pub struct RawFinding {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub identity_title: Option<String>,
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -112,9 +114,17 @@ pub struct ValidatedFinding {
     /// `None` only for a missing test/check finding: its file-level anchor is legitimate.
     pub line: Option<u32>,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_title: Option<String>,
     pub reason: String,
     /// Reviewer `position`s, ascending and unique.
     pub provenance: Vec<i16>,
+}
+
+impl ValidatedFinding {
+    pub fn identity_title(&self) -> &str {
+        self.identity_title.as_deref().unwrap_or(&self.title)
+    }
 }
 
 /// A finding the platform refused to publish, with the reason a person can read.
@@ -143,13 +153,13 @@ fn json_array_bounds(body: &str) -> Option<(usize, usize)> {
 
 /// The same validation, keeping what was refused so the run can explain why a finding did not
 /// reach the merge request.
-pub fn validate_and_reject(reviewers: &[(i16, &str)], diff: &TreeDiff) -> (Vec<ValidatedFinding>, Vec<RejectedFinding>) {
+pub fn validate_and_reject(reviewers: &[(i16, &str)], diff: &TreeDiff, language: metadata::AiReviewLanguage) -> (Vec<ValidatedFinding>, Vec<RejectedFinding>) {
     let mut validated: Vec<ValidatedFinding> = Vec::new();
     let mut rejected: Vec<RejectedFinding> = Vec::new();
     for (position, body) in reviewers {
         for raw in parse_findings(body) {
             let title = raw.title.clone();
-            match validate_one(*position, raw, diff) {
+            match validate_one(*position, raw, diff, language) {
                 Ok(finding) => merge(&mut validated, finding),
                 Err(reason) => rejected.push(RejectedFinding { title, reviewer_position: *position, reason }),
             }
@@ -166,7 +176,7 @@ pub fn validate_and_reject(reviewers: &[(i16, &str)], diff: &TreeDiff) -> (Vec<V
     (validated, rejected)
 }
 
-fn validate_one(position: i16, raw: RawFinding, diff: &TreeDiff) -> Result<ValidatedFinding, String> {
+fn validate_one(position: i16, raw: RawFinding, diff: &TreeDiff, language: metadata::AiReviewLanguage) -> Result<ValidatedFinding, String> {
     let Some(category) = FindingCategory::parse(&raw.category) else {
         return Err(format!("unknown category {:?}", raw.category));
     };
@@ -194,7 +204,13 @@ fn validate_one(position: i16, raw: RawFinding, diff: &TreeDiff) -> Result<Valid
         None if category.allows_file_level() => None,
         None => return Err(format!("{category:?} needs a line inside the current diff")),
     };
-    Ok(ValidatedFinding { category, severity, file, line, title, reason: raw.reason.trim().to_owned(), provenance: vec![position] })
+    let identity_title = raw.identity_title
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if language == metadata::AiReviewLanguage::Ru && identity_title.is_none() {
+        return Err("a localized finding requires its canonical English identity_title".into());
+    }
+    Ok(ValidatedFinding { category, severity, file, line, title, identity_title, reason: raw.reason.trim().to_owned(), provenance: vec![position] })
 }
 
 fn line_in_diff(change: &git::FileChange, line: u32) -> bool {
@@ -231,7 +247,7 @@ fn merge(validated: &mut Vec<ValidatedFinding>, finding: ValidatedFinding) {
 /// `(file, category, normalized title)` — the deduplication key from D4. It deliberately excludes
 /// the head SHA and generation: the same problem found again is the same finding.
 fn fingerprint(finding: &ValidatedFinding) -> (String, FindingCategory, String) {
-    (finding.file.clone(), finding.category, normalize_title(&finding.title))
+    (finding.file.clone(), finding.category, normalize_title(finding.identity_title()))
 }
 
 pub(crate) fn fingerprint_token(file: &str, category: FindingCategory, title: &str) -> String {
@@ -288,13 +304,13 @@ mod tests {
     fn a_line_inside_the_diff_is_kept_and_outside_it_is_never_line_level() {
         let inside = body(serde_json::json!([finding("correctness", "major", "src/a.rs", Some(11), "a real line")]));
         let reviewers = [(1, inside.as_str())];
-        let (validated, rejected) = validate_and_reject(&reviewers, &diff());
+        let (validated, rejected) = validate_and_reject(&reviewers, &diff(), metadata::AiReviewLanguage::En);
         assert_eq!(validated.len(), 1);
         assert_eq!(validated.first().expect("one finding remains").line, Some(11));
         assert!(rejected.is_empty());
 
         let outside = body(serde_json::json!([finding("correctness", "major", "src/a.rs", Some(99), "a line the diff never shows")]));
-        let (validated, rejected) = validate_and_reject(&[(1, outside.as_str())], &diff());
+        let (validated, rejected) = validate_and_reject(&[(1, outside.as_str())], &diff(), metadata::AiReviewLanguage::En);
         assert!(validated.is_empty(), "a correctness finding with a line outside the diff must not publish: {validated:?}");
         assert_eq!(rejected.len(), 1);
         assert!(rejected.first().expect("one finding is rejected").reason.contains("outside the current diff"));
@@ -303,13 +319,13 @@ mod tests {
     #[test]
     fn a_missing_test_may_use_a_file_level_anchor_only() {
         let file_level = body(serde_json::json!([finding("tests", "major", "src/a.rs", None, "No test covers the new branch")]));
-        let (validated, rejected) = validate_and_reject(&[(2, file_level.as_str())], &diff());
+        let (validated, rejected) = validate_and_reject(&[(2, file_level.as_str())], &diff(), metadata::AiReviewLanguage::En);
         assert_eq!(validated.len(), 1, "a missing-test finding is allowed at file level: {rejected:?}");
         assert_eq!(validated.first().expect("one file-level finding remains").line, None);
         assert_eq!(validated.first().expect("one file-level finding remains").provenance, vec![2]);
 
         let outside_line = body(serde_json::json!([finding("tests", "minor", "src/a.rs", Some(99), "No test covers this line")]));
-        let (validated, rejected) = validate_and_reject(&[(1, outside_line.as_str())], &diff());
+        let (validated, rejected) = validate_and_reject(&[(1, outside_line.as_str())], &diff(), metadata::AiReviewLanguage::En);
         assert_eq!(validated.len(), 1);
         assert_eq!(validated.first().expect("one finding remains").line, None, "an out-of-diff line on a missing-test finding demotes to file level");
         assert!(rejected.is_empty());
@@ -318,14 +334,14 @@ mod tests {
     #[test]
     fn a_file_outside_the_diff_and_an_unknown_schema_are_refused() {
         let unknown_file = body(serde_json::json!([finding("correctness", "major", "src/elsewhere.rs", Some(1), "not here")]));
-        let (validated, rejected) = validate_and_reject(&[(1, unknown_file.as_str())], &diff());
+        let (validated, rejected) = validate_and_reject(&[(1, unknown_file.as_str())], &diff(), metadata::AiReviewLanguage::En);
         assert!(validated.is_empty());
         assert_eq!(rejected.len(), 1);
 
         let bad_severity = body(serde_json::json!([finding("correctness", "catastrophic", "src/a.rs", Some(11), "bad severity")]));
         let bad_category = body(serde_json::json!([finding("vibes", "major", "src/a.rs", Some(11), "bad category")]));
         let no_title = body(serde_json::json!([finding("correctness", "major", "src/a.rs", Some(11), "  ")]));
-        let (validated, rejected) = validate_and_reject(&[(1, bad_severity.as_str()), (2, bad_category.as_str()), (3, no_title.as_str())], &diff());
+        let (validated, rejected) = validate_and_reject(&[(1, bad_severity.as_str()), (2, bad_category.as_str()), (3, no_title.as_str())], &diff(), metadata::AiReviewLanguage::En);
         assert!(validated.is_empty(), "{validated:?}");
         assert_eq!(rejected.len(), 3);
     }
@@ -334,7 +350,7 @@ mod tests {
     fn duplicates_merge_with_the_highest_severity_and_every_provenance() {
         let first = body(serde_json::json!([finding("correctness", "minor", "src/a.rs", Some(11), "Off-by-one in the loop.")]));
         let second = body(serde_json::json!([finding("correctness", "critical", "src/a.rs", Some(11), "off-by-one   in the loop")]));
-        let (validated, rejected) = validate_and_reject(&[(1, first.as_str()), (2, second.as_str())], &diff());
+        let (validated, rejected) = validate_and_reject(&[(1, first.as_str()), (2, second.as_str())], &diff(), metadata::AiReviewLanguage::En);
         assert!(rejected.is_empty());
         assert_eq!(validated.len(), 1, "one problem is one finding: {validated:?}");
         assert_eq!(validated.first().expect("one finding remains").severity, FindingSeverity::Critical);

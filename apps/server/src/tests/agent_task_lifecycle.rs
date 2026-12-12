@@ -580,6 +580,38 @@
             assert_eq!(status, StatusCode::FORBIDDEN, "only a person may release execution: {refused}");
         }
 
+        /// REQ-ECU-001 / SDEL L1: the linearization point for a Run's execution authorization is the hold read in
+        /// `validate_links` (a per-statement READ COMMITTED snapshot). A hold committed before that read refuses the Run; a
+        /// Run authorized before a concurrent hold is not lost (the hold does not retroactively cancel it), and once the
+        /// held state is committed every later Run creation is refused.
+        #[tokio::test]
+        async fn a_run_authorized_before_a_concurrent_hold_is_kept_and_later_runs_are_refused() {
+            let repo_root = tempfile::tempdir().unwrap();
+            let state = test_state_real_db(repo_root.path()).await;
+            let pool = state.db_pool.clone();
+            let alice = authenticated_as(&pool, "alice").await;
+            let (repo_id, _) = create_test_repo(&state, &unique("ecu-run-race-repo")).await;
+            let app = build_app(state.clone());
+            let (_, created) = post_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/tasks"), serde_json::json!({"title": "race task", "skill_tags": ["coding"]})).await;
+            let task_id = created["id"].as_str().unwrap().to_string();
+            let task_path = format!("/repos/{repo_id}/tasks/{task_id}");
+            let runs_path = format!("/repos/{repo_id}/agent-runs");
+
+            let hold_path = format!("{task_path}/execution-hold");
+            let (hold, run) = tokio::join!(
+                post_json_as(&app, Some(&alice), &hold_path, serde_json::json!({"reason": "race"})),
+                post_json_as(&app, Some(&alice), &runs_path, serde_json::json!({"harness": "opencode", "agent_task_id": task_id})),
+            );
+            assert_eq!(hold.0, StatusCode::OK, "the hold commits: {}", hold.1);
+            // The Run is either authorized before the hold (201) or refused because it read the committed hold (409); never
+            // anything else, and never a second Run.
+            assert!(matches!(run.0, StatusCode::CREATED | StatusCode::CONFLICT), "unexpected run-creation outcome: {} {}", run.0, run.1);
+
+            // The contract is the read, not a lock: once the held state is committed, a Run creation that reads it is refused.
+            let (status, refused) = post_json_as(&app, Some(&alice), &runs_path, serde_json::json!({"harness": "opencode", "agent_task_id": task_id})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "after the held state is committed, a new Run is refused: {refused}");
+        }
+
         /// REQ-ECI-001: a deployment pin names the deployment by its real UUID.
         /// That makes a valid Full Pin tag 65 characters, so the form guard
         /// must accept it (create and the human PATCH path) and still refuse a

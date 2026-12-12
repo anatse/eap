@@ -1381,6 +1381,7 @@ impl AgentGateway {
                             title: &title,
                             description: &description,
                             tags: &[],
+                            change_intent: None,
                             is_draft: true,
                         },
                         meta,

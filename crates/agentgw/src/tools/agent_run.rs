@@ -49,7 +49,8 @@ impl AgentGateway {
             return Err(McpError::invalid_request("the task declares checks, and running them needs a validation image", None));
         };
         let meta = ProvenanceMeta { agent_run_id: Some(run.id), ..Default::default() };
-        for execution in declared {
+        let allocation = crate::scenario_allocation(&self.db_pool, repo_id).await;
+        for (capability, execution) in declared {
             let binding = execution.binding;
             let verification_context = binding.context.clone().unwrap_or_default();
             let check_context = format!("acceptance/{}/{}", binding.scenario_key, verification_context);
@@ -58,11 +59,20 @@ impl AgentGateway {
                 .into_iter()
                 .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts, runner: task.runner, services: task.services })
                 .collect();
+            // CAG task 3.1 (REQ-CAG-005, design D6): record the scenario's identity,
+            // fingerprint and declared command, so the gate can bind this evidence to
+            // exactly this scenario content on this exact SHA.
+            let (canonical_scenario_id, scenario_fingerprint, command) =
+                crate::acceptance_identity(&capability, &allocation, &binding.requirement_id, &binding.scenario_key, &verification_context)
+                    .unwrap_or_default();
             let evidence = AcceptanceEvidence {
                 requirement_id: binding.requirement_id.clone(),
                 scenario_key: binding.scenario_key.clone(),
                 verification_context: verification_context.clone(),
                 task_id: binding.task_id.clone().unwrap_or_default(),
+                canonical_scenario_id,
+                scenario_fingerprint,
+                command,
             };
             let ran = self
                 .run_validation_with_commands(repo_id, sha.clone(), image, &[], None, &claims.subject, kind, "prove_task_evidence", &meta, Some(commands.clone()), &check_context, Some(evidence))

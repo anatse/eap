@@ -13,6 +13,32 @@ pub mod review_redaction;
 pub mod stages;
 pub mod start_diagnostics;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiReviewLanguage {
+    #[default]
+    En,
+    Ru,
+}
+
+impl AiReviewLanguage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ru => "ru",
+        }
+    }
+
+    pub fn instruction(self) -> &'static str {
+        match self {
+            Self::En => "Write finding titles and reasons in English. Keep paths, code and identifiers unchanged.",
+            Self::Ru => "Write finding titles and reasons in Russian. Keep paths, code and identifiers unchanged. \
+                         Include identity_title: the same concise English title you would use for this finding in an English review. \
+                         When merging findings, copy identity_title from the source finding.",
+        }
+    }
+}
+
 /// The repository reads that may be offered to the model in a review.
 pub const REVIEW_CONTEXT_TOOLS: &[&str] = &[
     "get_repo_tree", "get_file_content", "get_requirement", "search_commits", "explain_commit",
