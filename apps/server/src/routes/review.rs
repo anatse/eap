@@ -35,6 +35,12 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/merge-requests/{mr_id}/reopen", post(merge_requests::reopen_merge_request))
         .route("/repos/{id}/merge-requests/{mr_id}/mark-ready", post(merge_requests::mark_ready))
         .route("/repos/{id}/merge-requests/{mr_id}/rerun-verification", post(merge_requests::rerun_verification))
+        // CAG Stage B (REQ-CAG-010): the registered server-side live fixture verifier.
+        // No body, no SHA: the acceptance MR's own source branch is the only coordinate.
+        .route(
+            "/repos/{id}/merge-requests/{mr_id}/verify-live-fixture",
+            post(cag_live_verifier::verify_live_fixture),
+        )
         .route("/repos/{id}/merge-requests/{mr_id}/merge", post(merge_requests::merge_merge_request))
         // P2-5: reviews + CODEOWNERS routing (`merge_requests.rs`).
         .route(

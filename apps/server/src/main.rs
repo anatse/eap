@@ -31,6 +31,7 @@ mod architecture_conformance_scheduler;
 mod architecture_conformance_trigger;
 mod spec_traceability;
 mod spec_traceability_trigger;
+mod cag_live_verifier;
 mod architecture_dialect_adapter;
 mod architecture_edit;
 mod architecture_import;
