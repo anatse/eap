@@ -697,7 +697,7 @@ use super::*;
         write("openspec/changes/decl-change/proposal.md", "# Proposal\n");
         // The checklist is already pushed (the adopt tool's contract); its line bytes
         // parse to exactly the store rows below (the unified content check).
-        write("openspec/changes/decl-change/tasks.md", "- [ ] 1.1 Make the answer exact (Sonnet; REQ-DECL-001; proof: the declared check)\n- [ ] 1.2 Keep empty (Sonnet; REQ-DECL-002; proof: the declared check)\n- [ ] 1.3 Loosen (Sonnet; REQ-DECL-003; proof: a test the attempt writes)\n");
+        write("openspec/changes/decl-change/tasks.md", "## Work\n- [ ] 1.1 Make the answer exact (Sonnet; REQ-DECL-001; proof: the declared check)\n- [ ] 1.2 Keep empty (Sonnet; REQ-DECL-002; proof: the declared check)\n- [ ] 1.3 Loosen (Sonnet; REQ-DECL-003; proof: a test the attempt writes)\n");
         write(
             "openspec/changes/decl-change/specs/demo/spec.md",
             "## ADDED Requirements\n\n### Requirement: Answer\n<!-- id: REQ-DECL-001 -->\nThe answer MUST be 42.\n\n#### Scenario: Answer checked\n<!-- acceptance: required -->\n<!-- verify: context=ci/decl/answer -->\n- **WHEN** asked\n- **THEN** 42\n\n\
@@ -743,6 +743,8 @@ use super::*;
         };
         let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "decl-change", "repo_id": repo_id.as_uuid()})).await;
         let repository_change_id = adopted["result"]["structuredContent"]["repository_change_id"].as_str().unwrap_or_else(|| panic!("adoption failed: {adopted}")).to_owned();
+        // SDEL L1: adoption itself holds the change for an authorized execution release.
+        judge.agent_tasks.release_execution_for_change(repository_change_id.parse().unwrap(), repo_id, "decl-test", "test execution release").await.unwrap();
         let attempt = |number: &'static str| {
             let (pool, call, agent, repository_change_id) = (pool.clone(), call, agent.clone(), repository_change_id.clone());
             async move {
