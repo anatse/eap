@@ -621,25 +621,36 @@ async fn drain_managed_process(
         finding_counts.insert(stage_id, count);
     }
     let changed_paths: Vec<_> = diff.files.iter().map(|file| file.path.as_str()).collect();
-    let mut requirements = spec::requirement_ids_in(&snapshot.description);
-    let task_spec: Option<String> = sqlx::query_scalar(
-        "SELECT source.text FROM agent_provenance provenance
-         JOIN agent_task task ON task.id = provenance.agent_task_id AND task.repo_id = $2
-         JOIN spec_change_task source ON source.id = task.spec_change_task_id
-         WHERE provenance.merge_request_id = $1 AND provenance.repo_id = $2
-         ORDER BY provenance.created_at DESC, provenance.id DESC LIMIT 1",
-    )
-    .bind(run.mr_id)
-    .bind(run.repo_id.as_uuid())
-    .fetch_optional(deps.pool)
-    .await
-    .map_err(|error| Error::Other(format!("failed to read linked review requirements: {error}")))?;
-    if let Some(task_spec) = task_spec {
-        requirements.extend(spec::requirement_ids_in(&task_spec));
-    }
-    for line in diff.files.iter().flat_map(|file| &file.hunks).flat_map(|hunk| &hunk.lines) {
-        requirements.extend(spec::requirement_ids_in(&line.content));
-    }
+    let requirements = if let Some(saved) = snapshot.coverage.as_ref().and_then(|value| value.get("referenced_requirements")) {
+        serde_json::from_value(saved.clone()).map_err(|error| {
+            Error::Other(format!("invalid saved review requirements: {error}"))
+        })?
+    } else {
+        let mut requirements = spec::requirement_ids_in(&snapshot.description);
+        let task_spec: Option<String> = sqlx::query_scalar(
+            "SELECT source.text FROM agent_provenance provenance
+             JOIN agent_task task ON task.id = provenance.agent_task_id AND task.repo_id = $2
+             JOIN spec_change_task source ON source.id = task.spec_change_task_id
+             WHERE provenance.merge_request_id = $1 AND provenance.repo_id = $2
+             ORDER BY provenance.created_at DESC, provenance.id DESC LIMIT 1",
+        )
+        .bind(run.mr_id)
+        .bind(run.repo_id.as_uuid())
+        .fetch_optional(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read linked review requirements: {error}")))?;
+        if let Some(task_spec) = task_spec {
+            requirements.extend(spec::requirement_ids_in(&task_spec));
+        }
+        for line in diff.files.iter()
+            .flat_map(|file| &file.hunks)
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| line.kind != DiffLineKind::Context)
+        {
+            requirements.extend(spec::requirement_ids_in(&line.content));
+        }
+        requirements
+    };
     if let Some(preflight) = preflight {
         let traceability: Option<(String, Option<String>)> = sqlx::query_as(
             "SELECT status, conclusion FROM mr_status_check
@@ -664,7 +675,7 @@ async fn drain_managed_process(
                     "changed_path_count": changed_paths.len(),
                     "referenced_requirements": requirements,
                     "preflight": preflight,
-                "traceability": traceability,
+                    "traceability": traceability,
                 }
             }))
             .execute(deps.pool).await
