@@ -1107,3 +1107,93 @@ fn manifest_sha256(manifest: &serde_json::Value) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+#[cfg(test)]
+mod candidate_kept_scenario_tests {
+    use super::*;
+
+    const REQUIREMENT: &str = "The platform MUST hold the fixture obligations.";
+    const BODY: &str = "- **WHEN** the amendment keeps this scenario required\n- **THEN** the merge demands trusted acceptance evidence at the exact head SHA";
+    const VERIFY: &str = "<!-- acceptance: required -->\n<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->";
+
+    fn tree(requirement_text: &str, name: &str, body: &str) -> TreeScenario {
+        let content = format!(
+            "## ADDED Requirements\n\n### Requirement: Live fixture gate\n<!-- id: REQ-CAG-012 -->\n{requirement_text}\n\n#### Scenario: {name}\n{VERIFY}\n{body}\n"
+        );
+        let (deltas, _) = spec::parse_delta_file("trace-cap", &content).expect("delta parses");
+        let delta = &deltas[0];
+        let document = format!(
+            "## Requirements\n### Requirement: {}\n<!-- id: {} -->\n{}\n",
+            delta.name, delta.requirement_key, delta.text
+        );
+        let parsed = spec::parse("trace-cap", &document).expect("document parses");
+        let requirement = &parsed.requirements[0];
+        TreeScenario {
+            requirement: requirement.id.as_str().to_string(),
+            requirement_text: requirement.text.clone(),
+            scenario: requirement.scenarios[0].clone(),
+        }
+    }
+
+    fn identity(scenario: &TreeScenario) -> (String, String) {
+        scenario_identity(
+            scenario,
+            &spec::scenario_identity::ScenarioAllocation::default(),
+        )
+    }
+
+    #[test]
+    fn a_rewritten_requirement_keeps_identity_but_changes_the_evidence_key() {
+        let baseline = tree(REQUIREMENT, FIXTURE_SCENARIO_KEPT, BODY);
+        let candidate = tree(
+            "The amendment MUST keep the surviving fixture obligation.",
+            FIXTURE_SCENARIO_KEPT,
+            BODY,
+        );
+        let (canonical, fingerprint) = identity(&baseline);
+        assert_eq!(identity(&candidate), (canonical.clone(), fingerprint.clone()));
+        assert_ne!(
+            scenario_key(&baseline),
+            scenario_key(&candidate),
+            "the requirement prose is part of the content-derived evidence key"
+        );
+        let found = find_candidate_kept_scenario(
+            std::slice::from_ref(&candidate),
+            &baseline,
+            &canonical,
+            &fingerprint,
+        )
+        .expect("the unchanged obligation resolves by canonical identity");
+        assert_eq!(scenario_key(found), scenario_key(&candidate));
+    }
+
+    #[test]
+    fn a_changed_candidate_scenario_content_is_rejected() {
+        let baseline = tree(REQUIREMENT, FIXTURE_SCENARIO_KEPT, BODY);
+        let candidate = tree(
+            REQUIREMENT,
+            FIXTURE_SCENARIO_KEPT,
+            "- **WHEN** the amendment keeps this scenario required\n- **THEN** a human note is enough",
+        );
+        let (canonical, fingerprint) = identity(&baseline);
+        let Err(error) =
+            find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
+        else {
+            panic!("a changed fingerprint is not the accepted obligation")
+        };
+        assert!(error.contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn a_candidate_without_the_accepted_scenario_is_rejected() {
+        let baseline = tree(REQUIREMENT, FIXTURE_SCENARIO_KEPT, BODY);
+        let candidate = tree(REQUIREMENT, "Another scenario", BODY);
+        let (canonical, fingerprint) = identity(&baseline);
+        let Err(error) =
+            find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
+        else {
+            panic!("a missing obligation is fail-closed")
+        };
+        assert!(error.contains("does not carry"), "{error}");
+    }
+}
