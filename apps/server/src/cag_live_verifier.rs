@@ -42,6 +42,7 @@ const LIVE_CHECK_CONTEXT: &str = "cag-stage-b-live";
 /// The registered verifier identity; also the execution subject and check-run task id.
 const VERIFIER_NAME: &str = "cag_stage_b.live_fixture";
 const CHANGES_DIR: &str = "openspec/changes";
+const SPECS_DIR: &str = "openspec/specs";
 
 /// One scenario parsed out of a change tree, with the requirement text needed to compute
 /// the same scenario key the Merge Gate uses.
@@ -968,6 +969,69 @@ async fn discover_live_scenario(
             }
         }
     }
+    // A consolidated obligation lives in the canonical capability specification, not in
+    // the change directory any more. Discover the acceptance MR's live scenario there too;
+    // the archive copy under openspec/changes/archive is deliberately not read.
+    let spec_entries = git
+        .list_tree(repo_id, acceptance_sha.clone(), SPECS_DIR)
+        .await
+        .map_err(|error| {
+            format!("acceptance tree {SPECS_DIR:?} unreadable at {acceptance_sha}: {error}")
+        })?
+        .unwrap_or_default();
+    for entry in spec_entries.iter().filter(|entry| entry.is_dir) {
+        let path = format!("{SPECS_DIR}/{}/spec.md", entry.name);
+        let Some(bytes) = git
+            .read_blob_at_path(repo_id, acceptance_sha.clone(), &path)
+            .await
+            .map_err(|error| format!("canonical specification {path:?} unreadable at {acceptance_sha}: {error}"))?
+        else {
+            continue;
+        };
+        let content = String::from_utf8(bytes)
+            .map_err(|_| format!("canonical specification {path:?} is not valid UTF-8 at {acceptance_sha}"))?;
+        let parsed = spec::parse(&entry.name, &content)
+            .map_err(|error| format!("canonical specification {path:?} unparseable at {acceptance_sha}: {error}"))?;
+        for requirement in parsed.requirements {
+            for scenario in requirement.scenarios {
+                let required = spec::scenario_verifications(&scenario.text)
+                    .into_iter()
+                    .filter(|verification| {
+                        verification.required && verification.context == LIVE_CHECK_CONTEXT
+                    })
+                    .collect::<Vec<_>>();
+                if !required.is_empty() {
+                    matches.push(LiveScenarioMatch {
+                        tree: TreeScenario {
+                            requirement: requirement.id.as_str().to_string(),
+                            requirement_text: requirement.text.clone(),
+                            scenario,
+                        },
+                    });
+                }
+            }
+        }
+    }
+    // A change still active while its scenario is already consolidated appears twice; keep
+    // one only while both copies are the same obligation. Conflicting copies stay ambiguous.
+    let allocation = spec::scenario_identity::ScenarioAllocation::default();
+    let mut unique: Vec<LiveScenarioMatch> = Vec::new();
+    for candidate in matches {
+        let (candidate_id, candidate_fingerprint) = scenario_identity(&candidate.tree, &allocation);
+        if let Some(existing) = unique.iter().find(|existing| {
+            scenario_identity(&existing.tree, &allocation).0 == candidate_id
+        }) {
+            let (_, existing_fingerprint) = scenario_identity(&existing.tree, &allocation);
+            if existing_fingerprint != candidate_fingerprint {
+                return Err(format!(
+                    "acceptance tree {acceptance_sha} carries conflicting copies of scenario {candidate_id:?} — ambiguous (fail-closed)"
+                ));
+            }
+            continue;
+        }
+        unique.push(candidate);
+    }
+    let matches = unique;
     match matches.len() {
         0 => Err(format!(
             "acceptance tree {acceptance_sha} declares no required scenario with verification context {LIVE_CHECK_CONTEXT:?}"
