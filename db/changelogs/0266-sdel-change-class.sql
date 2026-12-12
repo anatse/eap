@@ -5,7 +5,7 @@
 -- `functional`: everything adopted before the column existed was specified
 -- by a normative delta.
 
---changeset ai-author:0258-sdel-change-class
+--changeset ai-author:0266-sdel-change-class
 ALTER TABLE spec_change
     ADD COLUMN change_class TEXT NOT NULL DEFAULT 'functional'
         CHECK (change_class IN ('functional', 'implementation_correction', 'technical_improvement', 'operational'));
