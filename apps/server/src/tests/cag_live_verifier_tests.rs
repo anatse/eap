@@ -11,7 +11,10 @@ const SCENARIO_REMOVED: &str = "Обязательство фикстуры де
 const SCENARIO_KEPT: &str = "Обязательство фикстуры остаётся обязательным на amendment";
 
 const FIXTURE_ACCEPTED: &str = "## ADDED Requirements\n\n### Requirement: Live fixture gate\n<!-- id: REQ-CAG-012 -->\nThe platform MUST hold the fixture obligations until a human authorization retires one of them.\n\n#### Scenario: Обязательство фикстуры держится без авторизации\n<!-- acceptance: required -->\n<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->\n- **WHEN** the fixture candidate keeps the scenario required without evidence\n- **THEN** the merge is blocked until the verification runs\n\n#### Scenario: Обязательство фикстуры остаётся обязательным на amendment\n<!-- acceptance: required -->\n<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->\n- **WHEN** the amendment keeps this scenario required\n- **THEN** the merge demands trusted acceptance evidence at the exact head SHA\n";
-const FIXTURE_AMENDED: &str = "## ADDED Requirements\n\n### Requirement: Live fixture gate\n<!-- id: REQ-CAG-012 -->\nThe platform MUST hold the fixture obligations until a human authorization retires one of them.\n\n#### Scenario: Обязательство фикстуры остаётся обязательным на amendment\n<!-- acceptance: required -->\n<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->\n- **WHEN** the amendment keeps this scenario required\n- **THEN** the merge demands trusted acceptance evidence at the exact head SHA\n";
+// The amendment rewrites the requirement prose (as the real Stage B fixture did) while
+// leaving scenario B unchanged. Its content-derived evidence key therefore differs from
+// the accepted baseline's, while the canonical identity and fingerprint stay stable.
+const FIXTURE_AMENDED: &str = "## ADDED Requirements\n\n### Requirement: Live fixture gate\n<!-- id: REQ-CAG-012 -->\nThe amendment MUST keep the surviving fixture obligation and demand its acceptance evidence at the exact head SHA.\n\n#### Scenario: Обязательство фикстуры остаётся обязательным на amendment\n<!-- acceptance: required -->\n<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->\n- **WHEN** the amendment keeps this scenario required\n- **THEN** the merge demands trusted acceptance evidence at the exact head SHA\n";
 const ACCEPTANCE: &str = "## ADDED Requirements\n\n### Requirement: Stage B live acceptance\n<!-- id: REQ-CAG-LIVE-001 -->\nThe platform MUST verify the live fixture on the acceptance candidate SHA.\n\n#### Scenario: Живой fixture-MR проходит обычный Merge Gate до acceptance\n<!-- acceptance: required -->\n<!-- verify: context=cag-stage-b-live; command=cargo test --locked -p server cag_stage_b::live_fixture_verifier -->\n- **WHEN** the live fixture verifier reads the merged fixture's real artifacts\n- **THEN** it records acceptance evidence at the acceptance head SHA\n";
 
 struct LiveFixture {
@@ -107,6 +110,26 @@ fn canonical_id_of(content: &str, scenario_name: &str) -> String {
         &scenario.name,
         &scenario.text,
         &spec::scenario_identity::ScenarioAllocation::default(),
+    )
+}
+
+fn fingerprint_of(content: &str, scenario_name: &str) -> String {
+    let (requirement, scenario) = parsed_scenario(content, scenario_name);
+    let verifications = spec::scenario_verifications(&scenario.text);
+    let canonical = canonical_id_of(content, scenario_name);
+    spec::scenario_identity::scenario_fingerprint(
+        requirement.id.as_str(),
+        &canonical,
+        &scenario.name,
+        &scenario.text,
+        spec::scenario_requires_verification(&scenario.text),
+        &verifications
+            .iter()
+            .map(|verification| spec::scenario_identity::FingerprintVerification {
+                context: verification.context.clone(),
+                command: verification.command.clone(),
+            })
+            .collect::<Vec<_>>(),
     )
 }
 
@@ -510,6 +533,49 @@ impl LiveFixture {
 #[tokio::test]
 async fn live_fixture_verifier_records_gate_trusted_acceptance() {
     let f = live_fixture().await;
+
+    // Regression (owner finding 2026-12-12): the amendment rewrites the requirement prose,
+    // so the baseline and candidate evidence keys differ although the scenario itself is
+    // the same obligation. The verifier must key on the historical candidate, never the
+    // baseline — otherwise it looks for evidence that can never exist.
+    let baseline_key = scenario_key_of(FIXTURE_ACCEPTED, SCENARIO_KEPT);
+    let candidate_key = scenario_key_of(FIXTURE_AMENDED, SCENARIO_KEPT);
+    assert_ne!(
+        baseline_key, candidate_key,
+        "the fixture must exercise two different evidence keys"
+    );
+    assert_eq!(
+        canonical_id_of(FIXTURE_ACCEPTED, SCENARIO_KEPT),
+        canonical_id_of(FIXTURE_AMENDED, SCENARIO_KEPT),
+        "the scenario keeps one canonical identity across the amendment"
+    );
+    assert_eq!(
+        fingerprint_of(FIXTURE_ACCEPTED, SCENARIO_KEPT),
+        fingerprint_of(FIXTURE_AMENDED, SCENARIO_KEPT),
+        "the scenario keeps one normative fingerprint across the amendment"
+    );
+    let baseline_context = format!("acceptance/{baseline_key}/ci/cag-gate-suite");
+    let candidate_context = format!("acceptance/{candidate_key}/ci/cag-gate-suite");
+    let baseline_checks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = $3",
+    )
+    .bind(f.repo_id.as_uuid())
+    .bind(f.candidate_sha.to_string())
+    .bind(&baseline_context)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let candidate_checks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = $3",
+    )
+    .bind(f.repo_id.as_uuid())
+    .bind(f.candidate_sha.to_string())
+    .bind(&candidate_context)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(baseline_checks, 0, "no trusted evidence exists under the baseline key");
+    assert_eq!(candidate_checks, 1, "the trusted evidence exists only under the candidate key");
 
     let before = f.blockers_at(&f.acceptance_sha).await;
     assert!(
