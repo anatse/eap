@@ -56,6 +56,8 @@ pub struct AiReviewBranchCase {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AiReviewCondition {
     TaskType { value: String },
+    ChangedPath { prefix: String },
+    Requirement { id: String },
     Tag { value: String },
     StageOutcome { stage_id: Uuid, is: String },
     FindingCount { stage_id: Uuid, minimum: u32 },
@@ -67,6 +69,8 @@ pub enum AiReviewCondition {
 #[derive(Debug)]
 pub struct AiReviewConditionContext<'a> {
     pub task_type: Option<&'a str>,
+    pub changed_paths: &'a [&'a str],
+    pub requirements: &'a std::collections::BTreeSet<String>,
     pub tag: &'a str,
     pub tags: &'a [String],
     pub saved_branches: &'a std::collections::HashMap<Vec<i32>, i32>,
@@ -97,13 +101,17 @@ impl AiReviewCondition {
                 .iter()
                 .all(|condition| condition.is_ready(context)),
             Self::Not { condition } => condition.is_ready(context),
-            Self::TaskType { .. } | Self::Tag { .. } => true,
+            Self::TaskType { .. } | Self::Tag { .. } | Self::ChangedPath { .. } | Self::Requirement { .. } => true,
         }
     }
 
     pub fn matches(&self, context: &AiReviewConditionContext<'_>) -> bool {
         match self {
             Self::TaskType { value } => context.task_type == Some(value.as_str()),
+            Self::ChangedPath { prefix } => context.changed_paths.iter().any(|path| {
+                *path == prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/'))
+            }),
+            Self::Requirement { id } => context.requirements.contains(id),
             Self::Tag { value } => context.tag == value || context.tags.contains(value),
             Self::StageOutcome { stage_id, is } => context.outcomes.get(stage_id) == Some(is),
             Self::FindingCount { stage_id, minimum } => context
@@ -531,6 +539,15 @@ impl AiReviewBlock {
                             "review condition groups must not be empty".to_owned(),
                         ))
                     }
+                    AiReviewCondition::ChangedPath { prefix }
+                        if prefix.split('/').any(|part| matches!(part, "" | "." | "..")) =>
+                    {
+                        Err(Error::InvalidInput("review path condition needs a repository-relative file or directory".into()))
+                    }
+                    AiReviewCondition::Requirement { id } if !id.starts_with("REQ-") || id.trim() != id =>
+                    {
+                        Err(Error::InvalidInput("review requirement condition needs a requirement id".into()))
+                    }
                     AiReviewCondition::StageOutcome { stage_id, .. }
                     | AiReviewCondition::FindingCount { stage_id, .. }
                         if !ids.contains(stage_id) =>
@@ -608,8 +625,15 @@ impl AiReviewBlock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiReviewPreflight {
+    pub image: String,
+    pub tasks: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewProcess {
+    pub preflight: Option<AiReviewPreflight>,
     pub id: Uuid,
     pub org_id: Option<Uuid>,
     pub repo_id: Option<RepoId>,
@@ -624,6 +648,7 @@ pub struct AiReviewProcess {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewProcessConfig {
+    pub preflight: Option<AiReviewPreflight>,
     pub org_id: Option<Uuid>,
     pub repo_id: Option<RepoId>,
     pub tag: String,
@@ -1414,8 +1439,8 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         org_id: Option<Uuid>,
         repo_id: Option<RepoId>,
     ) -> Result<Vec<AiReviewProcess>> {
-        let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, serde_json::Value, serde_json::Value, Uuid, i32, String, DateTime<Utc>)> =
-            sqlx::query_as("SELECT id, org_id, repo_id, tag, stages, tree, supervisor_profile_id, version, updated_by, updated_at FROM ai_review_process WHERE ($1::uuid IS NULL OR org_id = $1) AND ($2::uuid IS NULL OR repo_id = $2) ORDER BY tag")
+        let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, serde_json::Value, serde_json::Value, Uuid, i32, String, DateTime<Utc>, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT id, org_id, repo_id, tag, stages, tree, supervisor_profile_id, version, updated_by, updated_at  , (SELECT h.config->'preflight' FROM ai_review_process_history h WHERE h.process_id = ai_review_process.id AND h.version = ai_review_process.version) FROM ai_review_process WHERE ($1::uuid IS NULL OR org_id = $1) AND ($2::uuid IS NULL OR repo_id = $2) ORDER BY tag")
                 .bind(org_id).bind(repo_id.map(|id| id.as_uuid())).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter()
             .map(
@@ -1430,13 +1455,17 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                     version,
                     updated_by,
                     updated_at,
+                    preflight,
                 )| {
                     let stages = serde_json::from_value(stages).map_err(|e| {
                         Error::Other(format!("invalid stored AI review stages: {e}"))
                     })?;
                     let tree: AiReviewBlock = serde_json::from_value(tree)
                         .map_err(|e| Error::Other(format!("invalid stored AI review tree: {e}")))?;
+                    let preflight = serde_json::from_value(preflight.unwrap_or_default())
+                        .map_err(|error| Error::Other(format!("invalid AI review preflight history: {error}")))?;
                     Ok(AiReviewProcess {
+                        preflight,
                         id,
                         org_id,
                         repo_id: repo_id.map(RepoId::new),
@@ -1492,7 +1521,10 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             config.get("tree").cloned().unwrap_or_default(),
         )
         .map_err(|e| Error::Other(format!("invalid AI review process history tree: {e}")))?;
+        let preflight = serde_json::from_value(config.get("preflight").cloned().unwrap_or_default())
+            .map_err(|error| Error::Other(format!("invalid AI review preflight history: {error}")))?;
         Ok(Some(AiReviewProcess {
+            preflight,
             id,
             org_id: uuid_field("org_id")?,
             repo_id: uuid_field("repo_id")?.map(RepoId::new),
@@ -1516,6 +1548,18 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             return Err(Error::InvalidInput(
                 "AI review process needs exactly one scope, a tag, and non-empty stages".to_owned(),
             ));
+        }
+        if let Some(preflight) = &config.preflight {
+            let unique: std::collections::HashSet<_> = preflight.tasks.iter().collect();
+            if preflight.image.trim().is_empty()
+                || preflight.tasks.is_empty()
+                || unique.len() != preflight.tasks.len()
+                || preflight.tasks.iter().any(|id| id.is_empty() || id.trim() != id)
+            {
+                return Err(Error::InvalidInput(
+                    "AI review preflight needs a validation image and distinct task ids".to_owned(),
+                ));
+            }
         }
         let tree = config.tree.unwrap_or_else(|| AiReviewBlock::Sequence {
             blocks: config
@@ -1569,12 +1613,13 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
-        let history_config = serde_json::json!({"tag": &row.3, "org_id": row.1, "repo_id": row.2, "stages": &row.4, "tree": &tree_value, "supervisor_profile_id": row.5});
+        let history_config = serde_json::json!({"tag": &row.3, "org_id": row.1, "repo_id": row.2, "stages": &row.4, "tree": &tree_value, "supervisor_profile_id": row.5, "preflight": &config.preflight});
         sqlx::query("INSERT INTO ai_review_process_history (process_id, version, config, changed_by) VALUES ($1, $2, $3, $4)")
             .bind(row.0).bind(row.6).bind(history_config).bind(&config.updated_by).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         let stages = serde_json::from_value(row.4).map_err(|e| Error::Other(e.to_string()))?;
         Ok(AiReviewProcess {
+            preflight: config.preflight,
             id: row.0,
             org_id: row.1,
             repo_id: row.2.map(RepoId::new),
@@ -2008,6 +2053,24 @@ mod tests {
     use crate::MergeRequestRepository;
 
     #[test]
+    fn conditions_select_specialists_for_changed_paths_and_requirements() {
+        let context = AiReviewConditionContext {
+            task_type: None,
+            changed_paths: &["db/changelogs/0262-example.sql"],
+            requirements: &["REQ-AWA-001".to_owned()].into_iter().collect(),
+            tag: "review",
+            tags: &[],
+            saved_branches: &Default::default(),
+            outcomes: &Default::default(),
+            finding_counts: &Default::default(),
+        };
+        assert!(AiReviewCondition::ChangedPath { prefix: "db/changelogs".into() }.matches(&context));
+        assert!(!AiReviewCondition::ChangedPath { prefix: "db/change".into() }.matches(&context));
+        assert!(AiReviewCondition::Requirement { id: "REQ-AWA-001".into() }.matches(&context));
+        assert!(!AiReviewCondition::Requirement { id: "REQ-AWA-002".into() }.matches(&context));
+    }
+
+    #[test]
     fn tree_selects_first_matching_case_and_records_skipped_paths() {
         let first_id = Uuid::new_v4();
         let fallback_id = Uuid::new_v4();
@@ -2038,6 +2101,8 @@ mod tests {
         let finding_counts = std::collections::HashMap::new();
         let context = AiReviewConditionContext {
             task_type: None,
+            changed_paths: &[],
+            requirements: &Default::default(),
             tag: "review",
             tags: &[],
             saved_branches: &Default::default(),
@@ -2094,6 +2159,8 @@ mod tests {
         let finding_counts = std::collections::HashMap::new();
         let context = AiReviewConditionContext {
             task_type: Some("bugfix"),
+            changed_paths: &[],
+            requirements: &Default::default(),
             tag: "review",
             tags: &[],
             saved_branches: &Default::default(),
@@ -2151,6 +2218,8 @@ mod tests {
         let finding_counts = std::collections::HashMap::new();
         let pending = tree.selected_stages(&AiReviewConditionContext {
             task_type: None,
+            changed_paths: &[],
+            requirements: &Default::default(),
             tag: "review",
             tags: &[],
             saved_branches: &Default::default(),
@@ -2164,6 +2233,8 @@ mod tests {
         let outcomes = [(previous_id, "completed".to_owned())].into();
         let ready = tree.selected_stages(&AiReviewConditionContext {
             task_type: None,
+            changed_paths: &[],
+            requirements: &Default::default(),
             tag: "review",
             tags: &[],
             saved_branches: &Default::default(),
@@ -2287,6 +2358,8 @@ mod tests {
         let finding_counts = std::collections::HashMap::new();
         let selection = parallel.selected_stages(&AiReviewConditionContext {
             task_type: None,
+            changed_paths: &[],
+            requirements: &Default::default(),
             tag: "review",
             tags: &[],
             saved_branches: &Default::default(),
@@ -2326,6 +2399,8 @@ mod tests {
         let finding_counts = std::collections::HashMap::new();
         let selection = tree.selected_stages(&AiReviewConditionContext {
             task_type: None,
+            changed_paths: &[],
+            requirements: &Default::default(),
             tag: "review",
             tags: &[],
             saved_branches: &Default::default(),
@@ -2774,6 +2849,10 @@ mod tests {
         let repo = PostgresAiReviewRuleRepository::new(pool.clone());
         let saved = repo
             .save_process(AiReviewProcessConfig {
+                preflight: Some(AiReviewPreflight {
+                    image: "validation-image".into(),
+                    tasks: vec!["lint".into(), "trace".into()],
+                }),
                 org_id: Some(org_id),
                 repo_id: None,
                 tag: "AI Review".into(),
@@ -2799,6 +2878,7 @@ mod tests {
         );
         let updated = repo
             .save_process(AiReviewProcessConfig {
+                preflight: None,
                 org_id: Some(org_id),
                 repo_id: None,
                 tag: "AI Review".into(),
@@ -2817,6 +2897,10 @@ mod tests {
             "editing a tag updates its process instead of creating a duplicate"
         );
         assert_eq!(updated.version, 2, "editing a process appends a version");
+        assert!(updated.preflight.is_none());
+        let pinned = repo.get_process_version(saved.id, saved.version).await.unwrap().unwrap();
+        assert_eq!(pinned.preflight, saved.preflight);
+
         assert_eq!(updated.updated_by, "editor");
         assert_eq!(
             updated.stages,

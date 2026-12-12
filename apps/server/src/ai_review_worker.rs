@@ -250,6 +250,7 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
     pub check_runs: &'a dyn metadata::CheckRunRepository,
     pub branch_protection: &'a dyn metadata::BranchProtectionRepository,
     pub executor: &'a dyn AiReviewExecutor,
+    pub validation: Option<&'a agentgw::AgentGateway>,
     /// The separate permission D4 requires for follow-up tasks (the admin gate of the rule's own
     /// settings is that permission, so the drain passes `true`).
     pub follow_up_allowed: bool,
@@ -426,6 +427,7 @@ pub(crate) async fn drain_one(
         return drain_managed_process(deps, &run, &mr, &diff, &rendered, false).await;
     }
     let snapshot = load_review_snapshot(deps.pool, run.id).await?;
+
     let subject = AiReviewSubject {
         title: &snapshot.title,
         description: &snapshot.description,
@@ -492,6 +494,49 @@ pub(crate) async fn drain_one(
     }
 }
 
+// A queued execution is durable and deduplicated by review run, head and task.
+async fn review_preflight(
+    deps: &AiReviewWorkerDeps<'_>,
+    run: &AiReviewRun,
+    mr: &metadata::MergeRequest,
+    process: &AiReviewProcess,
+) -> Result<Option<Vec<Value>>, Error> {
+    let Some(preflight) = &process.preflight else {
+        return Ok(Some(Vec::new()));
+    };
+    let Some(gateway) = deps.validation else {
+        return Ok(Some(vec![serde_json::json!({"status": "unavailable", "reason": "Validation executor is unavailable."})]));
+    };
+    let head = common::Oid::new(run.head_sha.clone())?;
+    let executions = metadata::PostgresValidationExecutionRepository::new(deps.pool.clone());
+    let mut results = Vec::with_capacity(preflight.tasks.len());
+    let mut pending = false;
+    for task in &preflight.tasks {
+        let start = gateway.start_review_validation(
+            run.repo_id, head.clone(), &preflight.image, &mr.author_subject, run.id, task,
+        ).await;
+        match start {
+            Ok(start) => {
+                let execution = executions.get(start.execution_id).await?;
+                if execution.implementation_sha != run.head_sha {
+                    return Err(Error::Other("validation execution head differs from the review head".into()));
+                }
+                pending |= matches!(execution.status.as_str(), "queued" | "preparing" | "running" | "cancelling");
+                results.push(serde_json::json!({
+                    "task_id": task, "status": execution.status, "execution_id": execution.id,
+                }));
+            }
+            Err(error) if matches!(error.code.0, -32600 | -32602) => {
+                results.push(serde_json::json!({
+                    "task_id": task, "status": "unavailable", "reason": error.message,
+                }));
+            }
+            Err(error) => return Err(Error::Other(format!("could not queue review preflight: {}", error.message))),
+        }
+    }
+    Ok((!pending).then_some(results))
+}
+
 async fn drain_managed_process(
     deps: &AiReviewWorkerDeps<'_>,
     run: &AiReviewRun,
@@ -526,6 +571,14 @@ async fn drain_managed_process(
         .await;
     };
     let snapshot = load_review_snapshot(deps.pool, run.id).await?;
+    let preflight = if snapshot.coverage.is_some() {
+        None
+    } else {
+        let Some(results) = review_preflight(deps, run, mr, &process).await? else {
+            return defer_run(deps, run).await;
+        };
+        Some(results)
+    };
     let mut block_states = std::collections::HashMap::new();
     let mut saved_branches = std::collections::HashMap::new();
     for path in process.tree.block_paths() {
@@ -567,7 +620,70 @@ async fn drain_managed_process(
         outcomes.insert(stage_id, outcome);
         finding_counts.insert(stage_id, count);
     }
+    let changed_paths: Vec<_> = diff.files.iter().map(|file| file.path.as_str()).collect();
+    let requirements = if let Some(saved) = snapshot.coverage.as_ref().and_then(|value| value.get("referenced_requirements")) {
+        serde_json::from_value(saved.clone()).map_err(|error| {
+            Error::Other(format!("invalid saved review requirements: {error}"))
+        })?
+    } else {
+        let mut requirements = spec::requirement_ids_in(&snapshot.description);
+        let task_spec: Option<String> = sqlx::query_scalar(
+            "SELECT source.text FROM agent_provenance provenance
+             JOIN agent_task task ON task.id = provenance.agent_task_id AND task.repo_id = $2
+             JOIN spec_change_task source ON source.id = task.spec_change_task_id
+             WHERE provenance.merge_request_id = $1 AND provenance.repo_id = $2
+             ORDER BY provenance.created_at DESC, provenance.id DESC LIMIT 1",
+        )
+        .bind(run.mr_id)
+        .bind(run.repo_id.as_uuid())
+        .fetch_optional(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read linked review requirements: {error}")))?;
+        if let Some(task_spec) = task_spec {
+            requirements.extend(spec::requirement_ids_in(&task_spec));
+        }
+        for line in diff.files.iter()
+            .flat_map(|file| &file.hunks)
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| line.kind != DiffLineKind::Context)
+        {
+            requirements.extend(spec::requirement_ids_in(&line.content));
+        }
+        requirements
+    };
+    if let Some(preflight) = preflight {
+        let traceability: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT status, conclusion FROM mr_status_check
+             WHERE repo_id = $1 AND sha = $2 AND context = 'spec/traceability'",
+        )
+        .bind(run.repo_id.as_uuid())
+        .bind(&run.head_sha)
+        .fetch_optional(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read review traceability: {error}")))?;
+        let traceability = traceability.map_or_else(
+            || serde_json::json!({ "status": "unavailable" }),
+            |(status, conclusion)| serde_json::json!({ "status": status, "conclusion": conclusion }),
+        );
+        sqlx::query("UPDATE ai_review_run
+                     SET mr_snapshot = COALESCE(mr_snapshot, '{}'::jsonb) || $2
+                     WHERE id = $1 AND (mr_snapshot->'coverage') IS NULL")
+            .bind(run.id)
+            .bind(serde_json::json!({
+                "coverage": {
+                    "head_sha": run.head_sha,
+                    "changed_path_count": changed_paths.len(),
+                    "referenced_requirements": requirements,
+                    "preflight": preflight,
+                    "traceability": traceability,
+                }
+            }))
+            .execute(deps.pool).await
+            .map_err(|error| Error::Other(format!("failed to persist review coverage: {error}")))?;
+    }
     let context = metadata::AiReviewConditionContext {
+        changed_paths: &changed_paths,
+        requirements: &requirements,
         task_type: snapshot.task_type.as_deref(),
         tag: &run.selected_tag,
         tags: &snapshot.tags,
@@ -794,6 +910,7 @@ struct ReviewMrSnapshot {
     description: String,
     task_type: Option<String>,
     tags: Vec<String>,
+    coverage: Option<Value>,
     #[serde(default)]
     language: metadata::AiReviewLanguage,
 }
@@ -1151,7 +1268,7 @@ pub(crate) fn render_diff(diff: &TreeDiff) -> String {
 
 /// The production drain: one pass every idle interval, using the configured model gateway. Without
 /// a gateway no reviewer can run, so the task is not started at all (the runs wait in the queue).
-pub(crate) fn spawn(state: crate::AppState) {
+pub(crate) fn spawn(state: crate::AppState, validation: agentgw::AgentGateway) {
     let Some(gateway) = state.model_gateway.clone() else {
         return;
     };
@@ -1180,6 +1297,7 @@ pub(crate) fn spawn(state: crate::AppState) {
                 check_runs: state.check_runs.as_ref(),
                 branch_protection: state.branch_protection.as_ref(),
                 executor: &executor,
+                validation: Some(&validation),
                 follow_up_allowed: true,
             };
             match drain_one(&deps).await {

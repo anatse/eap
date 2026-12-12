@@ -280,6 +280,7 @@ fn review_preset_body(
 
 #[derive(Debug, Serialize)]
 pub struct AiReviewProcessResponse {
+    pub preflight: Option<metadata::ai_review::AiReviewPreflight>,
     pub id: Uuid,
     pub tag: String,
     pub org_id: Option<Uuid>,
@@ -353,6 +354,7 @@ fn process_json(
     inherited: bool,
 ) -> AiReviewProcessResponse {
     AiReviewProcessResponse {
+        preflight: process.preflight,
         id: process.id,
         tag: process.tag,
         org_id: process.org_id,
@@ -454,6 +456,7 @@ pub async fn put_ai_review_process(
         .clone()
         .unwrap_or_else(|| legacy_process_tree(&body.stages, body.supervisor_profile_id));
     let config = metadata::ai_review::AiReviewProcessConfig {
+        preflight: body.preflight,
         org_id: None,
         repo_id: Some(repo),
         tag: body.tag,
@@ -473,6 +476,8 @@ pub async fn put_ai_review_process(
 
 #[derive(Debug, Deserialize)]
 pub struct AiReviewProcessRequest {
+    #[serde(default)]
+    pub preflight: Option<metadata::ai_review::AiReviewPreflight>,
     pub tag: String,
     #[serde(default)]
     pub stages: Vec<metadata::ai_review::AiReviewProcessStage>,
@@ -522,6 +527,7 @@ pub async fn put_org_ai_review_process(
         .clone()
         .unwrap_or_else(|| legacy_process_tree(&body.stages, body.supervisor_profile_id));
     let config = metadata::ai_review::AiReviewProcessConfig {
+        preflight: body.preflight,
         org_id: Some(id),
         repo_id: None,
         tag: body.tag,

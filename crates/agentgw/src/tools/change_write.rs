@@ -154,10 +154,50 @@ impl AgentGateway {
         subject: &str,
         idempotency_key: &str,
     ) -> Result<AutomaticValidationStart, McpError> {
+        self.queue_automatic_validation(repo_id, sha, image, subject, idempotency_key, "agent/validate", None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_review_validation(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        subject: &str,
+        review_run_id: Uuid,
+        task_id: &str,
+    ) -> Result<AutomaticValidationStart, McpError> {
+        let path = ".platform/tasks.yaml";
+        let manifest = self.git_backend.read_blob_at_path(repo_id, sha.clone(), path).await
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("{path} is absent at {sha}"), None))?;
+        let selected = spec::parse_repository_task_graph(&manifest)
+            .and_then(|graph| graph.select(&[task_id]))
+            .map_err(|error| McpError::invalid_request(format!("invalid {path}: {error}"), None))?;
+        let key = format!("ai-review:{review_run_id}");
+        let context = format!("ai-review/preflight/{review_run_id}/{task_id}");
+        let commands = selected.into_iter().map(|task| {
+            let mut command = repository_validation_command(task);
+            command.contexts.clear();
+            command
+        }).collect();
+        self.queue_automatic_validation(repo_id, sha, image, subject, &key, &context, Some(commands)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn queue_automatic_validation(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        image: &str,
+        subject: &str,
+        idempotency_key: &str,
+        check_context: &str,
+        selected_commands: Option<Vec<ValidationCommand>>,
+    ) -> Result<AutomaticValidationStart, McpError> {
         let meta = ProvenanceMeta { session_id: Some(idempotency_key.to_owned()), ..Default::default() };
-        let check_context = "agent/validate";
         let reserved = self
-            .reserve_validation_execution(repo_id, &sha, image, &[], subject, &meta, None, check_context, &None, false, true)
+            .reserve_validation_execution(repo_id, &sha, image, &[], subject, &meta, selected_commands, check_context, &None, false, true)
             .await?;
         let execution_id = reserved.reservation.execution.id;
         if reserved.reservation.created
@@ -1077,9 +1117,12 @@ impl AgentGateway {
         ).await {
             tracing::error!(%error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
         }
-        persist_validation_task_results(
-            self.check_runs.as_ref(), lease.repo_id, &sha, &clone_url, &commands, &output.logs, started_at, chrono::Utc::now(),
-        ).await;
+        // Review executions cannot replace canonical build-task or CI results on the same head.
+        if !check_context.starts_with("ai-review/preflight/") {
+            persist_validation_task_results(
+                self.check_runs.as_ref(), lease.repo_id, &sha, &clone_url, &commands, &output.logs, started_at, chrono::Utc::now(),
+            ).await;
+        }
         Ok(())
     }
 }

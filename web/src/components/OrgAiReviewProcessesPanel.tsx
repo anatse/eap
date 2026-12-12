@@ -13,6 +13,8 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   const [supervisorProfiles, setSupervisorProfiles] = useState<CatalogEntity[]>([]);
   const [supervisorIds, setSupervisorIds] = useState<Set<string>>(new Set());
   const [tag, setTag] = useState("");
+  const [preflightImage, setPreflightImage] = useState("");
+  const [preflightTasks, setPreflightTasks] = useState("");
   const [stages, setStages] = useState<AiReviewProcessStage[]>([]);
   const [supervisor, setSupervisor] = useState("");
   const [treeDraft, setTreeDraft] = useState("");
@@ -48,6 +50,8 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   function edit(process?: AiReviewProcess) {
     setEditorOpen(true);
     setTag(process?.tag ?? "");
+    setPreflightImage(process?.preflight?.image ?? "");
+    setPreflightTasks(process?.preflight?.tasks.join(", ") ?? "");
     setStages(process?.stages.map((stage) => ({ profiles: [...stage.profiles], mode: stage.mode })) ?? [emptyStage()]);
     setSupervisor(process?.supervisor_profile_id ?? "");
     setTreeDraft(process ? JSON.stringify(process.tree, null, 2) : "");
@@ -67,7 +71,9 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
           throw new Error(t("org_ai_review.invalid_tree_json"));
         }
       }
-      const input = { tag: tag.trim(), stages: treeEditorOpen ? [] : stages, supervisor_profile_id: supervisor, tree };
+      const tasks = preflightTasks.split(",").map((id) => id.trim()).filter(Boolean);
+      const preflight = tasks.length ? { image: preflightImage.trim(), tasks: [...new Set(tasks)] } : null;
+      const input = { tag: tag.trim(), stages: treeEditorOpen ? [] : stages, supervisor_profile_id: supervisor, tree, preflight };
       const saved = repoId ? await saveRepoAiReviewProcess(repoId, input) : await saveOrgAiReviewProcess(orgId, input);
       setProcesses((current) => [...(current ?? []).filter((process) => process.tag !== saved.tag), saved].sort((left, right) => left.tag.localeCompare(right.tag)));
       setEditorOpen(false);
@@ -99,6 +105,8 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
 
   function conditionLabel(condition: AiReviewCondition): string {
     switch (condition.type) {
+      case "changed_path": return t("org_ai_review.changed_path", { path: condition.prefix });
+      case "requirement": return t("org_ai_review.requirement", { id: condition.id });
       case "task_type": return `Тип задачи: ${condition.value}`;
       case "tag": return `Тег: ${condition.value}`;
       case "stage_outcome": return `Результат стадии ${condition.stage_id}: ${condition.is}`;
@@ -172,6 +180,12 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
       {editorOpen ? (
         <div className="flex flex-col gap-3 rounded-md border p-4" data-testid="ai-review-process-editor">
           <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.tag")}<Input value={tag} onChange={(event) => setTag(event.target.value)} /></label>
+          <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.preflight_tasks")}
+            <Input value={preflightTasks} onChange={(event) => setPreflightTasks(event.target.value)} />
+          </label>
+          {preflightTasks.split(",").some((id) => id.trim()) && <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.preflight_image")}
+            <Input value={preflightImage} onChange={(event) => setPreflightImage(event.target.value)} />
+          </label>}
           <Button size="sm" variant="outline" className="self-start" onClick={() => setTreeEditorOpen((open) => !open)}>{t(treeEditorOpen ? "org_ai_review.linear_editor" : "org_ai_review.tree_editor")}</Button>
           {treeEditorOpen ? <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.tree_json")}
             <textarea aria-label={t("org_ai_review.tree_json")} className="min-h-72 rounded-md border bg-background p-3 font-mono text-xs" value={treeDraft} onChange={(event) => setTreeDraft(event.target.value)} spellCheck={false} />
@@ -200,7 +214,7 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
             </select>
           </label>
           <div className="flex gap-2">
-            <Button size="sm" disabled={busy || !tag.trim() || !supervisorIds.has(supervisor) || (!treeEditorOpen && (stages.length === 0 || stages.some((stage) => stage.profiles.length === 0)))} onClick={() => void save()}>{busy ? t("org_ai_review.saving") : t("org_ai_review.save")}</Button>
+            <Button size="sm" disabled={busy || !tag.trim() || (preflightTasks.split(",").some((id) => id.trim()) && !preflightImage.trim()) || !supervisorIds.has(supervisor) || (!treeEditorOpen && (stages.length === 0 || stages.some((stage) => stage.profiles.length === 0)))} onClick={() => void save()}>{busy ? t("org_ai_review.saving") : t("org_ai_review.save")}</Button>
             <Button size="sm" variant="ghost" onClick={() => { setTag(""); setEditorOpen(false); setStages([]); setSupervisor(""); }}>{t("org_ai_review.cancel")}</Button>
           </div>
         </div>

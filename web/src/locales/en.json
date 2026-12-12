@@ -2783,6 +2783,10 @@
     }
   },
   "org_ai_review": {
+    "changed_path": "Changed path: {{path}}",
+    "requirement": "Requirement: {{id}}",
+    "preflight_tasks": "Preflight task IDs from .platform/tasks.yaml (comma separated)",
+    "preflight_image": "Validation image",
     "branch": "Branch",
     "default_case": "Otherwise",
     "tree_editor": "Tree editor",
