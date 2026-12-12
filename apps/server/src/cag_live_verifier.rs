@@ -306,6 +306,26 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
         check_canonical(&grant, &removed_canonical)
     );
 
+    // The acceptance evidence is keyed by the *candidate* scenario's content, not the
+    // baseline's: an amendment may reword the requirement around an unchanged scenario.
+    // Resolve it by canonical identity, then re-check the obligation itself before
+    // trusting any evidence key it produces.
+    let candidate_scenarios = fact!(
+        eval,
+        "candidate_tree",
+        read_change_scenarios(git, repo_id, &candidate_sha, FIXTURE_CHANGE_SLUG).await
+    );
+    let candidate_kept = fact!(
+        eval,
+        "candidate_kept_scenario",
+        find_candidate_kept_scenario(
+            &candidate_scenarios,
+            &baseline_kept,
+            &kept_canonical,
+            &kept_fingerprint,
+        )
+    );
+
     let merge_scenarios = fact!(
         eval,
         "merge_tree",
@@ -343,7 +363,7 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
     fact!(
         eval,
         "trusted_acceptance_kept",
-        check_trusted_acceptance(state, repo_id, &candidate_sha, &baseline_kept).await
+        check_trusted_acceptance(state, repo_id, &candidate_sha, candidate_kept).await
     );
     fact!(
         eval,
@@ -679,11 +699,62 @@ fn check_grant_time(grant: &Authorization, fixture_mr: &MergeRequest) -> Result<
     Ok(())
 }
 
+/// Locates the kept obligation in the historical candidate by canonical identity — never
+/// by its content-derived key — and refuses anything that is not the same obligation the
+/// accepted baseline demanded: still required, same fingerprint, same verify bindings.
+/// Only then may the candidate's own scenario key name its acceptance evidence.
+fn find_candidate_kept_scenario<'a>(
+    scenarios: &'a [TreeScenario],
+    baseline_kept: &TreeScenario,
+    canonical: &str,
+    fingerprint: &str,
+) -> Result<&'a TreeScenario, String> {
+    let allocation = spec::scenario_identity::ScenarioAllocation::default();
+    let mut matches = scenarios.iter().filter(|candidate| {
+        scenario_identity(candidate, &allocation).0 == canonical
+    });
+    let Some(found) = matches.next() else {
+        return Err(format!(
+            "historical candidate does not carry the accepted scenario {canonical:?} (scenario B {FIXTURE_SCENARIO_KEPT:?})"
+        ));
+    };
+    if matches.next().is_some() {
+        return Err(format!(
+            "historical candidate carries more than one scenario with canonical id {canonical:?} — ambiguous (fail-closed)"
+        ));
+    }
+    if !spec::scenario_requires_verification(&found.scenario.text) {
+        return Err(format!(
+            "historical candidate downgraded scenario B {FIXTURE_SCENARIO_KEPT:?} below acceptance: required"
+        ));
+    }
+    let (found_canonical, found_fingerprint) = scenario_identity(found, &allocation);
+    if found_canonical != canonical || found_fingerprint != fingerprint {
+        return Err(format!(
+            "historical candidate scenario B {FIXTURE_SCENARIO_KEPT:?} changed (canonical {found_canonical}, fingerprint {found_fingerprint}) versus the accepted baseline ({canonical}, {fingerprint})"
+        ));
+    }
+    if required_bindings(found) != required_bindings(baseline_kept) {
+        return Err(format!(
+            "historical candidate scenario B {FIXTURE_SCENARIO_KEPT:?} changed its required verify binding versus the accepted baseline"
+        ));
+    }
+    Ok(found)
+}
+
+fn required_bindings(scenario: &TreeScenario) -> Vec<(String, Option<String>)> {
+    spec::scenario_verifications(&scenario.scenario.text)
+        .into_iter()
+        .filter(|verification| verification.required)
+        .map(|verification| (verification.context, verification.command))
+        .collect()
+}
+
 async fn check_trusted_acceptance(
     state: &AppState,
     repo_id: RepoId,
     candidate_sha: &Oid,
-    baseline_kept: &TreeScenario,
+    candidate_kept: &TreeScenario,
 ) -> Result<(), String> {
     let checks = state
         .check_runs
@@ -692,16 +763,16 @@ async fn check_trusted_acceptance(
         .map_err(|error| {
             format!("checks for fixture candidate {candidate_sha} unreadable: {error}")
         })?;
-    let key = scenario_key(baseline_kept);
+    let key = scenario_key(candidate_kept);
     let verifications: Vec<spec::ScenarioVerification> =
-        spec::scenario_verifications(&baseline_kept.scenario.text)
+        spec::scenario_verifications(&candidate_kept.scenario.text)
             .into_iter()
             .filter(|verification| verification.required)
             .collect();
     if verifications.is_empty() {
         return Err(format!(
             "fixture scenario B {:?} declares no required verification",
-            baseline_kept.scenario.name
+            candidate_kept.scenario.name
         ));
     }
     for verification in verifications {
@@ -1035,4 +1106,94 @@ fn manifest_sha256(manifest: &serde_json::Value) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+#[cfg(test)]
+mod candidate_kept_scenario_tests {
+    use super::*;
+
+    const REQUIREMENT: &str = "The platform MUST hold the fixture obligations.";
+    const BODY: &str = "- **WHEN** the amendment keeps this scenario required\n- **THEN** the merge demands trusted acceptance evidence at the exact head SHA";
+    const VERIFY: &str = "<!-- acceptance: required -->\n<!-- verify: context=ci/cag-gate-suite; command=cargo test --locked -p server cag_gate_tests:: -->";
+
+    fn tree(requirement_text: &str, name: &str, body: &str) -> TreeScenario {
+        let content = format!(
+            "## ADDED Requirements\n\n### Requirement: Live fixture gate\n<!-- id: REQ-CAG-012 -->\n{requirement_text}\n\n#### Scenario: {name}\n{VERIFY}\n{body}\n"
+        );
+        let (deltas, _) = spec::parse_delta_file("trace-cap", &content).expect("delta parses");
+        let delta = &deltas[0];
+        let document = format!(
+            "## Requirements\n### Requirement: {}\n<!-- id: {} -->\n{}\n",
+            delta.name, delta.requirement_key, delta.text
+        );
+        let parsed = spec::parse("trace-cap", &document).expect("document parses");
+        let requirement = &parsed.requirements[0];
+        TreeScenario {
+            requirement: requirement.id.as_str().to_string(),
+            requirement_text: requirement.text.clone(),
+            scenario: requirement.scenarios[0].clone(),
+        }
+    }
+
+    fn identity(scenario: &TreeScenario) -> (String, String) {
+        scenario_identity(
+            scenario,
+            &spec::scenario_identity::ScenarioAllocation::default(),
+        )
+    }
+
+    #[test]
+    fn a_rewritten_requirement_keeps_identity_but_changes_the_evidence_key() {
+        let baseline = tree(REQUIREMENT, FIXTURE_SCENARIO_KEPT, BODY);
+        let candidate = tree(
+            "The amendment MUST keep the surviving fixture obligation.",
+            FIXTURE_SCENARIO_KEPT,
+            BODY,
+        );
+        let (canonical, fingerprint) = identity(&baseline);
+        assert_eq!(identity(&candidate), (canonical.clone(), fingerprint.clone()));
+        assert_ne!(
+            scenario_key(&baseline),
+            scenario_key(&candidate),
+            "the requirement prose is part of the content-derived evidence key"
+        );
+        let found = find_candidate_kept_scenario(
+            std::slice::from_ref(&candidate),
+            &baseline,
+            &canonical,
+            &fingerprint,
+        )
+        .expect("the unchanged obligation resolves by canonical identity");
+        assert_eq!(scenario_key(found), scenario_key(&candidate));
+    }
+
+    #[test]
+    fn a_changed_candidate_scenario_content_is_rejected() {
+        let baseline = tree(REQUIREMENT, FIXTURE_SCENARIO_KEPT, BODY);
+        let candidate = tree(
+            REQUIREMENT,
+            FIXTURE_SCENARIO_KEPT,
+            "- **WHEN** the amendment keeps this scenario required\n- **THEN** a human note is enough",
+        );
+        let (canonical, fingerprint) = identity(&baseline);
+        let Err(error) =
+            find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
+        else {
+            panic!("a changed fingerprint is not the accepted obligation")
+        };
+        assert!(error.contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn a_candidate_without_the_accepted_scenario_is_rejected() {
+        let baseline = tree(REQUIREMENT, FIXTURE_SCENARIO_KEPT, BODY);
+        let candidate = tree(REQUIREMENT, "Another scenario", BODY);
+        let (canonical, fingerprint) = identity(&baseline);
+        let Err(error) =
+            find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
+        else {
+            panic!("a missing obligation is fail-closed")
+        };
+        assert!(error.contains("does not carry"), "{error}");
+    }
 }
