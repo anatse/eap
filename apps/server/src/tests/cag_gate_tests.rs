@@ -1888,3 +1888,376 @@ async fn accepted_no_delta_stubs_are_distinguished_from_unrecognized_baselines()
         "an unrecognized zero-row accepted file must fail closed: {blocked:?}"
     );
 }
+
+/// Consolidation/archive regression suite (CAG defect 1a6c3a1c): moving a required
+/// obligation from an accepted change delta into the canonical specification must not be
+/// classified as a removal when identity, fingerprint, requiredness and verify binding are
+/// preserved. The archive copy is never normative.
+mod consolidation_archive_tests {
+    use super::*;
+
+    const REQ: &str = "REQ-CAG-CONS-001";
+    const CAP: &str = "trace-cap";
+    const SLUG: &str = "consolidation-fixture";
+
+    struct Fx {
+        state: crate::state::AppState,
+        pool: sqlx::PgPool,
+        repo_id: common::RepoId,
+        mr_id: Uuid,
+        main: common::Oid,
+        head: common::Oid,
+        _repo_root: tempfile::TempDir,
+    }
+
+    fn scenario(name: &str, required: bool, body: &str, context: &str, command: &str) -> String {
+        let marker = if required { "required" } else { "optional" };
+        format!(
+            "#### Scenario: {name}\n<!-- acceptance: {marker} -->\n<!-- verify: context={context}; command={command} -->\n{body}"
+        )
+    }
+
+    fn requirement(scenarios: &[String]) -> String {
+        format!(
+            "### Requirement: Consolidated obligation\n<!-- id: {REQ} -->\nThe platform MUST preserve consolidated normative obligations.\n\n{}",
+            scenarios.join("\n\n")
+        )
+    }
+
+    fn delta(scenarios: &[String]) -> String {
+        format!("## ADDED Requirements\n\n{}", requirement(scenarios))
+    }
+
+    fn canonical(scenarios: &[String]) -> String {
+        format!(
+            "# {CAP} Specification\n\n## Purpose\nConsolidated obligations remain normative.\n\n## Requirements\n\n{}",
+            requirement(scenarios)
+        )
+    }
+
+    fn alpha() -> String {
+        scenario(
+            "Alpha",
+            true,
+            "- **WHEN** alpha\n- **THEN** holds",
+            "ci/alpha",
+            "cargo test alpha",
+        )
+    }
+
+    fn beta() -> String {
+        scenario(
+            "Beta",
+            true,
+            "- **WHEN** beta\n- **THEN** holds",
+            "ci/beta",
+            "cargo test beta",
+        )
+    }
+
+    async fn fixture(
+        baseline_delta: &str,
+        candidate_delta: Option<&str>,
+        archive_delta: Option<&str>,
+        canonical_spec: Option<&str>,
+    ) -> Fx {
+        let repo_root = tempfile::tempdir().unwrap();
+        let state = test_state_real_db(repo_root.path()).await;
+        let pool = state.db_pool.clone();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(
+                org_id,
+                None,
+                "CAG Consolidation",
+                common::OrgSlug::new(format!("cag_cons_{}", Uuid::new_v4().simple())).unwrap(),
+            )
+            .await
+            .unwrap();
+        let repo_id = create_repo_in_org(
+            &state,
+            org_id,
+            &format!("cag-cons-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+        seed_bare_repo(&state.storage.repo_dir(repo_id)).await;
+        let main =
+            crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo_id, "main")
+                .await
+                .unwrap();
+        let change_path = format!("openspec/changes/{SLUG}/specs/{CAP}/spec.md");
+        let canonical_path = format!("openspec/specs/{CAP}/spec.md");
+        let archive_path = format!("openspec/changes/archive/2026-12-12-{SLUG}/specs/{CAP}/spec.md");
+        let baseline_tree = state
+            .git_backend
+            .write_tree_with_files(
+                repo_id,
+                main.clone(),
+                &[git::FileOp::Write {
+                    path: change_path.clone(),
+                    mode: git::FileMode::Regular,
+                    content: baseline_delta.as_bytes().to_vec(),
+                }],
+            )
+            .await
+            .unwrap();
+        let baseline = state
+            .git_backend
+            .create_commit(
+                repo_id,
+                baseline_tree,
+                std::slice::from_ref(&main),
+                git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+                "baseline",
+            )
+            .await
+            .unwrap();
+        let baseline = common::Oid::new(baseline.to_string()).unwrap();
+        state
+            .git_backend
+            .update_ref(repo_id, "refs/heads/main", main.clone(), baseline.clone())
+            .await
+            .unwrap();
+
+        let mut ops = Vec::new();
+        match candidate_delta {
+            Some(content) => ops.push(git::FileOp::Write {
+                path: change_path,
+                mode: git::FileMode::Regular,
+                content: content.as_bytes().to_vec(),
+            }),
+            None => ops.push(git::FileOp::Delete { path: change_path }),
+        }
+        if let Some(content) = archive_delta {
+            ops.push(git::FileOp::Write {
+                path: archive_path,
+                mode: git::FileMode::Regular,
+                content: content.as_bytes().to_vec(),
+            });
+        }
+        if let Some(content) = canonical_spec {
+            ops.push(git::FileOp::Write {
+                path: canonical_path,
+                mode: git::FileMode::Regular,
+                content: content.as_bytes().to_vec(),
+            });
+        }
+        let head_tree = state
+            .git_backend
+            .write_tree_with_files(repo_id, baseline.clone(), &ops)
+            .await
+            .unwrap();
+        let head = state
+            .git_backend
+            .create_commit(
+                repo_id,
+                head_tree,
+                std::slice::from_ref(&baseline),
+                git::Signature { name: "C".to_owned(), email: "c@example.invalid".to_owned() },
+                "candidate",
+            )
+            .await
+            .unwrap();
+        let head = common::Oid::new(head.to_string()).unwrap();
+        state
+            .git_backend
+            .update_ref(
+                repo_id,
+                "refs/heads/agent/consolidation",
+                common::Oid::new("0".repeat(40)).unwrap(),
+                head.clone(),
+            )
+            .await
+            .unwrap();
+        let mr_id = Uuid::new_v4();
+        state
+            .merge_requests
+            .create(
+                mr_id,
+                repo_id,
+                "main",
+                repo_id,
+                "agent/consolidation",
+                "Consolidation candidate",
+                "",
+                "cag-agent",
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let system_id = common::OrgId::new(Uuid::new_v4());
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id.as_uuid())
+            .bind(format!("cons-system-{}", system_id.as_uuid()))
+            .bind(format!("cons_sys_{}", &system_id.as_uuid().simple().to_string()[..16]))
+            .execute(&pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
+            .bind(repo_id.as_uuid()).bind(system_id.as_uuid()).bind(baseline.to_string())
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha) VALUES ($1, $2, $3, $4, $5)")
+            .bind(spec_change_id).bind(system_id.as_uuid()).bind(repo_id.as_uuid()).bind(SLUG).bind(baseline.to_string())
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())")
+            .bind(spec_change_id).bind(repo_id.as_uuid()).bind(baseline.to_string())
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')")
+            .bind(repository_change_id).bind(spec_change_id).bind(repo_id.as_uuid())
+            .execute(&pool).await.unwrap();
+        let agent_task_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO agent_task (id, repo_id, title, author_subject, status, repository_change_id) VALUES ($1, $2, 'consolidation fixture', 'cag-agent', 'in_progress', $3)")
+            .bind(agent_task_id).bind(repo_id.as_uuid()).bind(repository_change_id)
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id) VALUES ($1, 'cag-agent', 'agent', 'open_merge_request', $2, $3, $4, $5)")
+            .bind(repo_id.as_uuid()).bind(mr_id.to_string()).bind(repository_change_id).bind(agent_task_id).bind(mr_id)
+            .execute(&pool).await.unwrap();
+
+        Fx { state, pool, repo_id, mr_id, main: baseline, head, _repo_root: repo_root }
+    }
+
+    async fn blockers(fx: &Fx) -> Vec<String> {
+        crate::spec_traceability::required_scenario_blockers(
+            &fx.pool,
+            fx.state.git_backend.as_ref(),
+            fx.state.check_runs.as_ref(),
+            fx.mr_id,
+            fx.repo_id,
+            &fx.head,
+            "main",
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn record_evidence(fx: &Fx, canonical_spec: &str, sha: &common::Oid) {
+        let parsed = spec::parse(CAP, canonical_spec).unwrap();
+        let allocation = spec::scenario_identity::ScenarioAllocation::default();
+        for req in &parsed.requirements {
+            for scenario in &req.scenarios {
+                if !spec::scenario_requires_verification(&scenario.text) {
+                    continue;
+                }
+                let verifications = spec::scenario_verifications(&scenario.text);
+                let key = spec::scenario_key(req.id.as_str(), &req.text, &scenario.name, &scenario.text);
+                let canonical = spec::scenario_identity::canonical_scenario_id(
+                    req.id.as_str(), &scenario.name, &scenario.text, &allocation,
+                );
+                let fingerprint = spec::scenario_identity::scenario_fingerprint(
+                    req.id.as_str(),
+                    &canonical,
+                    &scenario.name,
+                    &scenario.text,
+                    true,
+                    &verifications.iter().map(|v| spec::scenario_identity::FingerprintVerification {
+                        context: v.context.clone(), command: v.command.clone(),
+                    }).collect::<Vec<_>>(),
+                );
+                for verification in verifications.iter().filter(|v| v.required) {
+                    let context = format!("acceptance/{key}/{}", verification.context);
+                    let execution_id = Uuid::new_v4();
+                    let manifest = serde_json::json!({ "check_context": context });
+                    sqlx::query("INSERT INTO validation_execution (id, repo_id, subject, implementation_sha, manifest, manifest_sha256, idempotency_key, status, stage, finished_at) VALUES ($1, $2, 'test', $3, $4, $5, $6, 'succeeded', 'terminal', now())")
+                        .bind(execution_id).bind(fx.repo_id.as_uuid()).bind(sha.as_str()).bind(&manifest)
+                        .bind(Sha256::digest(manifest.to_string()).iter().map(|b| format!("{b:02x}")).collect::<String>())
+                        .bind(format!("test-{}", Uuid::new_v4().simple()))
+                        .execute(&fx.pool).await.unwrap();
+                    fx.state.check_runs.upsert_check_run(
+                        fx.repo_id,
+                        sha,
+                        &context,
+                        metadata::CheckStatus::Completed,
+                        Some(metadata::CheckConclusion::Success),
+                        serde_json::json!({
+                            "implementation_sha": sha.as_str(),
+                            "requirement_id": req.id.as_str(),
+                            "scenario_key": key,
+                            "canonical_scenario_id": canonical,
+                            "scenario_fingerprint": fingerprint,
+                            "verification_context": verification.context,
+                            "command": verification.command,
+                            "task_id": "consolidation-fixture",
+                            "execution_id": execution_id,
+                        }),
+                        None,
+                        &[],
+                    ).await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn correct_consolidation_and_archive_is_not_a_removal() {
+        let fx = fixture(&delta(&[alpha(), beta()]), None, Some(&delta(&[alpha(), beta()])), Some(&canonical(&[alpha(), beta()]))).await;
+        record_evidence(&fx, &canonical(&[alpha(), beta()]), &fx.head).await;
+        assert!(blockers(&fx).await.is_empty(), "{:?}", blockers(&fx).await);
+    }
+
+    #[tokio::test]
+    async fn archive_without_consolidation_is_still_a_removal() {
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), None).await;
+        let reasons = blockers(&fx).await;
+        assert!(reasons.iter().any(|r| r.contains("is removed")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn losing_one_obligation_during_consolidation_is_a_removal() {
+        let fx = fixture(&delta(&[alpha(), beta()]), None, Some(&delta(&[alpha(), beta()])), Some(&canonical(&[alpha()]))).await;
+        let reasons = blockers(&fx).await;
+        assert!(reasons.iter().any(|r| r.contains("is removed") && r.contains("Beta")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn downgrading_required_to_optional_during_consolidation_is_blocked() {
+        let optional = scenario("Alpha", false, "- **WHEN** alpha\n- **THEN** holds", "ci/alpha", "cargo test alpha");
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), Some(&canonical(&[optional]))).await;
+        let reasons = blockers(&fx).await;
+        assert!(reasons.iter().any(|r| r.contains("downgraded")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn changed_fingerprint_or_verify_binding_is_modified_not_removed() {
+        let changed = scenario("Alpha", true, "- **WHEN** alpha\n- **THEN** changed", "ci/alpha", "cargo test changed");
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), Some(&canonical(&[changed]))).await;
+        let reasons = blockers(&fx).await;
+        assert!(!reasons.iter().any(|r| r.contains("is removed")), "{reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("acceptance evidence")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_canonical_identity_is_fail_closed() {
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), Some(&canonical(&[alpha(), alpha()]))).await;
+        let reasons = blockers(&fx).await;
+        assert!(
+            reasons.iter().any(|r| r.contains("collides") || r.contains("ambiguous")),
+            "{reasons:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scenario_only_in_archive_is_not_normative() {
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), Some(&canonical(&[]))).await;
+        let reasons = blockers(&fx).await;
+        assert!(reasons.iter().any(|r| r.contains("is removed")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn ordinary_amendment_keeps_the_existing_semantics() {
+        let fx = fixture(&delta(&[alpha()]), Some(&delta(&[alpha()])), None, None).await;
+        record_evidence(&fx, &canonical(&[alpha()]), &fx.head).await;
+        let reasons = blockers(&fx).await;
+        assert!(!reasons.iter().any(|r| r.contains("is removed")), "{reasons:?}");
+    }
+
+    #[tokio::test]
+    async fn acceptance_evidence_is_still_bound_to_the_exact_candidate_sha() {
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), Some(&canonical(&[alpha()]))).await;
+        record_evidence(&fx, &canonical(&[alpha()]), &fx.main).await;
+        let reasons = blockers(&fx).await;
+        assert!(reasons.iter().any(|r| r.contains("acceptance evidence is stale")), "{reasons:?}");
+    }
+}
