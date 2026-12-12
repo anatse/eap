@@ -173,6 +173,10 @@ impl Fixture {
     }
 
     async fn drain(&self) -> AiReviewDrainOutcome {
+        self.drain_with_validation(None).await
+    }
+
+    async fn drain_with_validation(&self, validation: Option<&agentgw::AgentGateway>) -> AiReviewDrainOutcome {
         sqlx::query("UPDATE ai_review_run SET retry_at = now() WHERE repo_id = $1 AND mr_id = $2 AND state = 'queued'")
             .bind(self.repo.as_uuid())
             .bind(self.mr)
@@ -184,6 +188,7 @@ impl Fixture {
         let process_tasks = PostgresAiReviewProcessTaskRepository::new(self.pool.clone());
         let follow_ups = PostgresAiReviewFollowUpRepository::new(self.pool.clone());
         let deps = AiReviewWorkerDeps {
+            validation,
             repo: Some(self.repo),
             runs: &runs,
             merge_requests: self.state.merge_requests.as_ref(),
@@ -804,6 +809,85 @@ async fn prepare_managed_review(f: &Fixture, tag: &str) -> (axum::Router, String
 }
 
 #[tokio::test]
+async fn managed_review_waits_for_pinned_preflight_and_selects_specialist() {
+    use metadata::ai_review::{AiReviewBlock, AiReviewBranchCase, AiReviewCondition, AiReviewPreflight};
+
+    let mut f = fixture(100_000).await;
+    let tag = "AI preflight";
+    let (_app, _caller, head) = prepare_managed_review(&f, tag).await;
+    let image = "registry/rust:1";
+    f.state.validation_image_allowlist = vec![image.into()];
+    let gateway = crate::background_tasks::plain_agent_gateway(&f.state);
+    let specialist = add_process_profile(&f.pool, f.org_id, "manifest-specialist").await;
+    let fallback = add_process_profile(&f.pool, f.org_id, "fallback-reviewer").await;
+    let supervisor = add_process_profile(&f.pool, f.org_id, "preflight-supervisor").await;
+    let stage = |profile| AiReviewBlock::Stage {
+        id: Uuid::new_v4(),
+        reviewers: metadata::AiReviewProcessStage {
+            profiles: vec![profile],
+            mode: AiReviewSequenceMode::Parallel,
+        },
+        supervisor_profile_id: supervisor,
+    };
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let process = rules.save_process(metadata::AiReviewProcessConfig {
+        preflight: Some(AiReviewPreflight { image: image.into(), tasks: vec!["review-context".into()] }),
+        org_id: None,
+        repo_id: Some(f.repo),
+        tag: tag.into(),
+        stages: vec![],
+        tree: Some(AiReviewBlock::Branch {
+            cases: vec![AiReviewBranchCase {
+                condition: AiReviewCondition::ChangedPath { prefix: ".platform/tasks.yaml".into() },
+                block: stage(specialist),
+            }],
+            default: Box::new(stage(fallback)),
+        }),
+        supervisor_profile_id: supervisor,
+        updated_by: "test".into(),
+    }).await.unwrap();
+    sqlx::query("UPDATE ai_review_rule SET trigger_mode = 'tags' WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    let generation = rules.observe_selection(metadata::AiReviewSelection {
+        repo_id: f.repo, mr_id: f.mr, trigger_mode: metadata::AiReviewTriggerMode::Tags,
+        selected_tag: Some(tag), process_id: Some(process.id), process_version: Some(process.version),
+        active: true,
+    }).await.unwrap().generation;
+    let run = rules.enqueue_run(metadata::NewAiReviewRun {
+        id: Uuid::new_v4(), repo_id: f.repo, mr_id: f.mr, head_sha: head.as_str(), base_sha: &f.base,
+        selected_tag: tag, process_id: Some(process.id), process_version: Some(process.version),
+        generation,
+    }).await.unwrap().unwrap();
+
+    let tasks = PostgresAiReviewProcessTaskRepository::new(f.pool.clone());
+    for _ in 0..2 {
+        assert!(matches!(f.drain_with_validation(Some(&gateway)).await, AiReviewDrainOutcome::Nothing));
+        assert!(tasks.list_stage(run.id, 0).await.unwrap().is_empty());
+    }
+    let records: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, implementation_sha, manifest FROM validation_execution WHERE repo_id = $1",
+    ).bind(f.repo.as_uuid()).fetch_all(&f.pool).await.unwrap();
+    assert_eq!(records.len(), 1);
+    let (execution_id, sha, manifest) = &records[0];
+    assert_eq!(sha, head.as_str());
+    assert_eq!(manifest["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(manifest["commands"][0]["id"], "review-context");
+    let executions = metadata::PostgresValidationExecutionRepository::new(f.pool.clone());
+    let lease = executions.claim(*execution_id, 60).await.unwrap().unwrap();
+    assert!(executions.finish(*execution_id, lease.lease_token, "succeeded", "").await.unwrap());
+
+    assert!(matches!(f.drain_with_validation(Some(&gateway)).await, AiReviewDrainOutcome::Nothing));
+    let stage = tasks.list_stage(run.id, 0).await.unwrap();
+    assert_eq!(stage.len(), 1);
+    assert_eq!(stage[0].profile_id, specialist);
+    let coverage: serde_json::Value = sqlx::query_scalar("SELECT mr_snapshot->'coverage' FROM ai_review_run WHERE id = $1")
+        .bind(run.id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(coverage["head_sha"], head.as_str());
+    assert_eq!(coverage["preflight"][0]["execution_id"], execution_id.to_string());
+    assert_eq!(coverage["preflight"][0]["status"], "succeeded");
+}
+
+#[tokio::test]
 async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
     let f = fixture(100_000).await;
     let tag = "AI Review";
@@ -816,6 +900,7 @@ async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
     }
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process = rules.save_process(metadata::AiReviewProcessConfig {
+        preflight: None,
         org_id: None,
         repo_id: Some(f.repo),
         tag: tag.to_owned(),
@@ -978,6 +1063,7 @@ async fn managed_tree_uses_saved_conditions_waits_for_parallel_and_cancels_activ
     };
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process = rules.save_process(metadata::AiReviewProcessConfig {
+        preflight: None,
         org_id: None, repo_id: Some(f.repo), tag: tag.into(), stages: vec![],
         tree: Some(tree), supervisor_profile_id: supervisor, updated_by: "test".into(),
     }).await.unwrap();
@@ -1058,6 +1144,7 @@ async fn historical_dry_run_replays_managed_snapshot_without_mr_side_effects() {
     let supervisor = add_process_profile(&f.pool, f.org_id, "historical-supervisor").await;
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process_config = |profiles| metadata::AiReviewProcessConfig {
+        preflight: None,
         org_id: None, repo_id: Some(f.repo), tag: tag.into(),
         stages: vec![AiReviewProcessStage { profiles, mode: AiReviewSequenceMode::Sequential }],
         tree: None, supervisor_profile_id: supervisor, updated_by: "test".into(),

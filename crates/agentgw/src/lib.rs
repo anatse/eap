@@ -1201,20 +1201,19 @@ pub(crate) fn acceptance_identity(
 /// only validates the stable platform contract; command meaning remains in
 /// the repository and is executed by the isolated runner.
 fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, String> {
-    spec::parse_repository_task_graph(bytes).map(|graph| {
-        graph
-            .tasks
-            .into_iter()
-            .map(|task| ValidationCommand {
-                id: task.id,
-                task_type: task.task_type,
-                command: task.command,
-                contexts: task.contexts,
-                runner: task.runner,
-                services: task.services,
-            })
-            .collect()
-    })
+    spec::parse_repository_task_graph(bytes)
+        .map(|graph| graph.tasks.into_iter().map(repository_validation_command).collect())
+}
+
+fn repository_validation_command(task: spec::RepositoryTask) -> ValidationCommand {
+    ValidationCommand {
+        id: task.id,
+        task_type: task.task_type,
+        command: task.command,
+        contexts: task.contexts,
+        runner: task.runner,
+        services: task.services,
+    }
 }
 
 fn valid_acceptance_spec_path(path: &str, capability_id: &str) -> bool {

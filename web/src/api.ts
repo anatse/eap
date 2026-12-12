@@ -2104,6 +2104,8 @@ export interface AiReviewProcessStage {
 
 export type AiReviewCondition =
   | { type: "task_type"; value: string }
+  | { type: "changed_path"; prefix: string }
+  | { type: "requirement"; id: string }
   | { type: "tag"; value: string }
   | { type: "stage_outcome"; stage_id: string; is: string }
   | { type: "finding_count"; stage_id: string; minimum: number }
@@ -2117,6 +2119,7 @@ export type AiReviewBlock =
   | { type: "branch"; cases: { condition: AiReviewCondition; block: AiReviewBlock }[]; default: AiReviewBlock };
 
 export interface AiReviewProcess {
+  preflight?: { image: string; tasks: string[] } | null;
   id: string;
   tag: string;
   org_id: string | null;
@@ -2131,6 +2134,7 @@ export interface AiReviewProcess {
 }
 
 export interface AiReviewProcessInput {
+  preflight?: { image: string; tasks: string[] } | null;
   tag: string;
   stages: AiReviewProcessStage[];
   supervisor_profile_id: string;

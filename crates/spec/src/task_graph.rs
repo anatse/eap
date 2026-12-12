@@ -61,6 +61,41 @@ pub struct RepositoryTaskGraph {
     pub tasks: Vec<RepositoryTask>,
 }
 
+impl RepositoryTaskGraph {
+    pub fn select(&self, ids: &[&str]) -> Result<Vec<RepositoryTask>, String> {
+        let mut included: BTreeSet<&str> = ids.iter().copied().collect();
+        for id in ids {
+            if !self.tasks.iter().any(|task| task.id == *id) {
+                return Err(format!("unknown task {id:?}"));
+            }
+        }
+        for task in self.tasks.iter().rev() {
+            if included.contains(task.id.as_str()) {
+                included.extend(task.depends_on.iter().map(String::as_str));
+            }
+        }
+        Ok(self.tasks.iter().filter(|task| included.contains(task.id.as_str())).cloned().collect())
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::parse_repository_task_graph;
+
+    #[test]
+    fn explicit_tasks_include_only_their_dependency_closure() {
+        let yaml = br"tasks:
+  - {id: setup, type: build, command: [true]}
+  - {id: expensive, type: test, command: [true]}
+  - {id: lint, type: test, command: [true], depends_on: [setup]}
+  - {id: trace, type: test, command: [true], depends_on: [setup]}";
+        let graph = parse_repository_task_graph(yaml).expect("task manifest");
+        let tasks = graph.select(&["lint", "trace"]).expect("selected tasks");
+        assert_eq!(tasks.iter().map(|task| task.id.as_str()).collect::<Vec<_>>(), ["setup", "lint", "trace"]);
+        assert!(graph.select(&["typo"]).is_err());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScenarioTaskBinding {
     pub requirement_id: String,
@@ -408,24 +443,7 @@ pub fn select_scenario_tasks(
         .as_deref()
         .ok_or(TaskBindingError::UnresolvedVerification(binding.status))?;
     let graph = parse_repository_task_graph(task_graph).map_err(TaskBindingError::InvalidGraph)?;
-    let mut included = BTreeSet::new();
-    included.insert(task_id.to_owned());
-    loop {
-        let previous_count = included.len();
-        for task in &graph.tasks {
-            if included.contains(&task.id) {
-                included.extend(task.depends_on.iter().cloned());
-            }
-        }
-        if included.len() == previous_count {
-            break;
-        }
-    }
-    let tasks = graph
-        .tasks
-        .into_iter()
-        .filter(|task| included.contains(&task.id))
-        .collect();
+    let tasks = graph.select(&[task_id]).map_err(TaskBindingError::InvalidGraph)?;
     Ok(ScenarioTaskExecution { binding, tasks })
 }
 

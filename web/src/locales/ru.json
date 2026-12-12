@@ -2863,6 +2863,10 @@
     }
   },
   "org_ai_review": {
+    "changed_path": "Изменённый путь: {{path}}",
+    "requirement": "Требование: {{id}}",
+    "preflight_tasks": "ID предварительных проверок из .platform/tasks.yaml (через запятую)",
+    "preflight_image": "Образ для проверок",
     "branch": "Ветвление",
     "default_case": "Иначе",
     "tree_editor": "Редактор дерева",

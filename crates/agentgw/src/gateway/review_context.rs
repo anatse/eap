@@ -22,6 +22,7 @@ struct ReviewContextSource {
     description: String,
     review_language: String,
     context_manifest: Option<Value>,
+    coverage: Option<Value>,
     context_blocker: Option<String>,
 }
 
@@ -53,7 +54,7 @@ impl AgentGateway {
                     COALESCE(r.mr_snapshot->>'title', mr.title) AS title,
                     COALESCE(r.mr_snapshot->>'description', mr.description) AS description,
                     COALESCE(r.mr_snapshot->>'language', 'en') AS review_language,
-                    r.context_manifest, r.context_blocker
+                    r.context_manifest, r.mr_snapshot->'coverage' AS coverage, r.context_blocker
              FROM ai_review_process_task pt
              JOIN ai_review_run r ON r.id = pt.review_run_id
              JOIN merge_request mr ON mr.id = r.mr_id
@@ -387,9 +388,12 @@ impl AgentGateway {
             .review_file(source_repo, &head, ".platform/tasks.yaml")
             .await?;
         let check_runs: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT context, status, conclusion FROM mr_status_check WHERE repo_id = $1 AND sha = $2 ORDER BY context",
+            "SELECT context, status, conclusion FROM mr_status_check WHERE repo_id = $1 AND sha = $2
+             AND (context NOT LIKE 'ai-review/preflight/%' OR starts_with(context, $3)) ORDER BY context",
         )
-        .bind(repo_id.as_uuid()).bind(&input.head_sha).fetch_all(&self.db_pool).await.map_err(read_error)?;
+        .bind(repo_id.as_uuid()).bind(&input.head_sha)
+        .bind(format!("ai-review/preflight/{}/", input.id))
+        .fetch_all(&self.db_pool).await.map_err(read_error)?;
         let check_runs: Vec<Value> = check_runs.into_iter().map(|(context, status, conclusion)| {
             json!({ "context": context, "status": status, "conclusion": conclusion })
         }).collect();
@@ -483,7 +487,7 @@ impl AgentGateway {
             "language": input.review_language,
             "files": files, "diff_coverage": diff_coverage, "change": change, "provenance": provenance, "architecture": architecture,
             "business_goals": goals, "active_requirements": requirements,
-            "repository_checks": { "tasks": checks, "runs": check_runs },
+            "repository_checks": { "tasks": checks, "runs": check_runs, "review_coverage": input.coverage },
         })))
     }
 
