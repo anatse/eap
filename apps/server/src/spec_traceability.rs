@@ -428,43 +428,46 @@ pub async fn required_scenario_blockers(
         }
     }
 
-    // CAG correction (design D2): neither leg of the identity join resolved anything,
-    // yet the candidate tree carries the change dir of a slug this repository's System
-    // registers. A silent pass here would let an accepted delta change without any
-    // traceability — fail closed instead (REQ-CAG-007).
-    if slugs.is_empty() {
-        match candidate_change_slugs(git_backend, repo_id, sha).await {
-            Ok(candidate_slugs) if !candidate_slugs.is_empty() => {
-                let registered: Vec<(String, i64)> = sqlx::query_as(
-                    "SELECT sc.slug, count(DISTINCT sc.id) \
-                     FROM spec_change sc \
-                     JOIN spec_source ss ON ss.system_id = sc.system_id \
-                     WHERE ss.repo_id = $1 AND sc.slug = ANY($2) \
-                     GROUP BY sc.slug",
-                )
-                .bind(repo_id.as_uuid())
-                .bind(&candidate_slugs)
-                .fetch_all(db_pool)
-                .await
-                .map_err(|e| {
-                    common::Error::Other(format!(
-                        "failed to resolve candidate change slugs for repo {repo_id}: {e}"
-                    ))
-                })?;
-                for (slug, changes) in registered {
-                    if changes > 1 {
-                        blockers.push(format!(
-                            "change {slug:?} resolves to {changes} different spec changes for this repository — ambiguous traceability (fail-closed)"
-                        ));
-                    } else {
-                        blockers.push(format!(
-                            "candidate carries change {slug:?} but no provenance resolves it to this merge request (neither the MR's own provenance nor its head commit's) — no traceability (fail-closed, REQ-CAG-002/007)"
-                        ));
-                    }
-                }
+    // D2: only delta paths changed from the pinned base need their own provenance.
+    // A resolved change in the same MR does not authorize an unrelated delta.
+    let changed_slugs = match changed_delta_slugs(git_backend, repo_id, &target_base_sha, sha).await {
+        Ok(slugs) => slugs,
+        Err(message) => {
+            blockers.push(message);
+            return Ok(blockers);
+        }
+    };
+    let unresolved_slugs: Vec<_> = changed_slugs
+        .into_iter()
+        .filter(|slug| !slug_changes.contains_key(slug.as_str()))
+        .collect();
+    if !unresolved_slugs.is_empty() {
+        let registered: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT sc.slug, count(DISTINCT sc.id) \
+             FROM spec_change sc \
+             JOIN spec_source ss ON ss.system_id = sc.system_id \
+             WHERE ss.repo_id = $1 AND sc.slug = ANY($2) \
+             GROUP BY sc.slug ORDER BY sc.slug",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(&unresolved_slugs)
+        .fetch_all(db_pool)
+        .await
+        .map_err(|e| {
+            common::Error::Other(format!(
+                "failed to resolve candidate change slugs for repo {repo_id}: {e}"
+            ))
+        })?;
+        for (slug, changes) in registered {
+            if changes > 1 {
+                blockers.push(format!(
+                    "change {slug:?} resolves to {changes} different spec changes for this repository — ambiguous traceability (fail-closed)"
+                ));
+            } else {
+                blockers.push(format!(
+                    "candidate changes delta for {slug:?} but no provenance resolves it to this merge request (neither the MR's own provenance nor its head commit's) — no traceability (fail-closed, REQ-CAG-002/007)"
+                ));
             }
-            Ok(_) => {}
-            Err(message) => blockers.push(message),
         }
     }
     for (slug, spec_change_id, created_from_sha) in slugs {
@@ -798,35 +801,31 @@ pub async fn required_scenario_blockers(
     Ok(blockers)
 }
 
-/// Reads and parses every delta file under `openspec/changes/<slug>/specs/` at `oid`.
-/// `Err` carries a fail-closed blocker message; the gate never falls back to the DB
-/// projection on a read or parse failure.
-/// CAG correction (design D2): the change slugs whose `specs/` dir the candidate tree
-/// carries, so an untraceable modification of a registered change can be named in a
-/// fail-closed blocker instead of silently passing. A read failure is an error the
-/// caller turns into a blocker — never an empty list.
-async fn candidate_change_slugs(
+async fn changed_delta_slugs(
     git_backend: &dyn GitBackend,
     repo_id: RepoId,
+    target_base_sha: &Oid,
     sha: &Oid,
-) -> std::result::Result<Vec<String>, String> {
-    let entries = git_backend
-        .list_tree(repo_id, sha.clone(), CHANGES_DIR)
+) -> std::result::Result<std::collections::BTreeSet<String>, String> {
+    let paths = git_backend
+        .diff_tree_paths(repo_id, target_base_sha.clone(), sha.clone())
         .await
         .map_err(|error| {
-            format!("candidate tree {CHANGES_DIR:?} unreadable at pinned head {sha} (fail-closed): {error}")
-        })?
-        .unwrap_or_default();
-    let mut slugs = Vec::new();
-    for entry in entries.iter().filter(|entry| entry.is_dir) {
-        let specs_dir = format!("{CHANGES_DIR}/{}/specs", entry.name);
-        match git_backend.list_tree(repo_id, sha.clone(), &specs_dir).await {
-            Ok(Some(spec_entries)) if !spec_entries.is_empty() => slugs.push(entry.name.clone()),
-            Ok(_) => {}
-            Err(error) => {
-                return Err(format!(
-                    "candidate tree {specs_dir:?} unreadable at pinned head {sha} (fail-closed): {error}"
-                ));
+            format!("candidate delta diff from pinned base {target_base_sha} to head {sha} unreadable (fail-closed): {error}")
+        })?;
+    let mut slugs = std::collections::BTreeSet::new();
+    for change in &paths {
+        let old_path = match &change.kind {
+            git::ChangeKind::Renamed { from, .. } => Some(from.as_str()),
+            _ => None,
+        };
+        for path in std::iter::once(change.path.as_str()).chain(old_path) {
+            let Some(relative) = path.strip_prefix(CHANGES_DIR).and_then(|suffix| suffix.strip_prefix('/')) else {
+                continue;
+            };
+            let mut parts = relative.split('/');
+            if let (Some(slug), Some("specs")) = (parts.next(), parts.next()) {
+                slugs.insert(slug.to_owned());
             }
         }
     }
