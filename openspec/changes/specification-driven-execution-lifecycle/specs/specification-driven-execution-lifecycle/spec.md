@@ -118,7 +118,7 @@ controller, повторной adoption и crash recovery. Release всего ch
 
 #### Scenario: Held task не запускается
 <!-- acceptance: required -->
-<!-- verify: context=ci/sdel-l1-held-task-no-run; command=cargo test --locked -p server --lib a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it -->
+<!-- verify: context=ci/sdel-l1-held-task-no-run; command=cargo test --locked -p server a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it -->
 - **WHEN** adopted task имеет durable hold
 - **THEN** ни один dispatch path не создаёт Run и не делает model call
 
@@ -236,20 +236,20 @@ MUST NOT обходить новые ограничения. Новый adoption
 
 #### Scenario: Redeploy не запускает blocked
 <!-- acceptance: required -->
-<!-- verify: context=ci/sdel-l1-cancelled-stay-blocked; command=cargo test --locked -p server --lib an_intent_of_a_cancelled_done_or_blocked_task_is_never_leased -->
+<!-- verify: context=ci/sdel-l1-cancelled-stay-blocked; command=cargo test --locked -p server an_intent_of_a_cancelled_done_or_blocked_task_is_never_leased -->
 - **WHEN** после миграции существует blocked или cancelled задача
 - **THEN** она остаётся неисполнимой
 - **AND** новый Run не создаётся
 
 #### Scenario: Старый controller и новый hold
 <!-- acceptance: required -->
-<!-- verify: context=ci/sdel-l1-old-controller-hold; command=cargo test --locked -p server --lib a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it -->
+<!-- verify: context=ci/sdel-l1-old-controller-hold; command=cargo test --locked -p server a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it -->
 - **WHEN** controller старой версии пытается создать Run для held task
 - **THEN** server отклоняет Run creation, и новый Run не появляется
 
 #### Scenario: Pending intent предыдущей версии
 <!-- acceptance: required -->
-<!-- verify: context=ci/sdel-l1-pending-intent-held; command=cargo test --locked -p server --lib a_change_hold_keeps_undispatched_tasks_and_pending_intents_away_from_the_controller -->
+<!-- verify: context=ci/sdel-l1-pending-intent-held; command=cargo test --locked -p server a_change_hold_keeps_undispatched_tasks_and_pending_intents_away_from_the_controller -->
 - **WHEN** pending intent создан до включения нового release contract
 - **THEN** он не получает lease, пока его change/task held
 

@@ -93,22 +93,22 @@ tasks:
     contexts: [ci/sdel-l1-held-task-no-run]
     type: test
     services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--lib", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
+    command: ["cargo", "test", "--locked", "-p", "server", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
   - id: sdel-l1-cancelled-stay-blocked
     contexts: [ci/sdel-l1-cancelled-stay-blocked]
     type: test
     services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--lib", "an_intent_of_a_cancelled_done_or_blocked_task_is_never_leased"]
+    command: ["cargo", "test", "--locked", "-p", "server", "an_intent_of_a_cancelled_done_or_blocked_task_is_never_leased"]
   - id: sdel-l1-old-controller-hold
     contexts: [ci/sdel-l1-old-controller-hold]
     type: test
     services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--lib", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
+    command: ["cargo", "test", "--locked", "-p", "server", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
   - id: sdel-l1-pending-intent-held
     contexts: [ci/sdel-l1-pending-intent-held]
     type: test
     services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--lib", "a_change_hold_keeps_undispatched_tasks_and_pending_intents_away_from_the_controller"]
+    command: ["cargo", "test", "--locked", "-p", "server", "a_change_hold_keeps_undispatched_tasks_and_pending_intents_away_from_the_controller"]
   - id: managed-agent-controller-active-time-build
     type: test
     contexts: [build-task/managed-agent-controller-active-time]
