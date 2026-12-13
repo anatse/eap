@@ -177,6 +177,40 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
 }
 
 impl FencedChange {
+    /// Records an accepted amendment of this change: a commit on the change's line that rewrites
+    /// only its delta spec (never `tasks.md`), plus the lifecycle row a merge leaves behind. A real
+    /// merge route cannot be used for a delta carrying `acceptance: required` -- that would demand
+    /// trusted acceptance evidence, which a fixture must not invent -- so the merge record is
+    /// written the way a merge writes it. `merged = false` records an MR that names the commit
+    /// without merging it: an amendment the platform cannot prove.
+    async fn amend_delta(&self, delta: Vec<u8>, merged: bool) -> String {
+        let refs = self.state.git_backend.list_refs(self.repo).await.unwrap();
+        let head = refs.into_iter().find(|reference| reference.name == "refs/heads/main").unwrap().target;
+        let path = format!("openspec/changes/{}/specs/demo/spec.md", self.slug);
+        let ops = vec![git::FileOp::Write { path, mode: git::FileMode::Regular, content: delta }];
+        let tree = self.state.git_backend.write_tree_with_files(self.repo, head.clone(), &ops).await.unwrap();
+        let commit = self.state.git_backend.create_commit(
+            self.repo, tree, std::slice::from_ref(&head),
+            git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
+            "amendment",
+        ).await.unwrap();
+        self.state.git_backend.update_ref(self.repo, "refs/heads/main", head, commit.clone()).await.unwrap();
+        let amendment_mr = Uuid::new_v4();
+        self.state.merge_requests.create(
+            amendment_mr, self.repo, "main", self.repo, &format!("amend/{}", self.slug),
+            "An accepted amendment", "", "human-reviewer", false, None,
+        ).await.unwrap();
+        if merged {
+            self.state.merge_requests.merge_into(amendment_mr, commit.clone()).await.unwrap();
+        } else {
+            sqlx::query("UPDATE merge_request SET merge_commit_oid = $2 WHERE id = $1")
+                .bind(amendment_mr).bind(commit.as_str()).execute(&self.pool).await.unwrap();
+        }
+        sqlx::query("UPDATE spec_change SET created_from_sha = $2 WHERE id = $1")
+            .bind(self.spec_change_id).bind(commit.as_str()).execute(&self.pool).await.unwrap();
+        commit.to_string()
+    }
+
     async fn numbers_adopted(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT sct.number FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
