@@ -851,6 +851,60 @@ async fn resolve_fence(source: &AdoptionSourceCtx<'_>, change: &spec::StoredChan
     (fence, blockers)
 }
 
+#[cfg(test)]
+mod revision_verdict_tests {
+    use super::advanced_revision_verdict;
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    /// The accepted precondition: an amendment on the confirmed line, descended from the approved
+    /// plan, still naming a requirement of this change.
+    #[test]
+    fn an_amendment_on_the_confirmed_line_is_accepted() {
+        assert_eq!(
+            advanced_revision_verdict(true, true, &ids(&["REQ-SDEL-001", "REQ-SDEL-002"]), &ids(&["REQ-SDEL-001"])),
+            Ok(())
+        );
+    }
+
+    /// A candidate the lifecycle never accepted (no merged amendment) must never lift a binding.
+    #[test]
+    fn a_candidate_outside_the_accepted_lifecycle_is_refused() {
+        assert!(advanced_revision_verdict(false, true, &ids(&["REQ-SDEL-001"]), &ids(&["REQ-SDEL-001"])).is_err());
+    }
+
+    /// An amendment that does not descend from the approved plan cannot be the later accepted state
+    /// of this plan.
+    #[test]
+    fn a_revision_that_does_not_descend_from_the_task_plan_is_refused() {
+        assert!(advanced_revision_verdict(true, false, &ids(&["REQ-SDEL-001"]), &ids(&["REQ-SDEL-001"])).is_err());
+    }
+
+    /// A revision carrying no delta for this change proves nothing about this change.
+    #[test]
+    fn a_revision_without_the_change_delta_is_refused() {
+        assert!(advanced_revision_verdict(true, true, &ids(&[]), &ids(&["REQ-SDEL-001"])).is_err());
+    }
+
+    /// A delta that names requirements this change never had belongs to another change (or to a
+    /// rewrite), and must not resolve this change's bindings.
+    #[test]
+    fn a_delta_naming_foreign_requirements_is_refused() {
+        assert!(advanced_revision_verdict(true, true, &ids(&["REQ-OTHER-009"]), &ids(&["REQ-SDEL-001"])).is_err());
+    }
+
+    /// The decision is a pure function of its proofs, so a repeated reconciliation reaches the same
+    /// revision rather than drifting.
+    #[test]
+    fn the_decision_is_deterministic() {
+        let first = advanced_revision_verdict(true, true, &ids(&["REQ-SDEL-001"]), &ids(&["REQ-SDEL-001"]));
+        let second = advanced_revision_verdict(true, true, &ids(&["REQ-SDEL-001"]), &ids(&["REQ-SDEL-001"]));
+        assert_eq!(first, second);
+    }
+}
+
 /// The latest merged MR whose first-parent diff changed this change's
 /// `tasks.md` and whose merge commit the imported projection already contains.
 /// This is how a later reviewed MR that extends the checklist becomes the
