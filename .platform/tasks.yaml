@@ -93,7 +93,7 @@ tasks:
     contexts: [ci/sdel-l1-held-task-no-run]
     type: test
     services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "agent_task_lifecycle", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
+    command: ["cargo", "test", "--locked", "-p", "server", "--lib", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
   - id: sdel-l1-cancelled-stay-blocked
     contexts: [ci/sdel-l1-cancelled-stay-blocked]
     type: test
