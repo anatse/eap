@@ -18,6 +18,27 @@
 
 
     #[test]
+    fn review_fix_scope_allows_only_the_bound_write_tool() {
+        let repo = RepoId::generate();
+        let caller = AgentScope::default();
+        let tags = vec!["ai-review-fix".into()];
+        let profile = vec!["*".into(), "apply_review_fix".into()];
+        let guarded = run_scope_for_chain(repo, &caller, &tags, Some(&profile), None);
+        let allowed = guarded.tool_allowlist.unwrap();
+        assert!(allowed.iter().any(|tool| tool == "apply_review_fix"));
+        for tool in ["propose_file_change", "delete_branch", "open_merge_request", "submit_review", "mark_ready", "create_agent_run"] {
+            assert!(!allowed.iter().any(|entry| entry == tool), "{tool} is a separate write authority");
+        }
+        assert_eq!(guarded.repo_ids, Some(vec![repo]));
+        for restrictions in [None, Some(&["*".to_owned()][..])] {
+            let scope = run_scope_for_chain(repo, &caller, &tags, restrictions, None);
+            assert!(!scope.tool_allowlist.unwrap().iter().any(|tool| tool == "apply_review_fix"));
+        }
+        let scope = run_scope_for_chain(repo, &caller, &[], Some(&profile), None);
+        assert!(!scope.tool_allowlist.unwrap().iter().any(|tool| tool == "apply_review_fix"));
+    }
+
+    #[test]
     fn every_registered_tool_is_either_in_the_run_scope_or_deliberately_withheld() {
         use super::{AGENT_RUN_TOOLS, AGENT_RUN_WITHHELD_TOOLS};
         let registered: Vec<String> = AgentGateway::registered_tool_names().into_iter().map(|tool| tool.name).collect();

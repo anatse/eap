@@ -4,6 +4,151 @@
 use crate::*;
 
 impl AgentGateway {
+    pub(crate) async fn apply_review_fix_impl(
+        &self,
+        params: ApplyReviewFixParams,
+        parts: http::request::Parts,
+    ) -> Result<Json<ProposeFileChangeOutput>, McpError> {
+        const TOOL: &str = "apply_review_fix";
+        let (claims, kind) = self.authenticate_with_kind(&parts).await?;
+        let (Some(run_id), Some(grant_id)) = (claims.agent_scope.agent_run_id, claims.grant_id) else {
+            return Err(McpError::invalid_request("the fix requires a bound Agent Run grant", None));
+        };
+        if kind != auth::pat::TokenKind::Agent || params.files.is_empty() {
+            return Err(McpError::invalid_request("the fix requires an agent grant and file changes", None));
+        }
+        let repo = RepoId::new(params.repo_id);
+        for file in &params.files {
+            self.authorize_tool(&claims, repo, Action::Write, TOOL, Some(&file.path)).await?;
+        }
+        self.validate_agent_run(repo, Some(run_id), &claims.subject, Some(run_id)).await?;
+        let run = self.agent_runs.get(run_id).await.map_err(Self::map_agent_run_error)?;
+        self.validate_artifact_trace(repo, run.repository_change_id, run.agent_task_id).await?;
+        let trace_policy_source = self
+            .enforce_agent_write_trace(repo, kind, Some(run_id), run.repository_change_id, run.agent_task_id)
+            .await?;
+        let mr = self.merge_requests.get(params.merge_request_id).await
+            .map_err(|error| McpError::invalid_request(error.to_string(), None))?;
+        if mr.source_repo_id != repo || mr.target_repo_id != repo || mr.source_branch == mr.target_branch {
+            return Err(McpError::invalid_request("the fix requires distinct source and target branches in the run's repository", None));
+        }
+        let source_ref = format!("refs/heads/{}", mr.source_branch);
+        let target_ref = format!("refs/heads/{}", mr.target_branch);
+        let (paths, deletion, binary, mode_change) = policy_file_facts(&params.files);
+        self.enforce_run_policy_for_ref(
+            run_id, &claims.subject, TOOL, &paths, deletion, binary, mode_change, Some(&source_ref),
+        ).await?;
+        let ops = file_ops(&params.files)?;
+
+        let db_error = |error: sqlx::Error| {
+            McpError::internal_error(format!("failed to authorize or record the review fix: {error}"), None)
+        };
+        let git_error = |error: common::Error| McpError::invalid_request(error.to_string(), None);
+        let mut tx = metadata::ref_lock::acquire(&self.db_pool, repo.as_uuid()).await.map_err(db_error)?;
+        let snapshot: Option<(String, String)> = sqlx::query_as(
+            "SELECT review.head_sha, review.base_sha
+             FROM ai_review_fix_attempt attempt
+             JOIN agent_run worker ON worker.id = attempt.agent_run_id
+             JOIN personal_access_token grant_token ON grant_token.id = worker.grant_id
+             JOIN ai_review_finding finding ON finding.comment_id = attempt.finding_comment_id
+             JOIN commit_comment comment ON comment.id = finding.comment_id
+             JOIN ai_review_run review ON review.id = finding.review_run_id
+             JOIN merge_request mr ON mr.id = review.mr_id
+             JOIN ai_review_generation generation ON generation.repo_id = review.repo_id AND generation.mr_id = mr.id
+             JOIN ai_review_rule rule ON rule.repo_id = review.repo_id
+             WHERE worker.id = $1 AND worker.repo_id = $2 AND worker.grant_id = $3
+               AND worker.status = 'running' AND grant_token.revoked_at IS NULL
+               AND (grant_token.expires_at IS NULL OR grant_token.expires_at > clock_timestamp())
+               AND mr.id = $4 AND mr.target_repo_id = $2 AND mr.source_repo_id = $2
+               AND mr.source_branch = $5 AND mr.target_branch = $6 AND mr.status = 'open' AND NOT mr.is_draft
+               AND attempt.applied_commit IS NULL AND finding.confirmed_at IS NOT NULL
+               AND comment.category = 'issue' AND comment.review_state = 'open'
+               AND review.state = 'published' AND NOT review.dry_run
+               AND generation.marker_present AND generation.generation = review.generation
+               AND rule.enabled AND finding.category = ANY(rule.auto_fix_categories)
+               AND (
+                   (rule.trigger_mode = 'title' AND review.process_id IS NULL AND mr.title ILIKE '%AI Review%')
+                   OR
+                   (rule.trigger_mode = 'tags' AND review.process_id IS NOT NULL AND review.selected_tag = ANY(mr.tags))
+               )
+               AND review.id = (
+                   SELECT latest.id FROM ai_review_run latest
+                   WHERE latest.repo_id = $2 AND latest.mr_id = $4 AND NOT latest.dry_run
+                   ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+               )
+             FOR UPDATE OF attempt
+             FOR SHARE OF worker, grant_token, finding, comment, review, mr, generation, rule",
+        )
+        .bind(run_id).bind(repo.as_uuid()).bind(grant_id).bind(mr.id)
+        .bind(&mr.source_branch).bind(&mr.target_branch)
+        .fetch_optional(&mut *tx).await.map_err(db_error)?;
+        let Some((head_sha, base_sha)) = snapshot else {
+            return Err(McpError::invalid_request("the review fix is no longer authorized for this merge request", None));
+        };
+        let default_branch = self.git_backend.resolve_head(repo).await.map_err(git_error)?;
+        if default_branch.as_deref() == Some(mr.source_branch.as_str()) || default_branch.is_none() {
+            return Err(McpError::invalid_request("the fix requires a non-default source branch", None));
+        }
+        let head = self.resolve_branch_tip(repo, &mr.source_branch).await?;
+        let target = self.resolve_branch_tip(repo, &mr.target_branch).await?;
+        let base = self.git_backend.merge_base(repo, head.clone(), target.clone(), None).await.map_err(git_error)?;
+        if head.as_str() != head_sha || base.as_str() != base_sha {
+            return Err(McpError::invalid_request("the review head or merge base changed", None));
+        }
+        let tree = self.git_backend.write_tree_with_files(repo, head.clone(), &ops).await.map_err(git_error)?;
+        if self.git_backend.diff_tree_paths(repo, head.clone(), tree.clone()).await.map_err(git_error)?.is_empty() {
+            return Err(McpError::invalid_request("the fix contains no repository changes", None));
+        }
+        let signature = git::Signature { name: "AI Review".into(), email: "ai-review@platform.invalid".into() };
+        let commit = self.git_backend.create_commit(
+            repo, tree, std::slice::from_ref(&head), signature, &params.message,
+        ).await.map_err(git_error)?;
+        let update = auth::branch_protection::RefUpdate {
+            old: head_sha.clone(), new: commit.to_string(), refname: source_ref.clone(),
+        };
+        let protection = auth::branch_protection::evaluate_ref_updates(
+            self.branch_protection.as_ref(),
+            self.git_backend.as_ref(),
+            self.authorizer.as_ref(),
+            &self.keycloak,
+            repo,
+            &claims.subject,
+            std::slice::from_ref(&update),
+            None,
+        ).await.map_err(git_error)?;
+        if let auth::branch_protection::RefUpdateDecision::Denied(rejection) = protection {
+            return Err(McpError::invalid_request(format!("the source branch matches protected pattern {:?}", rejection.pattern), None));
+        }
+        sqlx::query("UPDATE ai_review_fix_attempt SET applied_commit = $2, applied_at = now() WHERE agent_run_id = $1")
+            .bind(run_id).bind(commit.as_str()).execute(&mut *tx).await.map_err(db_error)?;
+        metadata::outbox::record_repository_updated(
+            &mut *tx, repo.as_uuid(), &source_ref, &head_sha, commit.as_str(),
+        ).await.map_err(db_error)?;
+        self.git_backend.update_ref_with_target_guard(repo, &source_ref, &head, &commit, &target_ref, &target)
+            .await.map_err(git_error)?;
+        tx.commit().await.map_err(db_error)?;
+        let trace = ProvenanceMeta {
+            agent_run_id: Some(run_id),
+            agent_task_id: run.agent_task_id,
+            repository_change_id: run.repository_change_id,
+            merge_request_id: Some(mr.id),
+            commit_sha: Some(commit.to_string()),
+            previous_commit_sha: Some(head_sha),
+            trace_policy_source,
+            ..Default::default()
+        };
+        self.record_provenance(repo, &claims.subject, kind, TOOL, &source_ref, None, &trace).await;
+        Ok(Json(ProposeFileChangeOutput {
+            commit: commit.to_string(),
+            branch: mr.source_branch,
+            merge_request_id: Some(mr.id),
+            merge_parent: None,
+            resolved_paths: None,
+            merged_paths: None,
+            merged_path_count: None,
+        }))
+    }
+
     pub(crate) async fn run_required_acceptance_impl(&self, params: RunRequiredAcceptanceParams, parts: http::request::Parts) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);

@@ -207,6 +207,7 @@ pub fn evaluate(facts: &RiskFacts) -> RiskDecision {
                 "get_context_pack".to_string(),
                 "get_workspace_context".to_string(),
                 "propose_file_change".to_string(),
+                "apply_review_fix".to_string(),
                 "commit_workspace_changes".to_string(),
                 "open_merge_request".to_string(),
                 "update_merge_request_tags".to_string(),

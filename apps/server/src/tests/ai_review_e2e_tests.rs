@@ -222,6 +222,83 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_the_source() {
+    use base64::Engine as _;
+    use metadata::agent_run_path_policy::{AgentRunPathPolicyRepository, PostgresAgentRunPathPolicyRepository};
+
+    let f = fixture(10_000_000).await;
+    let owner = "review-fix-test-owner";
+    bind_and_invalidate(&f.state, f.org_id, owner, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    PostgresAgentRunPathPolicyRepository::new(f.pool.clone())
+        .set_repo(f.repo, &["a.rs".into()], Some(owner)).await.unwrap();
+    let app = build_app(f.state.clone());
+    let session = mcp_initialize(&app).await;
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    let review = f.enqueue(generation, &f.head).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { .. }));
+    let comment: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_finding WHERE review_run_id = $1")
+        .bind(review).fetch_one(&f.pool).await.unwrap();
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, comment, owner).await.unwrap();
+    let human = auth::pat::create(&f.pool, owner, "fixture operator", None).await.unwrap();
+    let human = format!("Bearer {}", human.token);
+    let run = mcp_call_tool(&app, &session, Some(&human), "create_agent_run", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "harness": "codex"
+    })).await;
+    let run_id: Uuid = serde_json::from_value(run["result"]["structuredContent"]["id"].clone())
+        .unwrap_or_else(|_| panic!("could not create test run: {}", run["error"]));
+    let started = mcp_call_tool(&app, &session, Some(&human), "transition_agent_run", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "run_id": run_id, "status": "running"
+    })).await;
+    assert_eq!(started["result"]["structuredContent"]["status"], "running", "{started}");
+    let scope = agentgw::run_scope_for_task(
+        f.repo, &auth::pat::AgentScope::default(), &["ai-review-fix".into()],
+        Some(&["apply_review_fix".into()]),
+    );
+    let grant = auth::pat::create_agent_scoped_for_run(&f.pool, owner, "fixture fix grant", None, scope, run_id).await.unwrap();
+    f.state.agent_runs.set_grant_id(run_id, owner, grant.id).await.unwrap();
+    let bearer = format!("Bearer {}", grant.token);
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
+    let merge_uri = format!("/repos/{}/merge-requests/{}/merge", f.repo, f.mr);
+    let (status, body) = post_json_as(&app, Some(&basic), &merge_uri, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let params = serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "merge_request_id": f.mr, "message": "Fix the finding",
+        "files": [{"path":"a.rs","content":"corrected\n"}]
+    });
+    let apply = || mcp_call_tool(&app, &session, Some(&bearer), "apply_review_fix", params.clone());
+
+    let unbound = apply().await;
+    assert!(unbound.to_string().contains("no longer authorized"), "{unbound}");
+    sqlx::query("INSERT INTO ai_review_fix_attempt (agent_run_id, finding_comment_id) VALUES ($1, $2)")
+        .bind(run_id).bind(comment).execute(&f.pool).await.unwrap();
+    let denied = apply().await;
+    assert!(denied.to_string().contains("no longer authorized"), "{denied}");
+    sqlx::query("UPDATE ai_review_rule SET auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    f.state.merge_requests.close(f.mr).await.unwrap();
+    let closed = apply().await;
+    assert!(closed.to_string().contains("no longer authorized"), "{closed}");
+    f.state.merge_requests.reopen(f.mr).await.unwrap();
+    let old_base = common::Oid::new(f.base.clone()).unwrap();
+    let old_head = common::Oid::new(f.head.clone()).unwrap();
+    f.state.git_backend.update_ref(f.repo, "refs/heads/main", old_base.clone(), old_head.clone()).await.unwrap();
+    let stale = apply().await;
+    assert!(stale.to_string().contains("head or merge base changed"), "{stale}");
+    let feature = || crate::merge_requests::resolve_branch_tip(f.state.git_backend.as_ref(), f.repo, "feature");
+    assert_eq!(feature().await.unwrap(), old_head);
+    f.state.git_backend.update_ref(f.repo, "refs/heads/main", old_head.clone(), old_base.clone()).await.unwrap();
+
+    let applied = apply().await;
+    let commit = applied["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("{applied}"));
+    assert_eq!(feature().await.unwrap().as_str(), commit);
+    assert_eq!(crate::merge_requests::resolve_branch_tip(f.state.git_backend.as_ref(), f.repo, "main").await.unwrap(), old_base);
+    let repeated = apply().await;
+    assert!(repeated.to_string().contains("no longer authorized"), "{repeated}");
+    assert_eq!(feature().await.unwrap().as_str(), commit);
+}
+
+#[tokio::test]
 async fn a_published_run_is_real_model_calls_one_summary_and_a_retry_does_nothing() {
     let fixture = fixture(10_000_000).await;
     let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());

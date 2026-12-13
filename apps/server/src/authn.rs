@@ -73,10 +73,16 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claim
         return Err(unauthorized("unsupported Authorization scheme"));
     };
 
-    result.map_err(|e| {
+    let claims = result.map_err(|e| {
         tracing::warn!(error = %e, "authentication failed");
         unauthorized("invalid credentials")
-    })
+    })?;
+    if claims.agent_scope.tool_allowlist.as_ref().is_some_and(|tools| {
+        tools.iter().any(|tool| tool == "apply_review_fix")
+    }) {
+        return Err(forbidden(Error::Forbidden("review fix grants are scoped to MCP".into())));
+    }
+    Ok(claims)
 }
 
 /// NF-36: `authenticate`'s anonymous-tolerant sibling, for the handful of

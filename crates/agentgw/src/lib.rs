@@ -2133,6 +2133,24 @@ pub fn run_scope_for_chain(
     profile_allowed_tools: Option<&[String]>,
     process_tools: Option<&[String]>,
 ) -> auth::pat::AgentScope {
+    if task_tags.iter().any(|tag| tag == "ai-review-fix") {
+        const APPLY: &str = "apply_review_fix";
+        let mut scope = pilot_review_scope(repo_id, caller);
+        if let Some(granted) = &mut scope.tool_allowlist {
+            for allowed in [profile_allowed_tools, process_tools].into_iter().flatten() {
+                if !names_every_tool(allowed) {
+                    granted.retain(|tool| allowed.contains(tool));
+                }
+            }
+            let profile_allows = profile_allowed_tools.is_some_and(|tools| tools.iter().any(|name| name == APPLY));
+            let process_allows = process_tools.is_none_or(|tools| names_every_tool(tools) || tools.iter().any(|name| name == APPLY));
+            let caller_allows = caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|name| name == APPLY));
+            if profile_allows && process_allows && caller_allows {
+                granted.push(APPLY.to_owned());
+            }
+        }
+        return scope;
+    }
     let proposing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose"));
     let exploring = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("explore"));
     let reviewing = task_tags.iter().any(|tag| {
@@ -2467,6 +2485,7 @@ const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
 /// the tools existed.
 #[cfg(test)]
 const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
+    "apply_review_fix",
     "cancel_task",
     // Restored only for a `reviewer` task (REVIEW_WORKER_OWN_TOOLS), never for an ordinary run.
     "publish_reviewer_result",
@@ -3226,6 +3245,18 @@ impl AgentGateway {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<Json<ProposeFileChangeOutput>, McpError> {
         self.propose_file_change_impl(params, parts).await
+    }
+
+    #[tool(
+        name = "apply_review_fix",
+        description = "Apply the file changes of a bound AI review fix run to its merge request's source branch. Requires that run's own grant and the current review snapshot and repository policy."
+    )]
+    async fn apply_review_fix(
+        &self,
+        Parameters(params): Parameters<ApplyReviewFixParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ProposeFileChangeOutput>, McpError> {
+        self.apply_review_fix_impl(params, parts).await
     }
 
     /// The architectural gap named live during `mvp-ai-programming-path`

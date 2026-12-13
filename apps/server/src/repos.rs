@@ -405,6 +405,10 @@ pub async fn patch_repo(
     }
 
     if let Some(default_branch) = &req.default_branch {
+        let _ref_lock = match metadata::ref_lock::acquire(&state.db_pool, repo_id.as_uuid()).await {
+            Ok(lock) => lock,
+            Err(error) => return error_response(Error::Other(format!("cannot serialize default branch update: {error}"))),
+        };
         let refs = match state.git_backend.list_refs(repo_id).await {
             Ok(refs) => refs,
             Err(e) => return error_response(e),
