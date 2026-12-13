@@ -5838,6 +5838,74 @@ mod tests {
         assert_eq!(row.status, RepositoryChangeStatus::InProgress);
     }
 
+    /// REQ-SDEL-002 (§3 of the owner decision 2026-12-13): the correction artifacts declared in
+    /// `change.yaml` are projected once, survive a repeated import of the same revision, are
+    /// replaced by a newer accepted revision, are simply absent for a historical change that never
+    /// declared them, and survive archival. The projection carries data only -- validation still
+    /// reads the file from git.
+    #[tokio::test]
+    async fn correction_artifacts_project_idempotently_and_survive_archival() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, _, _) = lifecycle_fixture(&pool).await;
+        // The change's own source repository, which the fixture created beside the implementation one.
+        let spec_repo = RepoId::new(
+            sqlx::query_scalar("SELECT repo_id FROM spec_change WHERE slug = 'lifecycle-test' AND system_id = $1")
+                .bind(system_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        );
+        let artifacts = || serde_json::json!({
+            "observed": "старое поведение",
+            "expected": "новое поведение",
+            "reproduction": "открыть ответ обычным пользователем",
+            "scope": "crates/spec proposal_check",
+            "verification": "red→green unit test",
+        });
+        let input = |archived_at: Option<DateTime<Utc>>| ParsedChangeInput {
+            slug: "lifecycle-test".to_string(),
+            title: None,
+            proposal: None,
+            created_from_sha: "correction-sha".to_string(),
+            archived_at,
+            change_class: Some("implementation_correction".to_string()),
+            repository_ids: vec![repo_id.as_uuid()],
+            deltas: vec![],
+            tasks: vec![ChangeTask::new(Some("Implementation".to_string()), Some("1.1".to_string()), "Correct it".to_string(), false, None)],
+        };
+        let write = |store: SpecStore, correction: Option<serde_json::Value>, archived_at: Option<DateTime<Utc>>| {
+            let corrections: HashMap<String, serde_json::Value> =
+                correction.map(|value| ("lifecycle-test".to_string(), value)).into_iter().collect();
+            async move { store.replace_changes_with_corrections(spec_repo, system_id, &[input(archived_at)], &corrections).await.unwrap() }
+        };
+        let read = |store: SpecStore| async move {
+            store.get_change(system_id, "lifecycle-test").await.unwrap().expect("the change is projected")
+        };
+
+        write(store.clone(), Some(artifacts()), None).await;
+        assert_eq!(read(store.clone()).await.correction, Some(artifacts()), "the first import projects the artifacts");
+
+        // The same revision pushed again: the projection is the same value, not a second copy.
+        write(store.clone(), Some(artifacts()), None).await;
+        assert_eq!(read(store.clone()).await.correction, Some(artifacts()), "a repeated import keeps the same projection");
+
+        // A later accepted revision that changes the artifacts replaces them.
+        let revised = serde_json::json!({"observed": "v2", "expected": "v2", "reproduction": "v2", "scope": "v2", "verification": "v2"});
+        write(store.clone(), Some(revised.clone()), None).await;
+        assert_eq!(read(store.clone()).await.correction, Some(revised), "a newer revision replaces the projection");
+
+        // A historical change that never declared a correction keeps NULL, not an empty object.
+        write(store.clone(), None, None).await;
+        assert_eq!(read(store.clone()).await.correction, None, "no correction projects as NULL");
+
+        // Archival is a lifecycle fact, not a content edit: the artifacts survive it.
+        let archived_at = Utc::now();
+        write(store.clone(), Some(artifacts()), Some(archived_at)).await;
+        let archived = read(store.clone()).await;
+        assert_eq!(archived.correction, Some(artifacts()), "archival keeps the correction");
+        assert!(archived.archived_at.is_some(), "the archival fact is projected too");
+    }
+
     #[tokio::test]
     async fn an_unchanged_change_keeps_the_commit_its_content_came_from_across_reimports() {
         let pool = test_support::ephemeral_db_pool().await;
