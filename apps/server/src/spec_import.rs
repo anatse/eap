@@ -653,6 +653,19 @@ async fn read_one_change(
         None => Vec::new(),
     };
 
+    // D-01 (REQ-SDEL-001): the declared classification; an absent file is
+    // `functional` (the historical default), a malformed one fails the import
+    // like any other unreadable platform-owned artifact.
+    let change_class_path = format!("{dir_path}/change.yaml");
+    let change_class = match read_blob_text(deps, repo_id, oid, &change_class_path).await? {
+        Some(content) => {
+            let parsed = spec::parse_change_class_file(&content)
+                .map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, {change_class_path:?}: {e}")))?;
+            parsed.change_class
+        }
+        None => None,
+    };
+
     let specs_dir_path = format!("{dir_path}/specs");
     let mut deltas = Vec::new();
     let capability_entries = deps
@@ -686,6 +699,7 @@ async fn read_one_change(
         created_from_sha: source_sha.to_string(),
         archived_at,
         repository_ids,
+        change_class,
         deltas,
         tasks,
     })

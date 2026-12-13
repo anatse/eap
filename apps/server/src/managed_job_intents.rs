@@ -223,9 +223,10 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                -- REQ-STS-001: not before the task's start time.
                AND (intent.state <> 'pending' OR intent.start_not_before IS NULL OR intent.start_not_before <= now())
                -- REQ-STS-004: what holds a task back holds its intent back after its time has come and its slot is free: a task
-               -- that is done or cancelled, and an execution that is pausing, paused or cancelling (workbench D7).
+               -- that is done, cancelled or blocked (SDEL REQ-SDEL-009: a legacy blocked row stays unexecutable), and an
+               -- execution that is pausing, paused or cancelling (workbench D7).
                AND (intent.state NOT IN ('pending', 'waiting_budget') OR (
-                        task.status NOT IN ('cancelled', 'done')
+                        task.status NOT IN ('cancelled', 'done', 'blocked')
                         AND NOT EXISTS (SELECT 1 FROM product_process_execution execution
                                          WHERE execution.id = task.product_process_execution_id AND execution.status <> 'active')))
          ),
@@ -4076,11 +4077,12 @@ mod managed_retry_tests {
 
     /// Belt and braces: even when a task is cancelled by a route that does not end its intent, the lease is not given for it.
     #[tokio::test]
-    async fn an_intent_of_a_cancelled_or_done_task_is_never_leased() {
+    async fn an_intent_of_a_cancelled_done_or_blocked_task_is_never_leased() {
         let pool = test_support::ephemeral_db_pool().await;
-        for status in ["cancelled", "done"] {
+        for status in ["cancelled", "done", "blocked"] {
             let queue = queue(&pool, 5, &[(AgentTaskPriority::Normal, Some(3600))]).await;
-            sqlx::query("UPDATE agent_task SET status = $2 WHERE id = $1").bind(queue.tasks[0]).bind(status).execute(&pool).await.unwrap();
+            // A blocked row carries its reason: the schema refuses status='blocked' without one.
+            sqlx::query("UPDATE agent_task SET status = $2, blocked_reason = CASE WHEN $2 = 'blocked' THEN 'decomposition' ELSE NULL END WHERE id = $1").bind(queue.tasks[0]).bind(status).execute(&pool).await.unwrap();
             sqlx::query("UPDATE managed_job_intent SET start_not_before = NULL WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
 
             assert!(queue.sweep_and_leased().await.is_empty(), "a task that is {status} gets no lease");
