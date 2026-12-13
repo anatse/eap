@@ -320,8 +320,7 @@ async fn publish_inline_comments(
             marker
         );
         let severity = match finding.severity {
-            FindingSeverity::Major => CommentSeverity::Major,
-            FindingSeverity::Critical => CommentSeverity::Blocking,
+            FindingSeverity::Major | FindingSeverity::Critical => CommentSeverity::Major,
             FindingSeverity::Info | FindingSeverity::Minor => continue,
         };
         deps.comments
