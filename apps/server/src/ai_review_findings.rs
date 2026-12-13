@@ -44,47 +44,7 @@ impl FindingSeverity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FindingCategory {
-    Correctness,
-    Security,
-    Tests,
-    Performance,
-    Style,
-    Other,
-}
-
-impl FindingCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Correctness => "correctness",
-            Self::Security => "security",
-            Self::Tests => "tests",
-            Self::Performance => "performance",
-            Self::Style => "style",
-            Self::Other => "other",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "correctness" | "bug" => Some(Self::Correctness),
-            "security" => Some(Self::Security),
-            "tests" | "test" | "testing" => Some(Self::Tests),
-            "performance" | "perf" => Some(Self::Performance),
-            "style" => Some(Self::Style),
-            "other" => Some(Self::Other),
-            _ => None,
-        }
-    }
-
-    /// A finding "the test/check is missing" has no line to point at; only this category may use a
-    /// file-level anchor.
-    fn allows_file_level(self) -> bool {
-        matches!(self, Self::Tests)
-    }
-}
+pub use metadata::ai_review::AiReviewFindingCategory as FindingCategory;
 
 /// One finding exactly as a reviewer reported it.
 #[derive(Debug, Clone, Deserialize)]
@@ -200,12 +160,12 @@ fn validate_one(position: i16, raw: RawFinding, diff: &TreeDiff, language: metad
         Some(line) => {
             // The line is outside what this diff actually shows. A missing-test finding may still
             // be reported at file level; anything else would be an unverifiable line.
-            if !category.allows_file_level() {
+            if category != FindingCategory::Tests {
                 return Err(format!("line {line} is outside the current diff and {category:?} needs a line"));
             }
             None
         }
-        None if category.allows_file_level() => None,
+        None if category == FindingCategory::Tests => None,
         None => return Err(format!("{category:?} needs a line inside the current diff")),
     };
     let identity_title = raw.identity_title

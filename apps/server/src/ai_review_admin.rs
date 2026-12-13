@@ -702,6 +702,7 @@ pub struct AiReviewReviewerResponse {
 
 #[derive(Debug, Serialize)]
 pub struct AiReviewRuleResponse {
+    pub auto_fix_categories: Vec<metadata::ai_review::AiReviewFindingCategory>,
     pub enabled: bool,
     pub trigger_mode: String,
     pub sequence_mode: String,
@@ -720,6 +721,7 @@ impl From<AiReviewRule> for AiReviewRuleResponse {
             synthesizer_model: rule.synthesizer_model,
             token_budget: rule.token_budget,
             follow_up_tasks: rule.follow_up_tasks,
+            auto_fix_categories: rule.auto_fix_categories,
             reviewers: rule
                 .reviewers
                 .into_iter()
@@ -742,6 +744,7 @@ fn disabled_default() -> AiReviewRuleResponse {
         synthesizer_model: None,
         token_budget: None,
         follow_up_tasks: false,
+        auto_fix_categories: Vec::new(),
         reviewers: Vec::new(),
     }
 }
@@ -776,6 +779,7 @@ pub struct AiReviewReviewerRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct AiReviewRuleRequest {
+    pub auto_fix_categories: Option<Vec<metadata::ai_review::AiReviewFindingCategory>>,
     pub enabled: bool,
     #[serde(default)]
     pub trigger_mode: Option<String>,
@@ -966,6 +970,7 @@ pub async fn put_ai_review_rule(
             .filter(|model| !model.is_empty()),
         token_budget: req.token_budget,
         follow_up_tasks: req.follow_up_tasks,
+        auto_fix_categories: req.auto_fix_categories,
         reviewers: req
             .reviewers
             .into_iter()

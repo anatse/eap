@@ -782,6 +782,43 @@ pub struct AiReviewReviewer {
     pub skills: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiReviewFindingCategory {
+    Correctness,
+    Security,
+    Tests,
+    Performance,
+    Style,
+    Other,
+}
+
+impl AiReviewFindingCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Correctness => "correctness",
+            Self::Security => "security",
+            Self::Tests => "tests",
+            Self::Performance => "performance",
+            Self::Style => "style",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "correctness" | "bug" => Some(Self::Correctness),
+            "security" => Some(Self::Security),
+            "tests" | "test" | "testing" => Some(Self::Tests),
+            "performance" | "perf" => Some(Self::Performance),
+            "style" => Some(Self::Style),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+}
+
 /// The rule as stored for one repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewRule {
@@ -795,6 +832,7 @@ pub struct AiReviewRule {
     pub token_budget: Option<i64>,
     /// Follow-up tasks for critical findings are opt-in and off by default (D4).
     pub follow_up_tasks: bool,
+    pub auto_fix_categories: Vec<AiReviewFindingCategory>,
     pub reviewers: Vec<AiReviewReviewer>,
     pub updated_at: DateTime<Utc>,
 }
@@ -809,6 +847,8 @@ pub struct AiReviewRuleConfig {
     pub synthesizer_model: Option<String>,
     pub token_budget: Option<i64>,
     pub follow_up_tasks: bool,
+    /// Omitted by clients that do not manage the auto-fix policy.
+    pub auto_fix_categories: Option<Vec<AiReviewFindingCategory>>,
     pub reviewers: Vec<NewAiReviewReviewer>,
 }
 
@@ -1634,8 +1674,8 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     }
 
     async fn get_rule(&self, repo_id: RepoId) -> Result<Option<AiReviewRule>> {
-        let row: Option<(bool, String, String, Option<String>, Option<i64>, bool, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, updated_at FROM ai_review_rule WHERE repo_id = $1",
+        let row: Option<(bool, String, String, Option<String>, Option<i64>, bool, Vec<String>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, auto_fix_categories, updated_at FROM ai_review_rule WHERE repo_id = $1",
         )
         .bind(repo_id.as_uuid())
         .fetch_optional(&self.pool)
@@ -1648,6 +1688,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             synthesizer_model,
             token_budget,
             follow_up_tasks,
+            auto_fix_categories,
             updated_at,
         )) = row
         else {
@@ -1668,6 +1709,10 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             synthesizer_model,
             token_budget,
             follow_up_tasks,
+            auto_fix_categories: auto_fix_categories.into_iter().map(|category| {
+                AiReviewFindingCategory::parse(&category)
+                    .ok_or_else(|| Error::Other(format!("unknown stored AI review finding category: {category}")))
+            }).collect::<Result<Vec<_>>>()?,
             reviewers: reviewers
                 .into_iter()
                 .map(|(position, model, focus, skills)| AiReviewReviewer {
@@ -1689,11 +1734,12 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             ))
         })?;
         sqlx::query(
-            "INSERT INTO ai_review_rule (repo_id, enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+            "INSERT INTO ai_review_rule (repo_id, enabled, trigger_mode, sequence_mode, synthesizer_model, token_budget, follow_up_tasks, auto_fix_categories) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, ARRAY[]::text[])) \
              ON CONFLICT (repo_id) DO UPDATE SET enabled = EXCLUDED.enabled, trigger_mode = EXCLUDED.trigger_mode, sequence_mode = EXCLUDED.sequence_mode, \
                synthesizer_model = EXCLUDED.synthesizer_model, token_budget = EXCLUDED.token_budget, \
-               follow_up_tasks = EXCLUDED.follow_up_tasks, updated_at = now()",
+               follow_up_tasks = EXCLUDED.follow_up_tasks,
+               auto_fix_categories = COALESCE($8, ai_review_rule.auto_fix_categories), updated_at = now()",
         )
         .bind(repo_id.as_uuid())
         .bind(config.enabled)
@@ -1702,6 +1748,12 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         .bind(&config.synthesizer_model)
         .bind(config.token_budget)
         .bind(config.follow_up_tasks)
+        .bind(config.auto_fix_categories.as_ref().map(|categories| {
+            let mut values: Vec<_> = categories.iter().map(|category| category.as_str()).collect();
+            values.sort_unstable();
+            values.dedup();
+            values
+        }))
         .execute(&mut *tx)
         .await
         .map_err(|e| Error::Other(format!("failed to save the AI review rule: {e}")))?;
@@ -2522,6 +2574,7 @@ mod tests {
             synthesizer_model: Some("synth".to_owned()),
             token_budget: Some(10_000),
             follow_up_tasks: false,
+            auto_fix_categories: None,
             reviewers: vec![
                 NewAiReviewReviewer {
                     model: "opus".to_owned(),
@@ -2551,6 +2604,7 @@ mod tests {
 
         let saved = rules.save_rule(repo_id, config()).await.unwrap();
         assert!(saved.enabled);
+        assert!(saved.auto_fix_categories.is_empty());
         assert_eq!(saved.sequence_mode, AiReviewSequenceMode::Sequential);
         assert_eq!(saved.synthesizer_model.as_deref(), Some("synth"));
         assert_eq!(saved.token_budget, Some(10_000));
@@ -2578,6 +2632,29 @@ mod tests {
             1,
             "saving replaces the whole reviewer list"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_fix_is_opt_in_per_category_and_legacy_writes_preserve_the_policy() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = make_repo(&pool).await;
+        let rules = PostgresAiReviewRuleRepository::new(pool);
+
+        let saved = rules.save_rule(repo_id, config()).await.unwrap();
+        assert!(saved.auto_fix_categories.is_empty());
+
+        let mut opt_in = config();
+        opt_in.auto_fix_categories = Some(vec![AiReviewFindingCategory::Correctness]);
+        let saved = rules.save_rule(repo_id, opt_in).await.unwrap();
+        assert_eq!(saved.auto_fix_categories, vec![AiReviewFindingCategory::Correctness]);
+
+        let saved = rules.save_rule(repo_id, config()).await.unwrap();
+        assert_eq!(saved.auto_fix_categories, vec![AiReviewFindingCategory::Correctness]);
+
+        let mut opt_out = config();
+        opt_out.auto_fix_categories = Some(Vec::new());
+        let saved = rules.save_rule(repo_id, opt_out).await.unwrap();
+        assert!(saved.auto_fix_categories.is_empty());
     }
 
     #[tokio::test]

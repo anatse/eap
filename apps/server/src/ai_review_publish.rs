@@ -782,6 +782,7 @@ mod tests {
                         synthesizer_model: Some("synth".to_owned()),
                         token_budget: Some(10_000),
                         follow_up_tasks: true,
+                        auto_fix_categories: None,
                         reviewers: vec![NewAiReviewReviewer {
                             model: "m".to_owned(),
                             focus: "f".to_owned(),

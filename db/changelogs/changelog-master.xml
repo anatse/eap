@@ -294,4 +294,5 @@
     <include file="0264-ai-review-language.sql" relativeToChangelogFile="true"/>
     <include file="0265-ai-review-controller-profile-pin.sql" relativeToChangelogFile="true"/>
     <include file="0266-ai-review-advisory-follow-up.sql" relativeToChangelogFile="true"/>
+    <include file="0267-ai-review-auto-fix-policy.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

@@ -29,6 +29,7 @@ fn enabled_rule() -> AiReviewRuleConfig {
         synthesizer_model: Some("synth".to_owned()),
         token_budget: Some(10_000),
         follow_up_tasks: false,
+        auto_fix_categories: None,
         reviewers: vec![NewAiReviewReviewer {
             model: "opus".to_owned(),
             focus: "correctness".to_owned(),

@@ -135,6 +135,7 @@ async fn fixture(budget: i64) -> Fixture {
                 synthesizer_model: Some(synthesizer),
                 token_budget: Some(budget),
                 follow_up_tasks: true,
+                auto_fix_categories: None,
                 reviewers: vec![
                     NewAiReviewReviewer { model: first_reviewer, focus: "correctness".to_owned(), skills: vec![] },
                     NewAiReviewReviewer { model: second_reviewer, focus: "tests".to_owned(), skills: vec![] },
