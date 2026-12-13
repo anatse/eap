@@ -52,10 +52,29 @@ pub struct UnresolvedScenario {
     pub blocking: bool,
 }
 
+/// The two revisions a binding was resolved from: the approved task plan whose checklist line
+/// named the work, and the accepted specification revision the delta and `.platform/tasks.yaml`
+/// were read at. Recorded so a later reader can tell which accepted state resolved a binding
+/// without re-reading git, and so an advanced binding is visibly different from one resolved
+/// against a single revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct EvidenceSources {
+    /// The approved tasks.md revision the line fields were read at.
+    pub task_plan_sha: String,
+    /// The accepted specification revision the delta and the task graph were read at.
+    pub evidence_source_sha: String,
+    /// `None` when both are the same revision; otherwise why they differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EvidenceBinding {
     pub scenarios: Vec<BoundScenario>,
     pub unresolved: Vec<UnresolvedScenario>,
+    /// Provenance of the two inputs; absent on bindings written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<EvidenceSources>,
 }
 
 impl EvidenceBinding {

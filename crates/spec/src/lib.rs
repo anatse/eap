@@ -57,7 +57,7 @@ mod store;
 mod task_line;
 mod evidence_binding;
 
-pub use evidence_binding::{bind_task_evidence, BindingSource, BoundScenario, EvidenceBinding, UnresolvedScenario};
+pub use evidence_binding::{bind_task_evidence, BindingSource, BoundScenario, EvidenceBinding, EvidenceSources, UnresolvedScenario};
 pub use task_line::{parse_task_line, resolve_task_repository_bindings, ScenarioRef, TaskFields, TaskRepositoryBinding, TaskRepositoryBindingProblem, TaskRepositoryScope};
 
 pub use dependency_cycles::declared_dependency_cycles;
