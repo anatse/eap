@@ -1,6 +1,6 @@
 //! `managed-mr-ai-review` task 4.1: publish each generation as its own MR-scoped Check Run.
 
-use crate::ai_review_findings::{FindingSeverity, ValidatedFinding};
+use crate::ai_review_findings::ValidatedFinding;
 use common::{Error, Oid, RepoId};
 use metadata::{
     AiReviewRun, AiReviewTriggerMode, CheckConclusion, CheckRun, CheckRunRepository, CheckStatus,
@@ -29,6 +29,67 @@ pub(crate) struct Completion<'a> {
     pub findings: &'a [ValidatedFinding],
     pub outcome: &'a str,
     pub reason: Option<&'a str>,
+    pub scenario_failures: &'a [ScenarioFailure],
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ScenarioFailure {
+    execution_id: Uuid,
+    requirement_id: String,
+    scenario_key: String,
+    verification_context: String,
+    task_id: String,
+}
+
+pub(crate) async fn scenario_failures(
+    pool: &sqlx::PgPool,
+    repo_id: RepoId,
+    head_sha: &str,
+) -> Result<Vec<ScenarioFailure>, Error> {
+    let executions: Vec<(Uuid, String, Value, String)> = sqlx::query_as(
+        "SELECT id, status, manifest, COALESCE(diagnostics, '')
+         FROM validation_execution
+         WHERE repo_id = $1 AND implementation_sha = $2
+           AND status IN ('succeeded', 'failed')
+           AND manifest->'acceptance' IS NOT NULL
+         ORDER BY finished_at DESC, id DESC",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(head_sha)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| Error::Other(format!("failed to read review scenario evidence: {error}")))?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut failures = Vec::new();
+    for (execution_id, status, manifest, diagnostics) in executions {
+        let evidence = &manifest["acceptance"];
+        let (Some(requirement_id), Some(scenario_key), Some(verification_context), Some(task_id)) = (
+            evidence["requirement_id"].as_str(),
+            evidence["scenario_key"].as_str(),
+            evidence["verification_context"].as_str(),
+            evidence["task_id"].as_str(),
+        ) else {
+            continue;
+        };
+        let context = format!("acceptance/{scenario_key}/{verification_context}");
+        if manifest["check_context"].as_str() != Some(context.as_str())
+            || verification_context == crate::spec_traceability::SERVER_VERIFIED_CONTEXT
+        {
+            continue;
+        }
+        let failed = status == "failed" && agentgw::validation_task_failed(&diagnostics, task_id);
+        if (failed || status == "succeeded") && seen.insert(context) && failed {
+            failures.push(ScenarioFailure {
+                execution_id,
+                requirement_id: requirement_id.to_owned(),
+                scenario_key: scenario_key.to_owned(),
+                verification_context: verification_context.to_owned(),
+                task_id: task_id.to_owned(),
+            });
+        }
+    }
+    Ok(failures)
 }
 
 #[derive(Debug, Clone)]
@@ -113,13 +174,26 @@ pub(crate) async fn complete(
         findings,
         outcome,
         reason,
+        scenario_failures,
     } = completion;
     supersede_older(checks, identity).await?;
-    let has_critical = findings
-        .iter()
-        .any(|finding| finding.severity == FindingSeverity::Critical);
-    let conclusion = conclusion(required, outcome, has_critical);
+    let conclusion = conclusion(required, outcome, !scenario_failures.is_empty());
     let annotations = annotations(findings);
+    let mut details = details(identity, mr, trigger_mode, outcome, reason);
+    details["blocking_evidence"] = json!(scenario_failures);
+    let findings_linked_to_failed_scenarios: Vec<_> = findings.iter().filter_map(|finding| {
+        let requirement_id = finding.requirement_id.as_deref()?;
+        let line = finding.line?;
+        let evidence = scenario_failures.iter().find(|failure| failure.requirement_id == requirement_id)?;
+        Some(json!({
+            "path": finding.file,
+            "line": line,
+            "requirement_id": requirement_id,
+            "consequence": finding.reason,
+            "execution_id": evidence.execution_id,
+        }))
+    }).collect();
+    details["findings_linked_to_failed_scenarios"] = json!(findings_linked_to_failed_scenarios);
     checks
         .upsert_check_run(
             identity.repo_id,
@@ -127,7 +201,7 @@ pub(crate) async fn complete(
             &context(identity.mr_id, identity.generation),
             CheckStatus::Completed,
             Some(conclusion),
-            details(identity, mr, trigger_mode, outcome, reason),
+            details,
             None,
             &annotations,
         )
@@ -206,10 +280,10 @@ pub(crate) fn for_merge_gate(
     relevant
 }
 
-fn conclusion(required: bool, outcome: &str, has_critical: bool) -> CheckConclusion {
+fn conclusion(required: bool, outcome: &str, has_failed_scenario: bool) -> CheckConclusion {
     if !required {
         CheckConclusion::Neutral
-    } else if matches!(outcome, "unavailable" | "incomplete") || has_critical {
+    } else if matches!(outcome, "unavailable" | "incomplete") || has_failed_scenario {
         CheckConclusion::Failure
     } else {
         CheckConclusion::Success
@@ -440,6 +514,7 @@ mod tests {
                 line: Some(8),
                 title: "Bad state".to_owned(),
                 identity_title: None,
+                requirement_id: None,
                 reason: "the invariant can be violated".to_owned(),
                 provenance: vec![1],
             },
@@ -450,6 +525,7 @@ mod tests {
                 line: None,
                 title: "Missing test".to_owned(),
                 identity_title: None,
+                requirement_id: None,
                 reason: "the behavior has no coverage".to_owned(),
                 provenance: vec![1],
             },

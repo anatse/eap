@@ -1201,20 +1201,19 @@ pub(crate) fn acceptance_identity(
 /// only validates the stable platform contract; command meaning remains in
 /// the repository and is executed by the isolated runner.
 fn parse_validation_task_graph(bytes: &[u8]) -> Result<Vec<ValidationCommand>, String> {
-    spec::parse_repository_task_graph(bytes).map(|graph| {
-        graph
-            .tasks
-            .into_iter()
-            .map(|task| ValidationCommand {
-                id: task.id,
-                task_type: task.task_type,
-                command: task.command,
-                contexts: task.contexts,
-                runner: task.runner,
-                services: task.services,
-            })
-            .collect()
-    })
+    spec::parse_repository_task_graph(bytes)
+        .map(|graph| graph.tasks.into_iter().map(repository_validation_command).collect())
+}
+
+fn repository_validation_command(task: spec::RepositoryTask) -> ValidationCommand {
+    ValidationCommand {
+        id: task.id,
+        task_type: task.task_type,
+        command: task.command,
+        contexts: task.contexts,
+        runner: task.runner,
+        services: task.services,
+    }
 }
 
 fn valid_acceptance_spec_path(path: &str, capability_id: &str) -> bool {
@@ -1290,6 +1289,22 @@ fn parse_task_result_line(line: &str) -> Option<TaskResultMarker> {
 
 fn parse_task_result_markers(logs: &str) -> Vec<TaskResultMarker> {
     logs.lines().filter_map(parse_task_result_line).collect()
+}
+
+/// A failed Job proves a scenario failure only if its selected task actually ran and failed.
+/// shortcut: uses the existing libtest evidence parser, extend it when another runner supplies structured test results.
+pub fn validation_task_failed(logs: &str, task_id: &str) -> bool {
+    let mut markers = logs.lines().filter_map(parse_task_result_line).filter(|marker| marker.id == task_id);
+    let started = markers.any(|marker| marker.status == TaskMarkerStatus::Started);
+    started && markers.next().is_some_and(|marker| {
+        marker.status == TaskMarkerStatus::Failure
+            && marker.exit_code.is_some_and(|code| {
+                matches!(
+                    agent_controller_core::evidence::evidence_verdict(code, &task_logs_slice(logs, task_id)),
+                    agent_controller_core::evidence::EvidenceVerdict::Red(_)
+                )
+            })
+    })
 }
 
 /// How long an execution may run before the platform ends it as `timed_out` (durable-validation-runtime REQ-VAL-004). The operator

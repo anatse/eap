@@ -522,9 +522,10 @@ pub async fn required_scenario_blockers(
                 "failed to load accepted snapshots of change {slug:?}: {e}"
             ))
         })?;
-        // (requirement id, scenario name, scenario text) of every required scenario the
-        // accepted state carries — what the candidate must not silently drop or downgrade.
-        let mut obligations: Vec<(String, String, String)> = Vec::new();
+        // (capability, requirement id, scenario name, scenario text) of every required
+        // scenario the accepted state carries — what the candidate must not silently drop
+        // or downgrade.
+        let mut obligations: Vec<(String, String, String, String)> = Vec::new();
         if snapshot_count > 1 {
             blockers.push(format!(
                 "change {slug:?} has {snapshot_count} accepted snapshots in this repository — ambiguous amendment (fail-closed)"
@@ -543,7 +544,7 @@ pub async fn required_scenario_blockers(
                     Ok(accepted_oid) => match read_change_deltas(git_backend, repo_id, &accepted_oid, &slug, BaselineMode::Accepted).await {
                         Ok(accepted_deltas) => {
                             for delta in accepted_deltas.iter().filter(|delta| delta.operation != spec::ChangeOperation::Removed) {
-                                collect_required_scenarios(&delta.requirement_key, &delta.text, &mut obligations);
+                                collect_required_scenarios(&delta.capability_key, &delta.requirement_key, &delta.text, &mut obligations);
                             }
                         }
                         Err(message) => blockers.push(message),
@@ -610,6 +611,7 @@ pub async fn required_scenario_blockers(
                             for scenario in scenarios {
                                 if spec::scenario_requires_verification(&scenario.text) {
                                     obligations.push((
+                                        capability.to_string(),
                                         requirement_id.clone(),
                                         scenario.name.clone(),
                                         scenario.text.clone(),
@@ -622,13 +624,95 @@ pub async fn required_scenario_blockers(
                 }
             }
         }
+        // Consolidation (REQ-CAG-002/006/007): an obligation may move from an accepted
+        // change delta into the canonical capability specification before the change is
+        // archived. The archive copy is never normative. Only a requirement absent from
+        // the candidate delta is resolved from the canonical spec, and only under the
+        // capability that declared it; a matching canonical scenario is then classified by
+        // the same identity/fingerprint rules as any candidate scenario.
+        let candidate_keys: std::collections::HashSet<(String, String)> = deltas
+            .iter()
+            .filter(|delta| delta.operation != spec::ChangeOperation::Removed)
+            .map(|delta| (delta.capability_key.clone(), delta.requirement_key.clone()))
+            .collect();
+        let removed_keys: std::collections::HashSet<(String, String)> = deltas
+            .iter()
+            .filter(|delta| delta.operation == spec::ChangeOperation::Removed)
+            .map(|delta| (delta.capability_key.clone(), delta.requirement_key.clone()))
+            .collect();
+        let mut needed: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for (capability, requirement_id, _, _) in &obligations {
+            if !removed_keys.contains(&(capability.clone(), requirement_id.clone())) {
+                needed
+                    .entry(capability.clone())
+                    .or_default()
+                    .insert(requirement_id.clone());
+            }
+        }
+        for (capability, requirement_id) in &candidate_keys {
+            needed
+                .entry(capability.clone())
+                .or_default()
+                .insert(requirement_id.clone());
+        }
+        for (capability, requirement_ids) in needed {
+            let missing: Vec<String> = requirement_ids
+                .into_iter()
+                .filter(|id| !candidate_keys.contains(&(capability.clone(), id.clone())))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let canonical =
+                match read_canonical_requirements(git_backend, repo_id, sha, &capability).await {
+                    Ok(requirements) => requirements,
+                    Err(message) => {
+                        blockers.push(message);
+                        continue;
+                    }
+                };
+            let mut selected: Vec<spec::Requirement> = canonical
+                .into_iter()
+                .filter(|requirement| missing.iter().any(|id| id == requirement.id.as_str()))
+                .collect();
+            let mut seen_requirements = std::collections::HashSet::new();
+            let mut seen_scenarios = std::collections::HashSet::new();
+            let mut ambiguous = false;
+            for requirement in &selected {
+                if !seen_requirements.insert(requirement.id.as_str().to_string()) {
+                    blockers.push(format!(
+                        "canonical specification {capability:?} carries requirement {} more than once — ambiguous (fail-closed)",
+                        requirement.id.as_str()
+                    ));
+                    ambiguous = true;
+                }
+                for scenario in &requirement.scenarios {
+                    let canonical_id = spec::scenario_identity::canonical_scenario_id(
+                        requirement.id.as_str(),
+                        &scenario.name,
+                        &scenario.text,
+                        &allocation,
+                    );
+                    if !seen_scenarios.insert(canonical_id.clone()) {
+                        blockers.push(format!(
+                            "canonical specification {capability:?} carries scenario {canonical_id:?} more than once — ambiguous (fail-closed)"
+                        ));
+                        ambiguous = true;
+                    }
+                }
+            }
+            if !ambiguous {
+                candidate_requirements.append(&mut selected);
+            }
+        }
         // ---- Classes (design D5, REQ-CAG-004): matched by canonical_scenario_id,
         // compared by scenario_fingerprint — never by scenario name. Removed and
         // downgraded hold the accepted obligation; modified re-demands evidence (the
         // evidence loop below, whose scenario_key follows the same content change).
         let baseline_entries: Vec<ScenarioClassInput> = obligations
             .iter()
-            .map(|(requirement_id, name, text)| {
+            .map(|(_, requirement_id, name, text)| {
                 let canonical = spec::scenario_identity::canonical_scenario_id(
                     requirement_id,
                     name,
@@ -913,6 +997,35 @@ async fn read_change_deltas(
 /// Reads the accepted projection's requirements (with their scenarios) for one capability
 /// from `openspec/specs/<capability>/spec.md` at `base`. A missing file is an empty set —
 /// there is no accepted requirement to hold — but a read or parse failure is fail-closed.
+/// Reads the canonical capability specification at a pinned candidate head. Unlike the
+/// accepted projection read for the target base, this is the candidate's own result: a
+/// consolidated obligation must be judged there, never from an `archive/` copy.
+async fn read_canonical_requirements(
+    git_backend: &dyn GitBackend,
+    repo_id: RepoId,
+    oid: &Oid,
+    capability: &str,
+) -> std::result::Result<Vec<spec::Requirement>, String> {
+    let path = format!("openspec/specs/{capability}/spec.md");
+    let Some(bytes) = git_backend
+        .read_blob_at_path(repo_id, oid.clone(), &path)
+        .await
+        .map_err(|error| {
+            format!("canonical specification {path:?} unreadable at pinned candidate {oid} (fail-closed): {error}")
+        })?
+    else {
+        return Ok(Vec::new());
+    };
+    let content = String::from_utf8(bytes).map_err(|_| {
+        format!("canonical specification {path:?} is not valid UTF-8 at pinned candidate {oid} (fail-closed)")
+    })?;
+    spec::parse(capability, &content)
+        .map(|parsed| parsed.requirements)
+        .map_err(|error| {
+            format!("canonical specification {path:?} unparseable at pinned candidate {oid} (fail-closed): {error}")
+        })
+}
+
 async fn read_projection_requirements(
     git_backend: &dyn GitBackend,
     repo_id: RepoId,
@@ -938,12 +1051,13 @@ async fn read_projection_requirements(
         .collect())
 }
 
-/// Collects a delta text's required scenarios (requirement id, scenario name, body) into
-/// `out`, for baseline obligation tracking.
+/// Collects a delta text's required scenarios (capability, requirement id, scenario name,
+/// body) into `out`, for baseline obligation tracking.
 fn collect_required_scenarios(
+    capability: &str,
     requirement_id: &str,
     requirement_text: &str,
-    out: &mut Vec<(String, String, String)>,
+    out: &mut Vec<(String, String, String, String)>,
 ) {
     let document = format!(
         "## Requirements\n### Requirement: placeholder\n<!-- id: {requirement_id} -->\n{requirement_text}\n"
@@ -954,7 +1068,12 @@ fn collect_required_scenarios(
     for req in parsed.requirements {
         for scenario in req.scenarios {
             if spec::scenario_requires_verification(&scenario.text) {
-                out.push((requirement_id.to_string(), scenario.name, scenario.text));
+                out.push((
+                    capability.to_string(),
+                    requirement_id.to_string(),
+                    scenario.name,
+                    scenario.text,
+                ));
             }
         }
     }

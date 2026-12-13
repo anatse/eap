@@ -1084,3 +1084,69 @@ async fn live_fixture_verifier_context_cannot_be_self_attested_by_a_repository_v
         "a repository validation must not speak for the reserved live context: {blocked:?}"
     );
 }
+
+/// The acceptance MR itself may be the consolidation/archive MR: its live scenario then
+/// lives in the canonical capability spec, not in an active change directory. The verifier
+/// must discover it there and record the same 9th acceptance evidence on that exact head.
+#[tokio::test]
+async fn live_fixture_verifier_discovers_the_consolidated_acceptance_scenario() {
+    let f = live_fixture().await;
+    let index = ACCEPTANCE
+        .find("### Requirement:")
+        .expect("acceptance fixture has a requirement");
+    let canonical = format!(
+        "# trace-cap Specification\n\n## Purpose\nConsolidated live acceptance.\n\n## Requirements\n\n{}",
+        &ACCEPTANCE[index..]
+    );
+    let tree = f
+        .state
+        .git_backend
+        .write_tree_with_files(
+            f.repo_id,
+            f.acceptance_sha.clone(),
+            &[
+                git::FileOp::Write {
+                    path: "openspec/specs/trace-cap/spec.md".to_owned(),
+                    mode: git::FileMode::Regular,
+                    content: canonical.as_bytes().to_vec(),
+                },
+                git::FileOp::Delete {
+                    path: "openspec/changes/cag-stage-b-acceptance-live/specs/trace-cap/spec.md"
+                        .to_owned(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let consolidated = f
+        .state
+        .git_backend
+        .create_commit(
+            f.repo_id,
+            tree,
+            std::slice::from_ref(&f.acceptance_sha),
+            git::Signature {
+                name: "C".to_owned(),
+                email: "c@example.invalid".to_owned(),
+            },
+            "consolidate the live acceptance scenario",
+        )
+        .await
+        .unwrap();
+    let consolidated = common::Oid::new(consolidated.to_string()).unwrap();
+    f.state
+        .git_backend
+        .update_ref(
+            f.repo_id,
+            "refs/heads/agent/acceptance",
+            f.acceptance_sha.clone(),
+            consolidated.clone(),
+        )
+        .await
+        .unwrap();
+
+    let verdict = f.verify().await;
+    assert!(verdict.passed, "{:?}", verdict.gaps);
+    assert_eq!(verdict.acceptance_sha, consolidated.to_string());
+    assert!(verdict.check_context.contains(LIVE_CONTEXT));
+}

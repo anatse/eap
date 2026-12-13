@@ -190,6 +190,7 @@ change самодостаточен. Порядок фиксируется в д
 | `agent-working-agreement` | 10 | правила работы в нормативной форме |
 | `architecture-driven-dev-verification` | 7 | архив `architecture-driven-dev-verification` (2026-11-12); REQ-ADV-007 не построен и в спеку не слит |
 | `cancelled-task-reopen` | 3 | архив `reopen-cancelled-task` (REQ-RCT-001…003) |
+| `candidate-aware-merge-gate` | 9 | архивы `2026-12-10-candidate-aware-merge-gate` (REQ-CAG-001…008) и `2026-12-12-cag-stage-b-acceptance` (REQ-CAG-010) |
 | `change-set-orchestration` | 4 | архив `multi-repo-orchestration` (REQ-MRO-001…004) |
 | `code-review` | 13 | архивы `mr-mergeability-status` и `review-work-items` (2026-11-12) |
 | `condition-to-requires` | 5 | архивы `condition-to-requires` (REQ-CTR-007…009) и `checks-by-check-runs` (REQ-CTR-010, 011; REQ-CTR-007 изменён) |
@@ -222,7 +223,7 @@ change самодостаточен. Порядок фиксируется в д
 | `task-resource-binding` | 5 | архив `task-resource-binding` (REQ-TRB-001…005) |
 | `workspace-boundaries` | 2 | архив `model-gateway` (REQ-WSB-001…002) |
 
-Всего 304 требований в 47 capability в `openspec/specs/` (число считается по заголовкам
+Всего 305 требований в 48 capability в `openspec/specs/` (число считается по заголовкам
 `### Requirement`). Проверяется разбором собственным парсером платформы: стабильные
 идентификаторы, хотя бы один сценарий у каждого требования, непустой Purpose у каждой capability.
 
