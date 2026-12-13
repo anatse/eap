@@ -370,22 +370,35 @@ mod tests {
     }
 
     /// D-01: the same proposal under an explicit `change.yaml`.
+    /// A correction that satisfies REQ-SDEL-002's whole contract: refs plus the five artifacts.
+    const CORRECTION_WITH_ARTIFACTS: &str = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\ncorrection:\n  observed: \"модель ответа видна только админу\"\n  expected: \"модель ответа видна автору\"\n  reproduction: \"открыть ответ обычным пользователем\"\n  scope: \"crates/spec proposal_check\"\n  verification: \"red→green unit test\"\n";
+
     fn run_class(change: &str, spec: &str) -> Vec<ProposalProblem> {
+        run_class_against("", change, spec)
+    }
+
+    /// The same check against a platform that already holds `accepted` as the text of
+    /// `REQ-XYZ-001` -- the baseline a `MODIFIED` delta is compared with.
+    fn run_class_against(accepted: &str, change: &str, spec: &str) -> Vec<ProposalProblem> {
+        let accepted = accepted.to_owned();
+        let accepted_text = move |id: &str| (!accepted.is_empty() && id == "REQ-XYZ-001").then(|| accepted.clone());
+        let catalog = RequirementCatalog { issued: &issued, accepted_text: &accepted_text };
         let specs = [("model-display", spec)];
         let scope = [TaskRepositoryScope { repository_id: uuid::Uuid::nil(), path: "fixture".into() }];
         check_proposal_with_scope(
             &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks: TASKS, specs: &specs, change },
             &scope,
-            &issued,
+            &catalog,
         )
     }
 
     fn run_with_scope(spec: &str, tasks: &str, scope: &[TaskRepositoryScope]) -> Vec<ProposalProblem> {
         let specs = [("model-display", spec)];
+        let catalog = RequirementCatalog::issued_only(&issued);
         check_proposal_with_scope(
             &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs, change: "" },
             scope,
-            &issued,
+            &catalog,
         )
     }
 
@@ -438,10 +451,57 @@ mod tests {
     /// the explicit no-normative-delta stub an adopted baseline may carry.
     #[test]
     fn an_implementation_correction_with_refs_is_accepted_without_a_normative_delta() {
-        let with_refs = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\n";
-        assert_eq!(run_class(with_refs, ""), vec![], "a no-delta correction with refs must be accepted");
+        let with_refs = CORRECTION_WITH_ARTIFACTS;
+        assert_eq!(run_class(with_refs, ""), vec![], "a no-delta correction with refs and artifacts must be accepted");
         let declared_none = "# model-display Specification\n\n> Normative delta: none.\n";
         assert_eq!(run_class(with_refs, declared_none), vec![], "the explicit no-delta stub must stay accepted");
+    }
+
+    /// REQ-SDEL-002: refs name the correction; the five artifacts are its evidence. A correction
+    /// that cannot say how it is reproduced or verified is refused, and the refusal names every
+    /// field it is missing rather than the first one.
+    #[test]
+    fn an_implementation_correction_without_its_artifacts_is_refused() {
+        let only_refs = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\n";
+        let found = run_class(only_refs, "");
+        let problem = found.iter().find(|p| p.code == "correction_artifacts_missing").unwrap_or_else(|| panic!("{found:?}"));
+        assert!(problem.detail.contains("observed") && problem.detail.contains("verification"), "{problem:?}");
+
+        // A correction that declares the artifacts but leaves one blank is refused too: the field
+        // being present is not the same as it saying something.
+        let blank = CORRECTION_WITH_ARTIFACTS.replace("  verification: \"red→green unit test\"\n", "  verification: \"   \"\n");
+        let found = run_class(&blank, "");
+        let problem = found.iter().find(|p| p.code == "correction_artifacts_missing").unwrap_or_else(|| panic!("{found:?}"));
+        assert!(problem.detail.contains("correction.verification") && !problem.detail.contains("correction.observed"), "{problem:?}");
+    }
+
+    /// REQ-SDEL-002: the correction names *existing stable* ids. A ref the platform cannot vouch
+    /// for is a ref a model wrote from memory; it corrects nothing and is named as such.
+    #[test]
+    fn a_correction_referencing_an_id_the_platform_never_issued_is_refused() {
+        let invented = CORRECTION_WITH_ARTIFACTS.replace("REQ-XYZ-001", "REQ-INVENTED-900");
+        let found = run_class(invented.as_str(), "");
+        let problem = found
+            .iter()
+            .find(|p| p.code == "correction_requirement_not_issued")
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert!(problem.detail.contains("REQ-INVENTED-900"), "{problem:?}");
+    }
+
+    /// REQ-SDEL-002: a `MODIFIED` delta that repeats the accepted requirement is the old way of
+    /// passing the delta rule without amending anything. It is refused; a delta that does change
+    /// the text is not.
+    #[test]
+    fn a_modified_delta_that_repeats_the_accepted_requirement_is_refused() {
+        let accepted = "Страница разговора MUST показывать модель, которой дан ответ.\n\n#### Scenario: Ответ с моделью\n- **WHEN** explorer ответил\n- **THEN** под ответом видна модель";
+        let repeating = format!("## MODIFIED Requirements\n\n### Requirement: Модель видна под ответом\n<!-- id: REQ-XYZ-001 -->\n{accepted}\n");
+        let found = run_class_against(accepted, "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\ncorrection:\n  observed: \"a\"\n  expected: \"b\"\n  reproduction: \"c\"\n  scope: \"d\"\n  verification: \"e\"\n", &repeating);
+        assert!(codes(&found).contains(&"fictional_modified_delta"), "{found:?}");
+
+        // The same delta with one changed sentence is a real amendment and stays accepted.
+        let amended = repeating.replace("MUST показывать модель", "MUST показывать и модель");
+        let found = run_class_against(accepted, "change_class: technical_improvement\n", &amended);
+        assert!(!codes(&found).contains(&"fictional_modified_delta"), "{found:?}");
     }
 
     /// REQ-SDEL-001/002: only a correction with refs earns the no-delta exemption;
