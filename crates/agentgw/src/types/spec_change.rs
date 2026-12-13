@@ -325,6 +325,13 @@ pub struct GetChangeTraceOutput {
     pub system_id: Uuid,
     pub slug: String,
     pub requirements: Vec<SpecChangeDeltaOutput>,
+    /// REQ-SDEL-003: the correction this change declares -- the stable requirements it corrects
+    /// and the evidence it owes -- read from its own versioned `change.yaml` and still here after
+    /// the change is archived. Absent for a change that declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<serde_json::Value>,
+    /// REQ-SDEL-003: the commit the change's own artifacts were read from; archival does not move it.
+    pub source_sha: String,
     pub repositories: Vec<ChangeTraceRepositoryOutput>,
 }
 

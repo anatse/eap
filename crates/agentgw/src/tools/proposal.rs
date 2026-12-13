@@ -932,6 +932,7 @@ impl AgentGateway {
             .first()
             .map(|membership| membership.system_id.as_uuid());
         let mut issued: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut accepted_texts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         if let Some(system_id) = system_id {
             let candidates = spec::requirement_ids_in(&everything);
             for candidate in candidates.iter().take(200) {
@@ -949,6 +950,18 @@ impl AgentGateway {
                     issued.insert(candidate.clone());
                 }
             }
+            // REQ-SDEL-002: a MODIFIED delta that repeats the accepted requirement amends nothing.
+            let looked_up: Vec<String> = candidates.iter().take(200).cloned().collect();
+            accepted_texts = self
+                .spec
+                .accepted_requirement_texts(system_id, &looked_up)
+                .await
+                .map_err(|e| {
+                    McpError::internal_error(
+                        format!("failed to read the accepted requirement text: {e}"),
+                        None,
+                    )
+                })?;
         }
         // What this run was actually given: the conversation's messages and what its read tools returned.
         let seen_rows: Vec<(String, String)> =
@@ -984,10 +997,14 @@ impl AgentGateway {
         // A scope problem makes the task-binding check meaningless (its
         // subject is the very scope that is wrong); report the scope itself.
         if problems.is_empty() {
+            let catalog = spec::RequirementCatalog {
+                issued: &|id| issued.contains(id),
+                accepted_text: &|id| accepted_texts.get(id).cloned(),
+            };
             problems.extend(spec::check_proposal_with_scope(
                 &proposal_files,
                 &repository_scope,
-                &|id| issued.contains(id),
+                &catalog,
             ));
         }
         problems.extend(spec::check_sources(&proposal_files, &ledger));
