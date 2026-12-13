@@ -122,6 +122,28 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
         merge_request_id, repo, "main", repo, &branch, "A change adopted over preview", "", "human-reviewer", false, None,
     ).await.unwrap();
 
+    // The CAG merge gate resolves a change's delta to a merge request through
+    // `agent_provenance` (REQ-CAG-002/007). A real proposal is written by an agent task and its
+    // merge request is opened by that task, so the fixture records both rows BEFORE merging --
+    // the same order production takes. The gate itself is untouched.
+    let fixture_repository_change_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM repository_change WHERE spec_change_id = $1 AND repo_id = $2",
+    )
+    .bind(spec_change_id).bind(repo.as_uuid()).fetch_one(&pool).await.unwrap();
+    let fixture_task_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_task (id, repo_id, title, status, priority, author_subject, repository_change_id) \
+         VALUES ($1, $2, 'fixture proposal task', 'done', 'normal', 'human-reviewer', $3)",
+    )
+    .bind(fixture_task_id).bind(repo.as_uuid()).bind(fixture_repository_change_id).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, repository_change_id, agent_task_id, merge_request_id, commit_sha) \
+         VALUES ($1, 'human-reviewer', 'human', 'open_merge_request', $2, $3, $4, $5, $6)",
+    )
+    .bind(repo.as_uuid()).bind(merge_request_id.to_string()).bind(fixture_repository_change_id)
+    .bind(fixture_task_id).bind(merge_request_id).bind(approved_commit.to_string())
+    .execute(&pool).await.unwrap();
+
     let human = authenticated_as(&pool, "human-reviewer").await;
     let app = build_app(state.clone());
     let (merge_status, merge_response) = post_json_as(
@@ -133,6 +155,10 @@ async fn fenced_change_from(tasks_md: String, extra_files: Vec<(String, Vec<u8>)
         .fetch_one(&pool)
         .await
         .unwrap();
+    // The two rows above exist only to let the gate resolve the merge. They are scaffolding for
+    // this fixture, not queue entries of the change, so they leave with the merge.
+    sqlx::query("DELETE FROM agent_provenance WHERE merge_request_id = $1").bind(merge_request_id).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM agent_task WHERE id = $1").bind(fixture_task_id).execute(&pool).await.unwrap();
 
     state.conversations.append_event(metadata::NewConversationEvent {
         session_id: session.id, client_event_id: "proposal-created".to_string(), kind: "provenance".to_string(),
