@@ -1149,7 +1149,7 @@ async fn adoption_binds_scenarios_and_blocks_only_the_task_whose_scenario_is_unr
         tasks_md,
         vec![
             ("openspec/specs/demo/spec.md".to_owned(), read("accepted-spec.md")),
-            ("openspec/changes/{slug}/specs/demo/spec.md".to_owned(), read("delta-spec.md")),
+            ("openspec/changes/{slug}/specs/demo/spec.md".to_owned(), read("delta-spec-optional.md")),
             (".platform/tasks.yaml".to_owned(), read("tasks.yaml")),
         ],
     )
