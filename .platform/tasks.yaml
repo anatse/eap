@@ -98,7 +98,7 @@ tasks:
     contexts: [ci/sdel-l1-cancelled-stay-blocked]
     type: test
     services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "adopt_cancelled_rows_tests"]
+    command: ["cargo", "test", "--locked", "-p", "server", "adopt_cancelled_rows_tests"]
   - id: sdel-l1-old-controller-hold
     contexts: [ci/sdel-l1-old-controller-hold]
     type: test
