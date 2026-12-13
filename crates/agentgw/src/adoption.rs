@@ -381,7 +381,11 @@ pub async fn apply_adoption(
     if tasks.is_empty() {
         return Err(Error::InvalidInput("the change has no tasks to adopt".to_owned()));
     }
-    let updates = evidence_binding_updates(source, repository_change.spec_change_id, &change.source_repo_id, slug, fence.pinned_commit.as_deref(), &tasks).await;
+    let revision = match fence.pinned_commit.as_deref().and_then(|sha| Oid::new(sha.to_owned()).ok()) {
+        Some(task_plan) => binding_revision(source, &change, repository_change.spec_change_id, &task_plan).await,
+        None => BindingRevision::Unproven("the change has no approved task plan to resolve bindings against".to_owned()),
+    };
+    let updates = evidence_binding_updates(source, repository_change.spec_change_id, &change.source_repo_id, slug, fence.pinned_commit.as_deref(), &revision, &tasks).await;
     let tasks = if updates.is_empty() {
         tasks
     } else {
