@@ -6,7 +6,7 @@ DROP TRIGGER commit_comment_review_follow_up_trg ON commit_comment;
 CREATE TRIGGER commit_comment_review_follow_up_trg
 AFTER INSERT ON commit_comment
 FOR EACH ROW
-WHEN ((
+WHEN (NEW.category = 'issue' AND (
     NEW.author_kind = 'agent'
     AND NEW.grant_id IS NULL
     AND NEW.agent_run_id IS NULL
