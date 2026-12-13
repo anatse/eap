@@ -297,4 +297,5 @@
     <include file="0267-ai-review-auto-fix-policy.sql" relativeToChangelogFile="true"/>
     <include file="0268-ai-review-finding-confirmation.sql" relativeToChangelogFile="true"/>
     <include file="0269-ai-review-fix-attempt.sql" relativeToChangelogFile="true"/>
+    <include file="0270-ai-review-fix-evidence.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

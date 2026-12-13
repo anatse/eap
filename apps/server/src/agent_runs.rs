@@ -791,6 +791,13 @@ pub async fn create_agent_run(
         profile_allowed_tools.as_deref(),
         process_tools.as_deref(),
     );
+    let fix_task = request.agent_task_id.filter(|_| task_tags.iter().any(|tag| tag == "ai-review-fix"));
+    if fix_task.is_some()
+        && (request.harness != "managed"
+            || !grant_scope.tool_allowlist.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "apply_review_fix")))
+    {
+        return error_response(Error::Forbidden("the fix task requires a managed profile authorized for apply_review_fix".into()));
+    }
     if grant_scope.repo_ids.as_ref().is_some_and(Vec::is_empty)
         || grant_scope.tool_allowlist.as_ref().is_some_and(Vec::is_empty)
     {
@@ -1012,6 +1019,16 @@ pub async fn create_agent_run(
             return error_response(error);
         }
     };
+    if let Some(task_id) = fix_task
+        && let Err(error) = crate::ai_review_fix::bind_attempt(&state, repo_id, task_id, run.id).await
+    {
+        let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
+        let _ = state.agent_runs.transition(
+            run.id, &subject, AgentRunStatus::Failed, Some("review fix admission refused"),
+            Some("review_fix_not_admitted"), &metadata::AgentRunUsageReport::default(),
+        ).await;
+        return error_response(error);
+    }
     let mut response = match agent_run_response(&state, run).await {
         Ok(response) => response,
         Err(error) => return error_response(error),

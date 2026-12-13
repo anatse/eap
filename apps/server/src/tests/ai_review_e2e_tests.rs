@@ -451,6 +451,8 @@ async fn unverified_critical_findings_are_advisory_under_required_review() {
 #[tokio::test]
 async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
     let f = fixture(10_000_000).await;
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true, auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
     f.state.branch_protection.create_rule(
         Uuid::new_v4(), f.repo, "main", false, true, 0, 0,
         &[crate::ai_review_check::REQUIRED_CONTEXT.to_owned()], &[],
@@ -507,6 +509,36 @@ async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
     let mr = f.state.merge_requests.get(f.mr).await.unwrap();
     assert!(!crate::merge_requests::evaluate_merge_gate_for(&f.state, &mr).await.unwrap().allowed);
 
+    let task: Uuid = sqlx::query_scalar("SELECT task_id FROM ai_review_follow_up WHERE repo_id = $1 AND mr_id = $2")
+        .bind(f.repo.as_uuid()).bind(f.mr).fetch_one(&f.pool).await.unwrap();
+    sqlx::query("UPDATE agent_task SET skill_tags = ARRAY['ai-review-fix'] WHERE id = $1")
+        .bind(task).execute(&f.pool).await.unwrap();
+    let attempt = async || {
+        f.state.agent_runs.create(metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id: f.repo, system_id: None, spec_change_id: None,
+            agent_task_id: Some(task), repository_change_id: None, parent_run_id: None,
+            subject: "test-coder".into(), token_kind: "agent".into(), harness: "managed".into(),
+            provider: None, model_id: None, profile_id: None, profile_version: None,
+            deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap().id
+    };
+    let first = attempt().await;
+    crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, first).await.unwrap();
+    let evidence: Uuid = sqlx::query_scalar("SELECT evidence_execution_id FROM ai_review_fix_attempt WHERE agent_run_id = $1")
+        .bind(first).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(Some(evidence), expected);
+    let second = attempt().await;
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, second).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("active or applied fix")
+    ));
+    let fail = async |id| {
+        f.state.agent_runs.transition(id, "test-coder", metadata::AgentRunStatus::Failed,
+            None, None, &metadata::AgentRunUsageReport::default()).await.unwrap();
+    };
+    fail(first).await;
+
     let previous = executions.get(expected.unwrap()).await.unwrap();
     let retry_id = Uuid::new_v4();
     executions.reserve(metadata::NewValidationExecution {
@@ -523,6 +555,20 @@ async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
     let lease = executions.claim(retry_id, 60).await.unwrap().unwrap();
     assert!(executions.finish(retry_id, lease.lease_token, "succeeded", "").await.unwrap());
     assert!(crate::merge_requests::evaluate_merge_gate_for(&f.state, &mr).await.unwrap().allowed);
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, second).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("lacks confirmation")
+    ));
+    let finding: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_finding WHERE review_run_id = $1")
+        .bind(run).fetch_one(&f.pool).await.unwrap();
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, finding, "alice").await.unwrap();
+    crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, second).await.unwrap();
+    fail(second).await;
+    let third = attempt().await;
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("exhausted its attempts")
+    ));
 }
 
 #[tokio::test]

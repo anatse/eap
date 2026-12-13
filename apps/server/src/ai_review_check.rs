@@ -32,65 +32,7 @@ pub(crate) struct Completion<'a> {
     pub scenario_failures: &'a [ScenarioFailure],
 }
 
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct ScenarioFailure {
-    execution_id: Uuid,
-    requirement_id: String,
-    scenario_key: String,
-    verification_context: String,
-    task_id: String,
-}
-
-pub(crate) async fn scenario_failures(
-    pool: &sqlx::PgPool,
-    repo_id: RepoId,
-    head_sha: &str,
-) -> Result<Vec<ScenarioFailure>, Error> {
-    let executions: Vec<(Uuid, String, Value, String)> = sqlx::query_as(
-        "SELECT id, status, manifest, COALESCE(diagnostics, '')
-         FROM validation_execution
-         WHERE repo_id = $1 AND implementation_sha = $2
-           AND status IN ('succeeded', 'failed')
-           AND manifest->'acceptance' IS NOT NULL
-         ORDER BY finished_at DESC, id DESC",
-    )
-    .bind(repo_id.as_uuid())
-    .bind(head_sha)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| Error::Other(format!("failed to read review scenario evidence: {error}")))?;
-
-    let mut seen = std::collections::HashSet::new();
-    let mut failures = Vec::new();
-    for (execution_id, status, manifest, diagnostics) in executions {
-        let evidence = &manifest["acceptance"];
-        let (Some(requirement_id), Some(scenario_key), Some(verification_context), Some(task_id)) = (
-            evidence["requirement_id"].as_str(),
-            evidence["scenario_key"].as_str(),
-            evidence["verification_context"].as_str(),
-            evidence["task_id"].as_str(),
-        ) else {
-            continue;
-        };
-        let context = format!("acceptance/{scenario_key}/{verification_context}");
-        if manifest["check_context"].as_str() != Some(context.as_str())
-            || verification_context == crate::spec_traceability::SERVER_VERIFIED_CONTEXT
-        {
-            continue;
-        }
-        let failed = status == "failed" && agentgw::validation_task_failed(&diagnostics, task_id);
-        if (failed || status == "succeeded") && seen.insert(context) && failed {
-            failures.push(ScenarioFailure {
-                execution_id,
-                requirement_id: requirement_id.to_owned(),
-                scenario_key: scenario_key.to_owned(),
-                verification_context: verification_context.to_owned(),
-                task_id: task_id.to_owned(),
-            });
-        }
-    }
-    Ok(failures)
-}
+pub(crate) use agentgw::review_evidence::{ScenarioFailure, scenario_failures};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Expected {

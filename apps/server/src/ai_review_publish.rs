@@ -354,8 +354,10 @@ async fn publish_inline_comments(
             )
             .await?;
         sqlx::query(
-            "INSERT INTO ai_review_finding (comment_id, review_run_id, fingerprint, category, severity, requirement_id)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (comment_id) DO NOTHING",
+            "INSERT INTO ai_review_finding (comment_id, review_run_id, fingerprint, category, severity, requirement_id, normalized_title)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (comment_id) DO UPDATE SET normalized_title = EXCLUDED.normalized_title
+             WHERE ai_review_finding.normalized_title IS NULL",
         )
         .bind(comment_id)
         .bind(run.id)
@@ -363,6 +365,7 @@ async fn publish_inline_comments(
         .bind(finding.category.as_str())
         .bind(finding.severity.as_str())
         .bind(finding.requirement_id.as_deref())
+        .bind(normalize_title(finding.identity_title()))
         .execute(deps.pool)
         .await
         .map_err(|error| Error::Other(format!("failed to store the AI review finding: {error}")))?;

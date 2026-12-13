@@ -45,8 +45,9 @@ impl AgentGateway {
         };
         let git_error = |error: common::Error| McpError::invalid_request(error.to_string(), None);
         let mut tx = metadata::ref_lock::acquire(&self.db_pool, repo.as_uuid()).await.map_err(db_error)?;
-        let snapshot: Option<(String, String)> = sqlx::query_as(
-            "SELECT review.head_sha, review.base_sha
+        let snapshot: Option<(String, String, bool, Option<Uuid>, Option<String>)> = sqlx::query_as(
+            "SELECT review.head_sha, review.base_sha, finding.confirmed_at IS NOT NULL,
+                    attempt.evidence_execution_id, finding.requirement_id
              FROM ai_review_fix_attempt attempt
              JOIN agent_run worker ON worker.id = attempt.agent_run_id
              JOIN personal_access_token grant_token ON grant_token.id = worker.grant_id
@@ -61,7 +62,7 @@ impl AgentGateway {
                AND (grant_token.expires_at IS NULL OR grant_token.expires_at > clock_timestamp())
                AND mr.id = $4 AND mr.target_repo_id = $2 AND mr.source_repo_id = $2
                AND mr.source_branch = $5 AND mr.target_branch = $6 AND mr.status = 'open' AND NOT mr.is_draft
-               AND attempt.applied_commit IS NULL AND finding.confirmed_at IS NOT NULL
+               AND attempt.applied_commit IS NULL
                AND comment.category = 'issue' AND comment.review_state = 'open'
                AND review.state = 'published' AND NOT review.dry_run
                AND generation.marker_present AND generation.generation = review.generation
@@ -82,9 +83,19 @@ impl AgentGateway {
         .bind(run_id).bind(repo.as_uuid()).bind(grant_id).bind(mr.id)
         .bind(&mr.source_branch).bind(&mr.target_branch)
         .fetch_optional(&mut *tx).await.map_err(db_error)?;
-        let Some((head_sha, base_sha)) = snapshot else {
+        let Some((head_sha, base_sha, confirmed, evidence_id, requirement)) = snapshot else {
             return Err(McpError::invalid_request("the review fix is no longer authorized for this merge request", None));
         };
+        if !confirmed {
+            let matches = crate::review_evidence::scenario_failures(&mut *tx, repo, &head_sha)
+                .await.map_err(git_error)?.iter().any(|failure| {
+                    evidence_id == Some(failure.execution_id)
+                        && requirement.as_deref() == Some(failure.requirement_id.as_str())
+                });
+            if !matches {
+                return Err(McpError::invalid_request("the fix no longer has current confirmation or scenario evidence", None));
+            }
+        }
         let default_branch = self.git_backend.resolve_head(repo).await.map_err(git_error)?;
         if default_branch.as_deref() == Some(mr.source_branch.as_str()) || default_branch.is_none() {
             return Err(McpError::invalid_request("the fix requires a non-default source branch", None));
