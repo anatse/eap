@@ -576,7 +576,22 @@ async fn evidence_binding_updates(
         let Some(task_id) = task.spec_change_task_id else { continue };
         let Some((_, text)) = rows.iter().find(|(id, _)| *id == task_id) else { continue };
         let Some(line) = parsed.iter().find(|line| line.text == *text) else { continue };
-        let binding = spec::bind_task_evidence(&line.fields, &delta, &accepted, task_graph.as_deref());
+        let mut binding = spec::bind_task_evidence(&line.fields, &delta, &accepted, task_graph.as_deref());
+        if let Some(reason) = &unproven {
+            binding.unresolved.push(spec::UnresolvedScenario {
+                requirement_id: None,
+                scenario_name: None,
+                reason: format!("{reason}; the approved task plan's bindings are not current"),
+                blocking: true,
+            });
+        }
+        if !binding.is_empty() {
+            binding.sources = Some(spec::EvidenceSources {
+                task_plan_sha: pin_oid.to_string(),
+                evidence_source_sha: evidence_oid.to_string(),
+                advanced: advanced.clone(),
+            });
+        }
         updates.push(metadata::EvidenceBindingUpdate {
             spec_change_task_id: task_id,
             blocking: binding.blocking_reason().is_some(),
