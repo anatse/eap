@@ -454,6 +454,7 @@ pub(crate) async fn drain_one(
         .collect();
     let (findings, _rejected) = validate_and_reject(&reviewers, &diff, snapshot.language);
     let publish_deps = AiReviewPublishDeps {
+        pool: deps.pool,
         runs: deps.runs,
         merge_requests: deps.merge_requests,
         git_backend: deps.git_backend,
@@ -854,6 +855,7 @@ async fn drain_managed_process(
         return Ok(AiReviewDrainOutcome::DryRunComplete { run_id: run.id });
     }
     let publish_deps = AiReviewPublishDeps {
+        pool: deps.pool,
         runs: deps.runs,
         merge_requests: deps.merge_requests,
         git_backend: deps.git_backend,

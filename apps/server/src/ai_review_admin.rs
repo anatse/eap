@@ -1030,6 +1030,89 @@ struct ReviewProcessAttempt {
     cost_micros: Option<i64>,
 }
 
+pub async fn confirm_ai_review_finding(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((repo, mr_id, comment_id)): Path<(Uuid, Uuid, Uuid)>,
+) -> Response {
+    let repo = RepoId::new(repo);
+    let claims = match authorize(&state, &headers, repo, Action::Write).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if claims.token_kind != auth::pat::TokenKind::Human {
+        return error_response(Error::Forbidden("only a human can confirm a review finding".into()));
+    }
+    match record_ai_review_confirmation(&state, repo, mr_id, comment_id, &claims.subject).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+pub(crate) async fn record_ai_review_confirmation(
+    state: &AppState,
+    repo: RepoId,
+    mr_id: Uuid,
+    comment_id: Uuid,
+    subject: &str,
+) -> Result<(), Error> {
+    fn db_error(error: sqlx::Error) -> Error {
+        Error::Other(format!("failed to record AI review confirmation: {error}"))
+    }
+
+    let mr = state.merge_requests.get(mr_id).await?;
+    if mr.target_repo_id != repo {
+        return Err(Error::NotFound(format!("merge request {mr_id}")));
+    }
+    let mut tx = metadata::ref_lock::acquire_many(
+        &state.db_pool, &[repo.as_uuid(), mr.source_repo_id.as_uuid()],
+    ).await.map_err(db_error)?;
+    let current: Option<(String, String, String, String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT review.head_sha, review.base_sha, mr.source_branch, mr.target_branch, mr.title, review.process_id
+         FROM ai_review_finding finding
+         JOIN ai_review_run review ON review.id = finding.review_run_id
+         JOIN merge_request mr ON mr.id = review.mr_id
+         JOIN ai_review_generation generation ON generation.repo_id = review.repo_id AND generation.mr_id = mr.id
+         JOIN commit_comment comment ON comment.id = finding.comment_id
+         WHERE finding.comment_id = $1 AND review.repo_id = $2 AND mr.id = $3
+           AND mr.target_repo_id = $2 AND mr.source_repo_id = $4 AND comment.mr_id = $3
+           AND mr.status = 'open' AND NOT mr.is_draft
+           AND comment.review_state = 'open' AND comment.category = 'issue'
+           AND review.state = 'published' AND NOT review.dry_run
+           AND generation.marker_present AND generation.generation = review.generation
+           AND (review.process_id IS NULL OR review.selected_tag = ANY(mr.tags))
+           AND review.id = (
+               SELECT latest.id FROM ai_review_run latest
+               WHERE latest.repo_id = $2 AND latest.mr_id = $3 AND NOT latest.dry_run
+               ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
+           )
+         FOR SHARE OF review, mr, generation, comment
+         FOR UPDATE OF finding",
+    )
+    .bind(comment_id).bind(repo.as_uuid()).bind(mr_id).bind(mr.source_repo_id.as_uuid())
+    .fetch_optional(&mut *tx).await.map_err(db_error)?;
+    let Some((head_sha, base_sha, source_branch, target_branch, title, process)) = current else {
+        return Err(Error::Conflict("the finding is not open in the current published review".into()));
+    };
+    if process.is_none() && !crate::ai_review_trigger::title_carries_marker(&title) {
+        return Err(Error::Conflict("the merge request no longer carries the AI Review marker".into()));
+    }
+    let head = resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &source_branch).await?;
+    let target = resolve_branch_tip(state.git_backend.as_ref(), repo, &target_branch).await?;
+    let base = state.git_backend.merge_base(repo, target, head.clone(), None).await?;
+    if head.as_str() != head_sha || base.as_str() != base_sha {
+        return Err(Error::Conflict("the review head or merge base has changed".into()));
+    }
+    sqlx::query(
+        "UPDATE ai_review_finding SET confirmed_by = $2, confirmed_at = now()
+         WHERE comment_id = $1 AND confirmed_at IS NULL",
+    )
+    .bind(comment_id).bind(subject)
+    .execute(&mut *tx).await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(())
+}
+
 pub async fn get_mr_ai_review_process(
     State(state): State<AppState>,
     headers: HeaderMap,

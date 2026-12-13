@@ -27,6 +27,7 @@ const PUBLISHED_SEVERITIES: [FindingSeverity; 2] =
     [FindingSeverity::Major, FindingSeverity::Critical];
 
 pub(crate) struct AiReviewPublishDeps<'a> {
+    pub pool: &'a sqlx::PgPool,
     pub runs: &'a dyn AiReviewRuleRepository,
     pub merge_requests: &'a dyn MergeRequestRepository,
     pub git_backend: &'a dyn GitBackend,
@@ -300,11 +301,12 @@ async fn publish_inline_comments(
             normalize_title(finding.identity_title())
         );
         let comment_id = deterministic_uuid(Uuid::NAMESPACE_OID, key.as_bytes());
+        let fingerprint = fingerprint_token(&finding.file, finding.category, finding.identity_title());
         let marker = format!(
             "<!-- ai-review-inline:g{}:{}:{} -->",
             run.generation,
             comment_id,
-            fingerprint_token(&finding.file, finding.category, finding.identity_title())
+            fingerprint,
         );
         let body = format!(
             "**{}: {}**\n\n{}\n\nReviewers: {}\n{}",
@@ -351,6 +353,19 @@ async fn publish_inline_comments(
                 None,
             )
             .await?;
+        sqlx::query(
+            "INSERT INTO ai_review_finding (comment_id, review_run_id, fingerprint, category, severity, requirement_id)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (comment_id) DO NOTHING",
+        )
+        .bind(comment_id)
+        .bind(run.id)
+        .bind(fingerprint)
+        .bind(finding.category.as_str())
+        .bind(finding.severity.as_str())
+        .bind(finding.requirement_id.as_deref())
+        .execute(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to store the AI review finding: {error}")))?;
     }
 
     let comments = deps.comments.list_comments_for_mr(run.mr_id).await?;
@@ -752,6 +767,7 @@ mod tests {
             let summaries = PostgresAiReviewSummaryRepository::new(self.pool.clone());
             let follow_ups = PostgresAiReviewFollowUpRepository::new(self.pool.clone());
             let deps = AiReviewPublishDeps {
+                pool: &self.pool,
                 runs: &runs,
                 merge_requests: self.state.merge_requests.as_ref(),
                 git_backend: self.state.git_backend.as_ref(),
@@ -893,6 +909,41 @@ mod tests {
                 .state,
             AiReviewRunState::Published
         );
+    }
+
+    #[tokio::test]
+    async fn confirmation_is_bound_to_a_published_finding_and_its_current_git_snapshot() {
+        use crate::ai_review_admin::record_ai_review_confirmation;
+
+        let fixture = fixture("AI Review").await;
+        PostgresAiReviewRuleRepository::new(fixture.pool.clone())
+            .observe_title(fixture.repo, fixture.mr, true).await.unwrap();
+        let run = fixture.run(1).await;
+        let mut issue = finding(FindingSeverity::Critical, "A real problem", Some(5));
+        issue.requirement_id = Some("REQ-CR-030".into());
+        let summary = published_summary(fixture.publish(&run, &[issue]).await).unwrap();
+        let inline = fixture.comments().await.into_iter().find(|comment| comment.line.is_some()).unwrap();
+        assert!(matches!(
+            record_ai_review_confirmation(&fixture.state, fixture.repo, fixture.mr, summary.comment_id, "alice").await,
+            Err(Error::Conflict(_))
+        ));
+        for subject in ["alice", "bob"] {
+            record_ai_review_confirmation(&fixture.state, fixture.repo, fixture.mr, inline.id, subject)
+                .await.unwrap();
+        }
+        let confirmation: (Uuid, String, String, String, String) = sqlx::query_as(
+            "SELECT review_run_id, confirmed_by, category, severity, requirement_id
+             FROM ai_review_finding WHERE comment_id = $1",
+        ).bind(inline.id).fetch_one(&fixture.pool).await.unwrap();
+        assert_eq!(confirmation, (run.id, "alice".into(), "correctness".into(), "critical".into(), "REQ-CR-030".into()));
+
+        fixture.state.git_backend.update_ref(
+            fixture.repo, "refs/heads/main", Oid::new(fixture.base.clone()).unwrap(), Oid::new(fixture.head.clone()).unwrap(),
+        ).await.unwrap();
+        assert!(matches!(
+            record_ai_review_confirmation(&fixture.state, fixture.repo, fixture.mr, inline.id, "alice").await,
+            Err(Error::Conflict(reason)) if reason == "the review head or merge base has changed"
+        ));
     }
 
     #[tokio::test]
