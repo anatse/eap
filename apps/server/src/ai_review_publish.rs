@@ -624,6 +624,7 @@ mod tests {
             line: Some(12),
             title: "Handle error".to_owned(),
             identity_title: None,
+            requirement_id: None,
             reason: "reason".to_owned(),
             provenance: vec![1],
         };
@@ -818,6 +819,7 @@ mod tests {
             line,
             title: title.to_owned(),
             identity_title: None,
+            requirement_id: None,
             reason: "why".to_owned(),
             provenance: vec![1],
         }

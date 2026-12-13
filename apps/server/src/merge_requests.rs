@@ -1198,13 +1198,28 @@ pub(crate) async fn evaluate_merge_gate_for(
     } else {
         None
     };
-    let gate_checks = ai_review_check::for_merge_gate(
+    let mut gate_checks = ai_review_check::for_merge_gate(
         &checks,
         mr.id,
         &mr.tags,
         expected,
         required_check_contexts,
     );
+    if let Some(review) = gate_checks.iter_mut().find(|check| {
+        check.context == ai_review_check::REQUIRED_CONTEXT
+            && check.status == CheckStatus::Completed
+            && matches!(check.details["outcome"].as_str(), Some("completed" | "passed" | "findings"))
+    }) {
+        let failures = ai_review_check::scenario_failures(
+            &state.db_pool, mr.source_repo_id, source_tip_for_gate.as_str(),
+        ).await?;
+        review.conclusion = Some(if failures.is_empty() {
+            metadata::CheckConclusion::Success
+        } else {
+            metadata::CheckConclusion::Failure
+        });
+        review.details["blocking_evidence"] = serde_json::json!(failures);
+    }
     let now = Utc::now();
     let check_state =
         merge_gate::aggregate_required_check_state(&gate_checks, required_check_contexts, now);

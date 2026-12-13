@@ -1189,13 +1189,20 @@ async fn complete_review_check(
         .branch_protection
         .list_effective_rules(run.repo_id)
         .await?;
+    let required = crate::ai_review_check::is_required(&mr.target_branch, &rules);
+    let scenario_failures = if required {
+        crate::ai_review_check::scenario_failures(deps.pool, run.repo_id, &run.head_sha).await?
+    } else {
+        Vec::new()
+    };
     complete_check(
         deps.check_runs,
         Identity::from(run),
         mr,
         trigger_mode,
         Completion {
-            required: crate::ai_review_check::is_required(&mr.target_branch, &rules),
+            required,
+            scenario_failures: &scenario_failures,
             findings,
             outcome,
             reason,

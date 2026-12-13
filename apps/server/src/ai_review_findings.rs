@@ -102,6 +102,8 @@ pub struct RawFinding {
     #[serde(default)]
     pub identity_title: Option<String>,
     #[serde(default)]
+    pub requirement_id: Option<String>,
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -116,6 +118,8 @@ pub struct ValidatedFinding {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requirement_id: Option<String>,
     pub reason: String,
     /// Reviewer `position`s, ascending and unique.
     pub provenance: Vec<i16>,
@@ -210,7 +214,11 @@ fn validate_one(position: i16, raw: RawFinding, diff: &TreeDiff, language: metad
     if language == metadata::AiReviewLanguage::Ru && identity_title.is_none() {
         return Err("a localized finding requires its canonical English identity_title".into());
     }
-    Ok(ValidatedFinding { category, severity, file, line, title, identity_title, reason: raw.reason.trim().to_owned(), provenance: vec![position] })
+    let requirement_id = raw.requirement_id.filter(|id| spec::requirement_ids_in(id).contains(id));
+    Ok(ValidatedFinding {
+        category, severity, file, line, title, identity_title, requirement_id,
+        reason: raw.reason.trim().to_owned(), provenance: vec![position],
+    })
 }
 
 fn line_in_diff(change: &git::FileChange, line: u32) -> bool {
@@ -230,6 +238,9 @@ fn merge(validated: &mut Vec<ValidatedFinding>, finding: ValidatedFinding) {
     if let Some(existing) = validated.iter_mut().find(|existing| fingerprint(existing) == key) {
         existing.severity = existing.severity.max(finding.severity);
         existing.line = existing.line.or(finding.line);
+        if existing.requirement_id.is_none() {
+            existing.requirement_id = finding.requirement_id;
+        }
         if existing.reason.is_empty() {
             existing.reason = finding.reason;
         }
