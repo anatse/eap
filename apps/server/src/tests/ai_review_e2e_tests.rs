@@ -345,7 +345,7 @@ async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call
     let fixture = fixture(10_000_000).await;
     let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
     let generation = rules.observe_title(fixture.repo, fixture.mr, true).await.unwrap().generation;
-    fixture.enqueue(generation, &fixture.head).await;
+    let run_id = fixture.enqueue(generation, &fixture.head).await;
     assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Published { .. }));
 
     let task = PostgresAgentTaskRepository::new(fixture.pool.clone())
@@ -366,8 +366,10 @@ async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call
         .bind(fixture.repo.as_uuid()).bind(fixture.mr).execute(&fixture.pool).await.unwrap();
     sqlx::query("UPDATE ai_review_summary SET created_at = now() - interval '2 days' WHERE repo_id = $1 AND mr_id = $2")
         .bind(fixture.repo.as_uuid()).bind(fixture.mr).execute(&fixture.pool).await.unwrap();
-    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call'")
-        .fetch_one(&fixture.pool).await.unwrap();
+    let audit_sql = "SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call' AND payload->>'run_id' = $1";
+    let audit_before: i64 = sqlx::query_scalar(audit_sql)
+        .bind(run_id.to_string()).fetch_one(&fixture.pool).await.unwrap();
+    assert!(audit_before > 0);
     let comment_id: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_summary WHERE repo_id = $1 AND mr_id = $2")
         .bind(fixture.repo.as_uuid()).bind(fixture.mr).fetch_one(&fixture.pool).await.unwrap();
 
@@ -385,8 +387,8 @@ async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call
         .bind(comment_id).fetch_one(&fixture.pool).await.unwrap();
     assert_eq!(summary_body, "[AI review content expired]");
     assert_eq!(comment, ("[AI review content expired]".to_owned(), comment_id));
-    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call'")
-        .fetch_one(&fixture.pool).await.unwrap();
+    let audit_after: i64 = sqlx::query_scalar(audit_sql)
+        .bind(run_id.to_string()).fetch_one(&fixture.pool).await.unwrap();
     assert_eq!(audit_after, audit_before, "model-call audit remains intact");
 }
 
