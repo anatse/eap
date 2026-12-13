@@ -4076,9 +4076,9 @@ mod managed_retry_tests {
 
     /// Belt and braces: even when a task is cancelled by a route that does not end its intent, the lease is not given for it.
     #[tokio::test]
-    async fn an_intent_of_a_cancelled_or_done_task_is_never_leased() {
+    async fn an_intent_of_a_cancelled_done_or_blocked_task_is_never_leased() {
         let pool = test_support::ephemeral_db_pool().await;
-        for status in ["cancelled", "done"] {
+        for status in ["cancelled", "done", "blocked"] {
             let queue = queue(&pool, 5, &[(AgentTaskPriority::Normal, Some(3600))]).await;
             sqlx::query("UPDATE agent_task SET status = $2 WHERE id = $1").bind(queue.tasks[0]).bind(status).execute(&pool).await.unwrap();
             sqlx::query("UPDATE managed_job_intent SET start_not_before = NULL WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
