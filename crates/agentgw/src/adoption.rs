@@ -546,18 +546,25 @@ async fn evidence_binding_updates(
     source_repo_id: &RepoId,
     slug: &str,
     pinned: Option<&str>,
+    revision: &BindingRevision,
     tasks: &[metadata::AgentTask],
 ) -> Vec<metadata::EvidenceBindingUpdate> {
     let Some(pin_oid) = pinned.and_then(|commit| Oid::new(commit.to_owned()).ok()) else { return Vec::new() };
-    let read = |path: String| {
-        let oid = pin_oid.clone();
-        async move { source.git_backend.read_blob_at_path(*source_repo_id, oid, &path).await.ok().flatten() }
+    // The approved task plan stays the fence; the delta and the task graph come from the accepted
+    // amendment when one was proven, and from the plan revision otherwise.
+    let (evidence_oid, advanced, unproven) = match revision {
+        BindingRevision::Plan => (pin_oid.clone(), None, None),
+        BindingRevision::Accepted(row) => (row.oid.clone(), row.advanced.clone(), None),
+        BindingRevision::Unproven(reason) => (pin_oid.clone(), None, Some(reason.clone())),
     };
-    let Some(tasks_md) = read(format!("openspec/changes/{slug}/tasks.md")).await else { return Vec::new() };
+    let read_at = |oid: Oid, path: String| async move {
+        source.git_backend.read_blob_at_path(*source_repo_id, oid, &path).await.ok().flatten()
+    };
+    let Some(tasks_md) = read_at(pin_oid.clone(), format!("openspec/changes/{slug}/tasks.md")).await else { return Vec::new() };
     let Ok(parsed) = spec::parse_tasks(&String::from_utf8_lossy(&tasks_md)) else { return Vec::new() };
-    let delta = read_capabilities(source, source_repo_id, &pin_oid, &format!("openspec/changes/{slug}/specs")).await;
-    let accepted = read_capabilities(source, source_repo_id, &pin_oid, "openspec/specs").await;
-    let task_graph = read(".platform/tasks.yaml".to_owned()).await;
+    let delta = read_capabilities(source, source_repo_id, &evidence_oid, &format!("openspec/changes/{slug}/specs")).await;
+    let accepted = read_capabilities(source, source_repo_id, &evidence_oid, "openspec/specs").await;
+    let task_graph = read_at(evidence_oid.clone(), ".platform/tasks.yaml".to_owned()).await;
 
     let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, text FROM spec_change_task WHERE spec_change_id = $1")
         .bind(spec_change_id)
