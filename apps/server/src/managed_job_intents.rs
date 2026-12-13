@@ -4081,7 +4081,8 @@ mod managed_retry_tests {
         let pool = test_support::ephemeral_db_pool().await;
         for status in ["cancelled", "done", "blocked"] {
             let queue = queue(&pool, 5, &[(AgentTaskPriority::Normal, Some(3600))]).await;
-            sqlx::query("UPDATE agent_task SET status = $2 WHERE id = $1").bind(queue.tasks[0]).bind(status).execute(&pool).await.unwrap();
+            // A blocked row carries its reason: the schema refuses status='blocked' without one.
+            sqlx::query("UPDATE agent_task SET status = $2, blocked_reason = CASE WHEN $2 = 'blocked' THEN 'decomposition' ELSE NULL END WHERE id = $1").bind(queue.tasks[0]).bind(status).execute(&pool).await.unwrap();
             sqlx::query("UPDATE managed_job_intent SET start_not_before = NULL WHERE id = $1").bind(queue.ids[0]).execute(&pool).await.unwrap();
 
             assert!(queue.sweep_and_leased().await.is_empty(), "a task that is {status} gets no lease");
