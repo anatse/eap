@@ -438,6 +438,18 @@ pub trait GitBackend: Send + Sync {
     /// half's first real caller).
     async fn update_ref(&self, id: RepoId, name: &str, old: Oid, new: Oid) -> Result<()>;
 
+    /// Update an existing source branch while verifying a distinct target
+    /// branch tip in the same repository and ref transaction.
+    async fn update_ref_with_target_guard(
+        &self,
+        id: RepoId,
+        source: &str,
+        expected_source: &Oid,
+        new_source: &Oid,
+        target: &str,
+        expected_target: &Oid,
+    ) -> Result<()>;
+
     /// Not yet implemented — real protocol-v2 negotiation, tracked under
     /// §6's gitoxide-transport migration. Phase 0's actual transport
     /// bypasses this entirely (see [`smart_http`]).

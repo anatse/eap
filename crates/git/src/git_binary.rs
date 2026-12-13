@@ -1239,6 +1239,60 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
         Ok(())
     }
 
+    async fn update_ref_with_target_guard(
+        &self,
+        id: RepoId,
+        source: &str,
+        expected_source: &Oid,
+        new_source: &Oid,
+        target: &str,
+        expected_target: &Oid,
+    ) -> Result<()> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        if source == target {
+            return Err(Error::InvalidInput("source and target branches must be distinct".into()));
+        }
+        for name in [source, target] {
+            let _: gix::refs::FullName = name
+                .try_into()
+                .map_err(|e| Error::InvalidInput(format!("invalid branch ref {name:?}: {e}")))?;
+            if !name.starts_with("refs/heads/") {
+                return Err(Error::InvalidInput(format!("expected a branch ref, got {name:?}")));
+            }
+        }
+        if [expected_source, new_source, expected_target]
+            .iter()
+            .any(|oid| oid.as_str().bytes().all(|byte| byte == b'0'))
+        {
+            return Err(Error::InvalidInput("guarded branch update requires existing commit IDs".into()));
+        }
+
+        let mut child = tokio::process::Command::new(&self.git_binary)
+            .current_dir(self.storage.repo_dir(id))
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or_else(|| Error::Other("git update-ref stdin unavailable".into()))?;
+        // Verify the resolved target, but never redirect the source write
+        // through a symbolic ref to a different branch.
+        let transaction = format!(
+            "start\nverify {target} {expected_target}\noption no-deref\nupdate {source} {new_source} {expected_source}\nprepare\ncommit\n"
+        );
+        stdin.write_all(transaction.as_bytes()).await?;
+        drop(stdin);
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            return Err(Error::Other(format!("guarded branch update failed: {}", String::from_utf8_lossy(&output.stderr).trim())));
+        }
+        self.storage.synchronize(id).await?;
+        Ok(())
+    }
+
     async fn upload_pack(&self, _id: RepoId, _wants: &[Oid], _haves: &[Oid]) -> Result<PackStream> {
         Err(Error::NotImplemented(
             "GitBackend::upload_pack — real protocol-v2 negotiation, tracked under §6's gitoxide-transport migration; Phase 0's transport bypasses this via smart_http::serve_smart_http",
@@ -2288,6 +2342,44 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to spawn git {args:?}: {e}"));
         assert!(output.status.success(), "git {args:?} in {} failed: {}", cwd.display(), String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn guarded_branch_update_rejects_stale_source_or_target() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = LocalFilesystemRepositoryStorage::new(root.path());
+        let backend = GitBinaryBackend::new(LocalFilesystemRepositoryStorage::new(root.path()));
+        let id = repo_id();
+        backend.create_repo(id).await.unwrap();
+        let dir = storage.repo_dir(id);
+        let tree = EMPTY_TREE_OID;
+        let base = git_stdout(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit-tree", tree, "-m", "base"], &dir).await;
+        let head = git_stdout(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit-tree", tree, "-p", &base, "-m", "head"], &dir).await;
+        let fix = git_stdout(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit-tree", tree, "-p", &head, "-m", "fix"], &dir).await;
+        let source = "refs/heads/source";
+        let target = "refs/heads/target";
+        run_git(&["update-ref", source, &head], &dir).await;
+        run_git(&["update-ref", target, &base], &dir).await;
+        assert_eq!(git_stdout(&["merge-base", source, target], &dir).await, base);
+        run_git(&["update-ref", target, &head, &base], &dir).await;
+        assert_eq!(git_stdout(&["merge-base", source, target], &dir).await, head);
+
+        let base = Oid::new(base).unwrap();
+        let head = Oid::new(head).unwrap();
+        let fix = Oid::new(fix).unwrap();
+        assert!(backend.update_ref_with_target_guard(id, source, &head, &fix, target, &base).await.is_err());
+        assert!(backend.update_ref_with_target_guard(id, source, &base, &fix, target, &head).await.is_err());
+        assert_eq!(git_stdout(&["rev-parse", source], &dir).await, head.as_str());
+
+        backend.update_ref_with_target_guard(id, source, &head, &fix, target, &head).await.unwrap();
+        assert_eq!(git_stdout(&["rev-parse", source], &dir).await, fix.as_str());
+        assert_eq!(git_stdout(&["rev-parse", target], &dir).await, head.as_str());
+
+        let alias = "refs/heads/alias";
+        run_git(&["symbolic-ref", alias, target], &dir).await;
+        backend.update_ref_with_target_guard(id, alias, &head, &fix, source, &fix).await.unwrap();
+        assert_eq!(git_stdout(&["rev-parse", alias], &dir).await, fix.as_str());
+        assert_eq!(git_stdout(&["rev-parse", target], &dir).await, head.as_str());
     }
 
     async fn serve_git_http_connection(
