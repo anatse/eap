@@ -223,9 +223,10 @@ fn lease_sql(job_created_rule: &str, pick: &str) -> String {
                -- REQ-STS-001: not before the task's start time.
                AND (intent.state <> 'pending' OR intent.start_not_before IS NULL OR intent.start_not_before <= now())
                -- REQ-STS-004: what holds a task back holds its intent back after its time has come and its slot is free: a task
-               -- that is done or cancelled, and an execution that is pausing, paused or cancelling (workbench D7).
+               -- that is done, cancelled or blocked (SDEL REQ-SDEL-009: a legacy blocked row stays unexecutable), and an
+               -- execution that is pausing, paused or cancelling (workbench D7).
                AND (intent.state NOT IN ('pending', 'waiting_budget') OR (
-                        task.status NOT IN ('cancelled', 'done')
+                        task.status NOT IN ('cancelled', 'done', 'blocked')
                         AND NOT EXISTS (SELECT 1 FROM product_process_execution execution
                                          WHERE execution.id = task.product_process_execution_id AND execution.status <> 'active')))
          ),
