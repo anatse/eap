@@ -5906,6 +5906,34 @@ mod tests {
         assert!(archived.archived_at.is_some(), "the archival fact is projected too");
     }
 
+    /// REQ-SDEL-002: the accepted text a MODIFIED delta is compared with is the requirement exactly
+    /// as the platform holds it -- its body plus its scenarios, in the same rendering a delta's own
+    /// text uses. An id the System holds no projection for has no text to compare with.
+    #[tokio::test]
+    async fn the_accepted_text_of_a_requirement_is_its_body_and_scenarios() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capability = Capability {
+            id: "correction".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![Requirement {
+                id: stable("REQ-COR-001"),
+                name: "Old rule".to_string(),
+                text: "It MUST stay.".to_string(),
+                scenarios: vec![Scenario { name: "Old scenario".to_string(), text: "- **WHEN** a\n- **THEN** b".to_string(), id: String::new() }],
+            }],
+            findings: vec![],
+        };
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha", &[capability]).await.unwrap();
+
+        let ids = vec!["REQ-COR-001".to_string(), "REQ-COR-404".to_string()];
+        let texts = store.accepted_requirement_texts(system_id, &ids).await.unwrap();
+        assert_eq!(texts.len(), 1, "only an id the System actually holds has accepted text: {texts:?}");
+        assert_eq!(texts["REQ-COR-001"], "It MUST stay.\n\n#### Scenario: Old scenario\n- **WHEN** a\n- **THEN** b");
+        assert!(store.accepted_requirement_texts(system_id, &[]).await.unwrap().is_empty(), "an empty request asks the database nothing");
+    }
+
     #[tokio::test]
     async fn an_unchanged_change_keeps_the_commit_its_content_came_from_across_reimports() {
         let pool = test_support::ephemeral_db_pool().await;
