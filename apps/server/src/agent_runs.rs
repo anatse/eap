@@ -27,6 +27,8 @@ const MAX_LIMIT: i64 = 200;
 
 #[derive(Debug, Serialize)]
 pub struct AgentRunResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) review_fix: Option<crate::ai_review_fix::ReviewFixCheckout>,
     pub id: Uuid,
     pub repo_id: Uuid,
     pub system_id: Option<Uuid>,
@@ -191,6 +193,7 @@ impl From<AgentRun> for AgentRunResponse {
             policy_decision_id: None,
             risk_class: None,
             grant_token: None,
+            review_fix: None,
             diagnostics: None,
             waiting_external_operation: None,
         }
@@ -226,7 +229,9 @@ async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunR
     } else {
         None
     };
+    let review_fix = crate::ai_review_fix::checkout_for_run(&state.db_pool, run.id).await?;
     let mut response = AgentRunResponse::from(run);
+    response.review_fix = review_fix;
     if let Some((id, risk_class)) = policy {
         response.policy_decision_id = Some(id);
         response.risk_class = Some(risk_class);

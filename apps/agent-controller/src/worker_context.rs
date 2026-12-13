@@ -700,6 +700,7 @@ mod tests {
             repository_url: String::new(),
             base_ref: "master".into(),
             publish_base_ref: "master".into(),
+            review_fix: None,
             workspace: PathBuf::from("/nonexistent/context-never-touches-the-disk"),
             model_url: "http://127.0.0.1:1".into(),
             model_id: "m".into(),

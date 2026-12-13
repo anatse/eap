@@ -63,7 +63,7 @@ async fn a_gateway_run_never_gets_a_provider_key_in_its_secret_or_job() {
         let spec = test_job_spec();
         let create = || kubernetes.create_managed_with_env(ManagedCreateRequest {
             spec: &spec, deployment: &deployment, repo_id: "repo", run_id: "run", task_id: "task", repository_change_id: "change",
-            grant_token: Some("RUN-GRANT"), task_prompt: Some("task"), resolved_skillsets: None, worker_platform_base_url: "http://platform",
+            grant_token: Some("RUN-GRANT"), task_prompt: Some("task"), review_fix_expected: false, resolved_skillsets: None, worker_platform_base_url: "http://platform",
             role: agent_controller_core::ProfileRole::Coding, max_model_rounds: 4, max_tool_calls: 4, process: None,
             advisor: Some(advisor.clone()), platform: &client,
         }, &env);
@@ -99,6 +99,21 @@ async fn a_gateway_run_never_gets_a_provider_key_in_its_secret_or_job() {
         create().await.unwrap();
         assert_eq!(secret()["stringData"], serde_json::json!({"token": "RUN-GRANT"}));
     }
+}
+
+#[tokio::test]
+async fn a_review_fix_job_gets_its_bound_checkout_even_without_gateway_routing() {
+    let (platform, _) = recording_platform(vec![(
+        "GET /repos/repo/agent-runs/run", "200 OK",
+        r#"{"status":"created","review_fix":{"merge_request_id":"mr","source_branch":"feature","head_sha":"abc123"}}"#,
+    )]).await;
+    let client = PlatformTaskClient::new(&platform, "CONTROLLER-TOKEN").unwrap();
+    let mut config = test_worker_config();
+    config.gateway_url = None;
+    config.review_fix_expected = true;
+    assert!(!client.configure_worker_gateway(&mut config, "repo", "run", "run-secret").await.unwrap());
+    assert_eq!(config.base_ref, "feature");
+    assert_eq!(config.review_fix.unwrap().head_sha, "abc123");
 }
 
 /// REQ-MGW-008: a cold continuation of a run starts a new Job; it carries the mode pinned on the run, so the run does not change who

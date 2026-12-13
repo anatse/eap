@@ -5,6 +5,25 @@ use uuid::Uuid;
 
 const MAX_ATTEMPTS_PER_FINDING: i64 = 2;
 
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub(crate) struct ReviewFixCheckout {
+    merge_request_id: Uuid,
+    source_branch: String,
+    head_sha: String,
+}
+
+pub(crate) async fn checkout_for_run(pool: &sqlx::PgPool, run_id: Uuid) -> Result<Option<ReviewFixCheckout>, Error> {
+    sqlx::query_as(
+        "SELECT mr.id AS merge_request_id, mr.source_branch, review.head_sha
+         FROM ai_review_fix_attempt attempt
+         JOIN ai_review_finding finding ON finding.comment_id = attempt.finding_comment_id
+         JOIN ai_review_run review ON review.id = finding.review_run_id
+         JOIN merge_request mr ON mr.id = review.mr_id
+         WHERE attempt.agent_run_id = $1",
+    ).bind(run_id).fetch_optional(pool).await
+        .map_err(|error| Error::Other(format!("failed to load the review fix checkout: {error}")))
+}
+
 #[derive(sqlx::FromRow)]
 struct FixCandidate {
     comment_id: Uuid,
@@ -89,7 +108,8 @@ pub(crate) async fn bind_attempt(
     };
     let (attempts, stopped): (i64, bool) = sqlx::query_as(
         "SELECT count(*), COALESCE(bool_or(
-            attempt.applied_commit IS NOT NULL OR worker.status IN ('created', 'running', 'waiting_feedback', 'waiting_human', 'waiting_external')
+            attempt.applied_commit IS NOT NULL OR worker.outcome = 'review_fix_no_progress'
+            OR worker.status IN ('created', 'running', 'waiting_feedback', 'waiting_human', 'waiting_external')
          ), false)
          FROM ai_review_fix_attempt attempt
          JOIN ai_review_finding finding ON finding.comment_id = attempt.finding_comment_id

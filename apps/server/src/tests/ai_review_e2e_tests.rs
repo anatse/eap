@@ -259,6 +259,16 @@ async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_t
     f.state.agent_runs.set_grant_id(run_id, owner, grant.id).await.unwrap();
     let bearer = format!("Bearer {}", grant.token);
     let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
+    let clone_path: String = sqlx::query_scalar(
+        "SELECT org.path::text || '/' || repo.path FROM repository repo JOIN organization org ON org.id = repo.org_id WHERE repo.id = $1",
+    ).bind(f.repo.as_uuid()).fetch_one(&f.pool).await.unwrap();
+    for (service, expected) in [("git-upload-pack", StatusCode::OK), ("git-receive-pack", StatusCode::FORBIDDEN)] {
+        let response = app.clone().oneshot(Request::builder()
+            .uri(format!("/{clone_path}.git/info/refs?service={service}"))
+            .header("authorization", &basic)
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), expected, "{service}");
+    }
     let merge_uri = format!("/repos/{}/merge-requests/{}/merge", f.repo, f.mr);
     let (status, body) = post_json_as(&app, Some(&basic), &merge_uri, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -272,6 +282,10 @@ async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_t
     assert!(unbound.to_string().contains("no longer authorized"), "{unbound}");
     sqlx::query("INSERT INTO ai_review_fix_attempt (agent_run_id, finding_comment_id) VALUES ($1, $2)")
         .bind(run_id).bind(comment).execute(&f.pool).await.unwrap();
+    let checkout = crate::ai_review_fix::checkout_for_run(&f.pool, run_id).await.unwrap().unwrap();
+    assert_eq!(serde_json::to_value(checkout).unwrap(), serde_json::json!({
+        "merge_request_id": f.mr, "source_branch": "feature", "head_sha": f.head,
+    }));
     let denied = apply().await;
     assert!(denied.to_string().contains("no longer authorized"), "{denied}");
     sqlx::query("UPDATE ai_review_rule SET auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")

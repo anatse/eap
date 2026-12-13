@@ -56,6 +56,17 @@ use common::Error;
 /// cleanup that added this note; see `tasks/phase-9-context.md`.
 #[allow(clippy::result_large_err)]
 pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claims, Response> {
+    let claims = authenticate_credentials(state, headers).await?;
+    if claims.agent_scope.tool_allowlist.as_ref().is_some_and(|tools| {
+        tools.iter().any(|tool| tool == "apply_review_fix")
+    }) {
+        return Err(forbidden(Error::Forbidden("review fix grants are scoped to MCP and Git fetch".into())));
+    }
+    Ok(claims)
+}
+
+#[allow(clippy::result_large_err)]
+async fn authenticate_credentials(state: &AppState, headers: &HeaderMap) -> Result<Claims, Response> {
     let Some(header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return Err(unauthorized("missing Authorization header"));
     };
@@ -73,16 +84,10 @@ pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claim
         return Err(unauthorized("unsupported Authorization scheme"));
     };
 
-    let claims = result.map_err(|e| {
+    result.map_err(|e| {
         tracing::warn!(error = %e, "authentication failed");
         unauthorized("invalid credentials")
-    })?;
-    if claims.agent_scope.tool_allowlist.as_ref().is_some_and(|tools| {
-        tools.iter().any(|tool| tool == "apply_review_fix")
-    }) {
-        return Err(forbidden(Error::Forbidden("review fix grants are scoped to MCP".into())));
-    }
-    Ok(claims)
+    })
 }
 
 /// NF-36: `authenticate`'s anonymous-tolerant sibling, for the handful of
@@ -105,6 +110,14 @@ pub async fn authenticate_or_anonymous(state: &AppState, headers: &HeaderMap) ->
         return Ok(None);
     }
     authenticate(state, headers).await.map(Some)
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn authenticate_git_fetch(state: &AppState, headers: &HeaderMap) -> Result<Option<Claims>, Response> {
+    if headers.get(AUTHORIZATION).is_none() {
+        return Ok(None);
+    }
+    authenticate_credentials(state, headers).await.map(Some)
 }
 
 /// A 401 that also carries the `WWW-Authenticate` challenge `git`'s http

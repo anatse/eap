@@ -309,6 +309,7 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             repository_change_id,
             grant_token,
             task_prompt,
+            review_fix_expected,
             resolved_skillsets,
             worker_platform_base_url,
             role,
@@ -318,6 +319,9 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             advisor,
             platform,
         } = request;
+        if review_fix_expected {
+            anyhow::bail!("the Jenkins adapter does not support bound AI review fixes");
+        }
         if task_id.trim().is_empty() {
             anyhow::bail!("managed task id is empty");
         }

@@ -2149,6 +2149,13 @@ pub fn run_scope_for_chain(
             if profile_allows && process_allows && caller_allows {
                 granted.push(APPLY.to_owned());
             }
+            for tool in CODING_WORKER_OWN_TOOLS {
+                if caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == tool))
+                    && !granted.iter().any(|allowed| allowed == tool)
+                {
+                    granted.push((*tool).to_owned());
+                }
+            }
         }
         return scope;
     }
