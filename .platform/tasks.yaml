@@ -74,6 +74,34 @@ tasks:
     contexts: [ci/proposal-declared-scope]
     services: [postgres-vector]
     command: ["sh", "-lc", "cargo test --locked -p server proposals_tests::proposal_scope_ -- --nocapture && cargo test --locked -p server proposals_tests::an_amendment_without_a_scope_ -- --nocapture && cargo test --locked -p server spec_adoption_preview_tests::the_preview_and_the_apply_refuse_a_ -- --nocapture"]
+  - id: sdel-l1-adoption-held-change
+    contexts: [ci/sdel-l1-adoption-held-change]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "metadata", "adoption_holds_the_change_and_a_task_specific_hold_survives_change_release"]
+  - id: sdel-l1-change-hold-blocks-claim
+    contexts: [ci/sdel-l1-change-hold-blocks-claim]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "agent_task_lifecycle", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
+  - id: sdel-l1-task-hold-survives-release
+    contexts: [ci/sdel-l1-task-hold-survives-release]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "metadata", "change_hold_again_does_not_rewrite_task_state_and_a_task_hold_survives"]
+  - id: sdel-l1-held-task-no-run
+    contexts: [ci/sdel-l1-held-task-no-run]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "agent_task_lifecycle", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
+  - id: sdel-l1-cancelled-stay-blocked
+    contexts: [ci/sdel-l1-cancelled-stay-blocked]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "adopt_cancelled_rows_tests"]
+  - id: sdel-l1-old-controller-hold
+    contexts: [ci/sdel-l1-old-controller-hold]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "agent_task_lifecycle", "a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it"]
+  - id: sdel-l1-pending-intent-held
+    contexts: [ci/sdel-l1-pending-intent-held]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "managed_job_intents", "a_change_hold_keeps_undispatched_tasks_and_pending_intents_away_from_the_controller"]
   - id: managed-agent-controller-active-time-build
     type: test
     contexts: [build-task/managed-agent-controller-active-time]

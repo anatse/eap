@@ -85,15 +85,21 @@ task-specific hold. Change hold MUST иметь приоритет. Task release
 повторная adoption MUST сохранять существующие ограничения.
 
 #### Scenario: Задача материализована под hold
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-l1-adoption-held-change; command=cargo test --locked -p metadata adoption_holds_the_change_and_a_task_specific_hold_survives_change_release -->
 - **WHEN** change принят с неполной execution configuration
 - **THEN** adopted task создаётся held и не dispatch-eligible
 - **AND** повторная adoption не создаёт вторую задачу и не снимает hold
 
 #### Scenario: Change hold против task release
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-l1-change-hold-blocks-claim; command=cargo test --locked -p server --test agent_task_lifecycle a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it -->
 - **WHEN** задача release, но change остаётся held
 - **THEN** задача не запускается
 
 #### Scenario: Task hold переживает release change
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-l1-task-hold-survives-release; command=cargo test --locked -p metadata change_hold_again_does_not_rewrite_task_state_and_a_task_hold_survives -->
 - **WHEN** задача имеет task-specific hold, а затем release выполняется для всего change
 - **THEN** задача остаётся held до отдельного task release
 
@@ -111,6 +117,8 @@ controller, повторной adoption и crash recovery. Release всего ch
 зависимости.
 
 #### Scenario: Held task не запускается
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-l1-held-task-no-run; command=cargo test --locked -p server --test agent_task_lifecycle a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it -->
 - **WHEN** adopted task имеет durable hold
 - **THEN** ни один dispatch path не создаёт Run и не делает model call
 
@@ -227,15 +235,21 @@ MUST NOT обходить новые ограничения. Новый adoption
 активироваться до подтверждённой совместимости развёрнутых компонентов.
 
 #### Scenario: Redeploy не запускает blocked
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-l1-cancelled-stay-blocked; command=cargo test --locked -p server --test adopt_cancelled_rows_tests -->
 - **WHEN** после миграции существует blocked или cancelled задача
 - **THEN** она остаётся неисполнимой
 - **AND** новый Run не создаётся
 
 #### Scenario: Старый controller и новый hold
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-l1-old-controller-hold; command=cargo test --locked -p server --test agent_task_lifecycle a_held_task_cannot_be_claimed_or_start_a_run_until_a_person_releases_it -->
 - **WHEN** controller старой версии пытается создать Run для held task
 - **THEN** server отклоняет Run creation, и новый Run не появляется
 
 #### Scenario: Pending intent предыдущей версии
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-l1-pending-intent-held; command=cargo test --locked -p server --test managed_job_intents a_change_hold_keeps_undispatched_tasks_and_pending_intents_away_from_the_controller -->
 - **WHEN** pending intent создан до включения нового release contract
 - **THEN** он не получает lease, пока его change/task held
 
