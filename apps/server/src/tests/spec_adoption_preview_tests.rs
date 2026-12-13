@@ -1016,7 +1016,6 @@ async fn adopting_twice_does_not_duplicate_the_queue() {
 /// scenario-evidence-contract REQ-SEC-001: adoption reads the delta specs, the accepted specs and `.platform/tasks.yaml` at the
 /// pinned commit; a task whose scenario resolves keeps its place and carries the binding, a task naming a scenario that exists
 /// nowhere is `blocked (evidence_unresolved)`, and neither fails the adoption. The files are the spec crate's own fixtures.
-#[tokio::test]
 /// One adopted task's binding row, read straight from the queue.
 async fn binding_rows(change: &FencedChange) -> Vec<(String, String, Option<String>, Option<serde_json::Value>)> {
     sqlx::query_as(
