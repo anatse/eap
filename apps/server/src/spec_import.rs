@@ -120,6 +120,7 @@ use git::GitBackend;
 use metadata::{CatalogEntity, CatalogKind, MetadataRepository, ModelCatalogRepository, SystemRepositoryRepository, SystemRepositoryRole};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use spec::{Capability, ParsedChangeInput, SpecScope, SpecStore};
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -329,7 +330,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
     // loop above does and stops, leaving both the spec projection *and*
     // the change projection exactly as they were -- `replace_specs`
     // below has not run yet.
-    let parsed_changes: Vec<ParsedChangeInput> = if project_changes {
+    let (parsed_changes, corrections): (Vec<ParsedChangeInput>, HashMap<String, serde_json::Value>) = if project_changes {
         let entries = changes_entries.expect("project_changes is only true when changes_entries.is_some()");
         match parse_changes_tree(deps, repo_id, &new_oid, entries, &event.new).await {
             Ok(v) => v,
@@ -337,7 +338,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
             Err(ChangesReadError::ParseFailed(e)) => return record_error(deps, repo_id, system_id, scope, &event.new, &e).await,
         }
     } else {
-        Vec::new()
+        (Vec::new(), HashMap::new())
     };
 
     let parsed_processes = match process_entries {
@@ -361,7 +362,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         let Some(system_id) = system_id else {
             return HandlerOutcome::Poison(format!("SpecScope::System resolved with no system_id for repo {repo_id} -- spec_scope's own invariant broke"));
         };
-        if let Err(e) = deps.store.replace_changes(repo_id, system_id, &parsed_changes).await {
+        if let Err(e) = deps.store.replace_changes_with_corrections(repo_id, system_id, &parsed_changes, &corrections).await {
             return HandlerOutcome::Retry(format!("failed to store the change projection for repo {repo_id}: {e}"));
         }
     }
@@ -541,13 +542,16 @@ pub(crate) enum ChangesReadError {
 /// **Nothing is written to [`spec::SpecStore`] from here** — [`import`]
 /// only calls [`spec::SpecStore::replace_changes`] once every change in
 /// the push parsed cleanly.
+/// The projected changes and, beside them, the correction each one declares in its own
+/// `change.yaml` keyed by slug (REQ-SDEL-002). Two values because the correction is an optional,
+/// separately stored projection of the same file, not a part of the change's parsed form.
 pub(crate) async fn parse_changes_tree(
     deps: &SpecImportDeps,
     repo_id: RepoId,
     oid: &Oid,
     top_entries: Vec<git::TreeEntry>,
     source_sha: &str,
-) -> Result<Vec<ParsedChangeInput>, ChangesReadError> {
+) -> Result<(Vec<ParsedChangeInput>, HashMap<String, serde_json::Value>), ChangesReadError> {
     // (slug, directory path, archived_at) -- the identity is always the
     // slug (this module's own doc), never a directory basename.
     let mut change_dirs: Vec<(String, String, Option<DateTime<Utc>>)> = Vec::new();
@@ -596,10 +600,15 @@ pub(crate) async fn parse_changes_tree(
     }
 
     let mut changes = Vec::with_capacity(change_dirs.len());
+    let mut corrections = HashMap::new();
     for (slug, dir_path, archived_at) in change_dirs {
-        changes.push(read_one_change(deps, repo_id, oid, &slug, &dir_path, archived_at, source_sha).await?);
+        let (change, correction) = read_one_change(deps, repo_id, oid, &slug, &dir_path, archived_at, source_sha).await?;
+        if let Some(correction) = correction {
+            corrections.insert(slug, correction);
+        }
+        changes.push(change);
     }
-    Ok(changes)
+    Ok((changes, corrections))
 }
 
 /// `read_blob_at_path` plus the UTF-8 decode every text file in a change
@@ -634,7 +643,7 @@ async fn read_one_change(
     dir_path: &str,
     archived_at: Option<DateTime<Utc>>,
     source_sha: &str,
-) -> Result<ParsedChangeInput, ChangesReadError> {
+) -> Result<(ParsedChangeInput, Option<serde_json::Value>), ChangesReadError> {
     let proposal_path = format!("{dir_path}/proposal.md");
     let proposal = match read_blob_text(deps, repo_id, oid, &proposal_path).await? {
         Some(content) => Some(spec::parse_proposal(&content).map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, {proposal_path:?}: {e}")))?),
@@ -657,10 +666,28 @@ async fn read_one_change(
     // `functional` (the historical default), a malformed one fails the import
     // like any other unreadable platform-owned artifact.
     let change_class_path = format!("{dir_path}/change.yaml");
+    let mut correction: Option<serde_json::Value> = None;
     let change_class = match read_blob_text(deps, repo_id, oid, &change_class_path).await? {
         Some(content) => {
             let parsed = spec::parse_change_class_file(&content)
                 .map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, {change_class_path:?}: {e}")))?;
+            // REQ-SDEL-002/003: the correction -- the stable requirements it corrects and the five
+            // artifacts it owes -- rides the same versioned file as the classification. The
+            // projection stores it so a reader (and the change trace) gets it without a git walk;
+            // validation still reads it from git.
+            correction = parsed.correction.as_ref().map(|artifacts|{
+                serde_json::json!({
+                    "requirements": parsed.requirements.iter().map(|reference| serde_json::json!({
+                        "id": reference.id,
+                        "relation": reference.relation,
+                    })).collect::<Vec<_>>(),
+                    "observed": artifacts.observed,
+                    "expected": artifacts.expected,
+                    "reproduction": artifacts.reproduction,
+                    "scope": artifacts.scope,
+                    "verification": artifacts.verification,
+                })
+            });
             parsed.change_class
         }
         None => None,
@@ -692,7 +719,7 @@ async fn read_one_change(
         }
     }
 
-    Ok(ParsedChangeInput {
+    Ok((ParsedChangeInput {
         slug: slug.to_string(),
         title: proposal.as_ref().and_then(|p| p.title.clone()),
         proposal: proposal.map(|p| p.raw),
@@ -702,7 +729,7 @@ async fn read_one_change(
         change_class,
         deltas,
         tasks,
-    })
+    }, correction))
 }
 
 /// **D14**: `SpecScope::System` (with that System's id) when `repo_id` is
