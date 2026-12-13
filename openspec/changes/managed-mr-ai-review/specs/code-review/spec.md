@@ -149,7 +149,7 @@ Merge request MUST хранить теги (`tags`) отдельно от title.
 <!-- id: REQ-CR-020 -->
 Источник: message:22
 
-Каждый review-run MUST публиковать Check Run с аннотациями находок (файл/строка), привязанный к актуальному review-run (repo, MR, head, base, tag, generation), а не только к head SHA. Правило MUST позволять выбрать, обязателен ли этот check; по умолчанию — advisory. AI review MUST NOT выставлять approve и MUST NOT сливать MR. Если check объявлен обязательным, critical findings MUST блокировать merge до исправления или явного human override.
+Каждый review-run MUST публиковать Check Run с аннотациями находок (файл/строка), привязанный к актуальному review-run (repo, MR, head, base, tag, generation), а не только к head SHA. Правило MUST позволять выбрать, обязателен ли этот check; по умолчанию — advisory. AI review MUST NOT выставлять approve и MUST NOT сливать MR. Обязательный check MUST блокировать merge при детерминированном доказательстве нарушения на актуальном SHA до исправления или явного human override. Находка модели без такого доказательства остаётся в отчёте.
 
 Success прежнего run'а MUST NOT удовлетворять gate, пока для MR ожидается более новый обязательный run: gate MUST считать проверку pending, а не passing. При смене base, tag или generation старый Check Run MUST становиться stale и MUST NOT учитываться.
 
@@ -158,8 +158,8 @@ Success прежнего run'а MUST NOT удовлетворять gate, пок
 | Исход | Обязательная проверка | Advisory |
 |---|---|---|
 | `passed` | success, merge открыт | neutral, merge открыт |
-| `findings` без critical | success, merge открыт | neutral, merge открыт |
-| `findings` с critical | failure, merge заблокирован до фикса или аудируемого override | neutral, merge открыт |
+| `findings` без подтверждённого нарушения | success, merge открыт | neutral, merge открыт |
+| Подтверждённый провал объявленного сценария на текущем SHA | failure, merge заблокирован до фикса или аудируемого override | neutral, merge открыт |
 | `incomplete` | НЕ success; gate закрыт с явной причиной; retry до исчерпания, затем failure | neutral, merge открыт, сводка помечена incomplete |
 | `unavailable` | НЕ success; gate закрыт с явной причиной; после исчерпания retry — failure | neutral, merge открыт, помечено unavailable |
 
@@ -170,8 +170,12 @@ Success прежнего run'а MUST NOT удовлетворять gate, пок
 - **THEN** check публикуется, но merge не блокируется
 
 #### Scenario: Обязательный check
-- **WHEN** check объявлен обязательным и есть critical finding
-- **THEN** Merge Gate блокирует merge до исправления или override человеком
+- **WHEN** check объявлен обязательным и платформа подтвердила провал объявленного сценария на текущем SHA
+- **THEN** Merge Gate блокирует merge до исправления или override человеком, а check указывает требование и исполнение
+
+#### Scenario: Критическая находка без доказательства
+- **WHEN** check объявлен обязательным и reviewer опубликовал critical finding без подтверждённого нарушения на текущем SHA
+- **THEN** находка остаётся в отчёте, inline-обсуждение не создаёт блокирующую задачу ответа, Merge Gate остаётся открыт при выполнении остальных условий
 
 #### Scenario: Никакого auto-approve
 - **WHEN** ревью завершилось

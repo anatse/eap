@@ -21,7 +21,7 @@ use metadata::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const FINDINGS: &str = r#"[{"category":"correctness","severity":"critical","file":"a.rs","line":1,"title":"A real problem","reason":"why it matters"}]"#;
+const FINDINGS: &str = r#"[{"category":"correctness","severity":"critical","file":"a.rs","line":1,"title":"A real problem","reason":"why it matters","requirement_id":"REQ-CR-020"}]"#;
 const FINDINGS_RU: &str = r#"[{"category":"correctness","severity":"critical","file":"a.rs","line":1,"title":"Ошибка в коде","identity_title":"A real problem","reason":"Нарушается инвариант"}]"#;
 
 async fn fake_gateway() -> (String, Arc<AtomicUsize>) {
@@ -313,7 +313,7 @@ async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call
 }
 
 #[tokio::test]
-async fn required_critical_findings_fail_the_check_and_block_the_merge_gate() {
+async fn unverified_critical_findings_are_advisory_under_required_review() {
     let fixture = fixture(10_000_000).await;
     fixture
         .state
@@ -355,17 +355,94 @@ async fn required_critical_findings_fail_the_check_and_block_the_merge_gate() {
         .iter()
         .find(|check| check.context == crate::ai_review_check::context(fixture.mr, generation))
         .expect("required review has a Check Run");
-    assert_eq!(check.conclusion, Some(metadata::CheckConclusion::Failure));
+    assert_eq!(check.conclusion, Some(metadata::CheckConclusion::Success));
     assert_eq!(check.annotations.len(), 1);
     let mr = fixture.state.merge_requests.get(fixture.mr).await.unwrap();
     let gate = crate::merge_requests::evaluate_merge_gate_for(&fixture.state, &mr)
         .await
         .unwrap();
     assert!(
-        !gate.allowed,
-        "critical AI findings close the required Merge Gate: {:?}",
+        gate.allowed,
+        "an unverified critical finding must not close the required Merge Gate: {:?}",
         gate.reasons
     );
+}
+
+#[tokio::test]
+async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
+    let f = fixture(10_000_000).await;
+    f.state.branch_protection.create_rule(
+        Uuid::new_v4(), f.repo, "main", false, true, 0, 0,
+        &[crate::ai_review_check::REQUIRED_CONTEXT.to_owned()], &[],
+    ).await.unwrap();
+    let executions = metadata::PostgresValidationExecutionRepository::new(f.pool.clone());
+    let mut expected = None;
+    for (sha, scenario, ran_failed_task) in [
+        (f.base.as_str(), "old-head", true),
+        (f.head.as_str(), "dependency-only", false),
+        (f.head.as_str(), "verified-failure", true),
+    ] {
+        let id = Uuid::new_v4();
+        let task = if ran_failed_task { "review-test" } else { "prepare" };
+        executions.reserve(metadata::NewValidationExecution {
+            id,
+            repo_id: f.repo,
+            subject: "test-verifier".into(),
+            agent_run_id: None,
+            implementation_sha: sha.into(),
+            manifest: serde_json::json!({
+                "check_context": format!("acceptance/{scenario}/ci/review-test"),
+                "acceptance": {
+                    "requirement_id": "REQ-CR-020",
+                    "scenario_key": scenario,
+                    "verification_context": "ci/review-test",
+                    "task_id": "review-test",
+                },
+            }),
+            idempotency_key: format!("scenario:{scenario}:{id}"),
+            runner: "local".into(),
+            deadline_at: Some(chrono::Utc::now() + chrono::Duration::minutes(1)),
+        }, 1).await.unwrap();
+        let lease = executions.claim(id, 60).await.unwrap().unwrap();
+        let diagnostics = format!("TASK_RESULT id={task} status=started\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\nTASK_RESULT id={task} status=failure exit_code=101");
+        assert!(executions.finish(id, lease.lease_token, "failed", &diagnostics).await.unwrap());
+        if scenario == "verified-failure" {
+            expected = Some(id);
+        }
+    }
+
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    let run = f.enqueue(generation, &f.head).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { run_id, .. } if run_id == run));
+    let checks = f.state.check_runs.list_check_runs(f.repo, &common::Oid::new(f.head.clone()).unwrap()).await.unwrap();
+    let check = checks.iter().find(|check| check.context == crate::ai_review_check::context(f.mr, generation)).unwrap();
+    assert_eq!(check.conclusion, Some(metadata::CheckConclusion::Failure));
+    assert_eq!(check.details["blocking_evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(check.details["blocking_evidence"][0]["execution_id"], expected.unwrap().to_string());
+    assert_eq!(check.details["blocking_evidence"][0]["requirement_id"], "REQ-CR-020");
+    assert_eq!(check.details["findings_linked_to_failed_scenarios"][0]["path"], "a.rs");
+    assert_eq!(check.details["findings_linked_to_failed_scenarios"][0]["line"], 1);
+    assert_eq!(check.details["findings_linked_to_failed_scenarios"][0]["consequence"], "why it matters");
+    let mr = f.state.merge_requests.get(f.mr).await.unwrap();
+    assert!(!crate::merge_requests::evaluate_merge_gate_for(&f.state, &mr).await.unwrap().allowed);
+
+    let previous = executions.get(expected.unwrap()).await.unwrap();
+    let retry_id = Uuid::new_v4();
+    executions.reserve(metadata::NewValidationExecution {
+        id: retry_id,
+        repo_id: f.repo,
+        subject: previous.subject,
+        agent_run_id: None,
+        implementation_sha: previous.implementation_sha,
+        manifest: previous.manifest,
+        idempotency_key: format!("scenario-retry:{retry_id}"),
+        runner: previous.runner,
+        deadline_at: Some(chrono::Utc::now() + chrono::Duration::minutes(1)),
+    }, 1).await.unwrap();
+    let lease = executions.claim(retry_id, 60).await.unwrap().unwrap();
+    assert!(executions.finish(retry_id, lease.lease_token, "succeeded", "").await.unwrap());
+    assert!(crate::merge_requests::evaluate_merge_gate_for(&f.state, &mr).await.unwrap().allowed);
 }
 
 #[tokio::test]

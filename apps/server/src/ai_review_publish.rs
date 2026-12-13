@@ -320,8 +320,7 @@ async fn publish_inline_comments(
             marker
         );
         let severity = match finding.severity {
-            FindingSeverity::Major => CommentSeverity::Major,
-            FindingSeverity::Critical => CommentSeverity::Blocking,
+            FindingSeverity::Major | FindingSeverity::Critical => CommentSeverity::Major,
             FindingSeverity::Info | FindingSeverity::Minor => continue,
         };
         deps.comments
@@ -624,6 +623,7 @@ mod tests {
             line: Some(12),
             title: "Handle error".to_owned(),
             identity_title: None,
+            requirement_id: None,
             reason: "reason".to_owned(),
             provenance: vec![1],
         };
@@ -818,6 +818,7 @@ mod tests {
             line,
             title: title.to_owned(),
             identity_title: None,
+            requirement_id: None,
             reason: "why".to_owned(),
             provenance: vec![1],
         }
