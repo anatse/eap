@@ -7,7 +7,7 @@
 //! trap and dependencies that exist and do not loop. The parser is reused, not
 //! copied, so what is checked here is what the projection would store.
 
-use crate::{parse_delta_file, parse_tasks, resolve_task_repository_bindings, ChangeOperation, TaskRepositoryScope};
+use crate::{parse_change_class_file, parse_delta_file, parse_tasks, resolve_task_repository_bindings, ChangeOperation, TaskRepositoryScope};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -21,6 +21,9 @@ pub struct ProposalFiles<'a> {
     pub tasks: &'a str,
     /// `(capability key, spec.md)` for each `specs/<capability>/spec.md`.
     pub specs: &'a [(&'a str, &'a str)],
+    /// The change's `change.yaml` (D-01, REQ-SDEL-001); empty means a
+    /// `functional` change, the historical default.
+    pub change: &'a str,
 }
 
 /// One reason a proposal is not ready. `code` is stable and meant for a machine (and
@@ -68,7 +71,25 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
             problems.push(problem("missing_file", name, format!("{name} is empty")));
         }
     }
-    if files.specs.is_empty() || files.specs.iter().all(|(_, text)| text.trim().is_empty()) {
+    // D-01 (REQ-SDEL-001): the classification a proposal declares governs what it must
+    // carry, and it cannot route around the specification of new functionality. An absent
+    // `change.yaml` is a `functional` change (the historical default).
+    let class_file = if files.change.trim().is_empty() {
+        Default::default()
+    } else {
+        match parse_change_class_file(files.change) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                problems.push(problem("change_class_unreadable", "change.yaml", error));
+                Default::default()
+            }
+        }
+    };
+    let class = class_file.change_class.clone().unwrap_or_else(|| "functional".to_owned());
+    // REQ-SDEL-002: a correction that cites the stable requirements it corrects needs no
+    // normative delta -- not even a `specs/` stub. Every other class still does.
+    let no_delta_correction = class == "implementation_correction" && !class_file.requirements.is_empty();
+    if (files.specs.is_empty() || files.specs.iter().all(|(_, text)| text.trim().is_empty())) && !no_delta_correction {
         problems.push(problem("missing_file", "specs", "the change carries no spec delta"));
     }
 
@@ -81,6 +102,8 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
 
     // Requirements: an id the platform issued, a normative word, a scenario with WHEN and THEN.
     let mut requirement_ids: BTreeSet<String> = BTreeSet::new();
+    let mut delta_requirements = 0usize;
+    let mut added_requirements = 0usize;
     for (capability, text) in files.specs {
         let deltas = match parse_delta_file(capability, text) {
             Ok((deltas, _findings)) => deltas,
@@ -89,6 +112,8 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
                 continue;
             }
         };
+        delta_requirements += deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed).count();
+        added_requirements += deltas.iter().filter(|delta| delta.operation == ChangeOperation::Added).count();
         for delta in deltas.iter().filter(|delta| delta.operation != ChangeOperation::Removed) {
             let subject = if delta.requirement_key.starts_with("REQ-") { delta.requirement_key.clone() } else { delta.name.clone() };
             if !delta.requirement_key.starts_with("REQ-") {
@@ -112,6 +137,29 @@ pub fn check_proposal(files: &ProposalFiles<'_>, id_issued: &dyn Fn(&str) -> boo
                 }
             }
         }
+    }
+
+    // D-01 (REQ-SDEL-001): the class rules below share the parsed file above.
+    if class == "functional" && delta_requirements == 0 {
+        problems.push(problem(
+            "functional_without_delta",
+            "change.yaml",
+            "a functional change must carry a normative spec delta (`specs/<capability>/spec.md`); declare the class implementation_correction with requirement refs, or write the delta",
+        ));
+    }
+    if class != "functional" && added_requirements > 0 {
+        problems.push(problem(
+            "classification_bypasses_specification",
+            "change.yaml",
+            format!("{class} cannot add requirements: new functionality is specified by a functional change, whatever repository_change.kind says"),
+        ));
+    }
+    if class == "implementation_correction" && delta_requirements == 0 && class_file.requirements.is_empty() {
+        problems.push(problem(
+            "correction_without_refs",
+            "change.yaml",
+            "an implementation_correction without a delta must reference the stable requirements it corrects (`requirements: [{id: REQ-…, relation: corrects}]`)",
+        ));
     }
 
     // Tasks: content, a requirement served, proof, trap, dependencies that exist and do not loop.
@@ -250,10 +298,21 @@ mod tests {
         run_with_scope(spec, tasks, &scope)
     }
 
+    /// D-01: the same proposal under an explicit `change.yaml`.
+    fn run_class(change: &str, spec: &str) -> Vec<ProposalProblem> {
+        let specs = [("model-display", spec)];
+        let scope = [TaskRepositoryScope { repository_id: uuid::Uuid::nil(), path: "fixture".into() }];
+        check_proposal_with_scope(
+            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks: TASKS, specs: &specs, change },
+            &scope,
+            &issued,
+        )
+    }
+
     fn run_with_scope(spec: &str, tasks: &str, scope: &[TaskRepositoryScope]) -> Vec<ProposalProblem> {
         let specs = [("model-display", spec)];
         check_proposal_with_scope(
-            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs },
+            &ProposalFiles { intent: "# Модель ответа\n", proposal: "# Почему\nЧеловек просит видеть модель.\n", design: "# Дизайн\nСобытие несёт модель.\n", tasks, specs: &specs, change: "" },
             scope,
             &issued,
         )
@@ -266,6 +325,75 @@ mod tests {
     #[test]
     fn a_real_proposal_has_no_problems() {
         assert_eq!(run(SPEC, TASKS), vec![]);
+    }
+
+    /// D-01 (REQ-SDEL-001): the classification rules. Red until `change.yaml`
+    /// and its delta rules exist in the validator.
+    #[test]
+    fn a_functional_change_without_a_delta_is_refused() {
+        // No change.yaml at all is the historical default: functional.
+        let found = run_class("", "");
+        assert!(found.iter().any(|p| p.code == "functional_without_delta"), "{found:?}");
+        let found = run("", TASKS);
+        assert!(found.iter().any(|p| p.code == "functional_without_delta"), "{found:?}");
+    }
+
+    #[test]
+    fn a_functional_change_with_a_delta_is_not_named_by_the_class_rules() {
+        assert!(!run_class("", SPEC).iter().any(|p| p.code == "functional_without_delta"), "{:?}", run_class("", SPEC));
+        assert!(!run_class("change_class: functional\n", SPEC).iter().any(|p| p.code == "functional_without_delta"));
+    }
+
+    #[test]
+    fn a_nonfunctional_class_cannot_add_requirements() {
+        let change = "change_class: operational\n";
+        let found = run_class(change, SPEC);
+        assert!(found.iter().any(|p| p.code == "classification_bypasses_specification"), "{found:?}");
+        // A MODIFIED-only delta is not new functionality: technical improvement may carry it.
+        let modified = SPEC.replace("## ADDED Requirements", "## MODIFIED Requirements");
+        assert!(!run_class("change_class: technical_improvement\n", &modified).iter().any(|p| p.code == "classification_bypasses_specification"));
+    }
+
+    #[test]
+    fn an_implementation_correction_needs_refs_when_it_has_no_delta() {
+        let found = run_class("change_class: implementation_correction\n", "");
+        assert!(found.iter().any(|p| p.code == "correction_without_refs"), "{found:?}");
+        let with_refs = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\n";
+        assert!(!run_class(with_refs, "").iter().any(|p| p.code == "correction_without_refs"), "{:?}", run_class(with_refs, ""));
+    }
+
+    /// REQ-SDEL-002: refs to existing requirements are the whole contract of a
+    /// no-delta correction; it is accepted with no `specs/` file at all, and with
+    /// the explicit no-normative-delta stub an adopted baseline may carry.
+    #[test]
+    fn an_implementation_correction_with_refs_is_accepted_without_a_normative_delta() {
+        let with_refs = "change_class: implementation_correction\nrequirements:\n  - id: REQ-XYZ-001\n    relation: corrects\n";
+        assert_eq!(run_class(with_refs, ""), vec![], "a no-delta correction with refs must be accepted");
+        let declared_none = "# model-display Specification\n\n> Normative delta: none.\n";
+        assert_eq!(run_class(with_refs, declared_none), vec![], "the explicit no-delta stub must stay accepted");
+    }
+
+    /// REQ-SDEL-001/002: only a correction with refs earns the no-delta exemption;
+    /// a functional change without a delta is still refused, and a real normative
+    /// delta on another class is still validated as before.
+    #[test]
+    fn a_normative_delta_is_still_required_and_validated_outside_the_correction_exemption() {
+        assert!(run_class("", "").iter().any(|p| p.code == "functional_without_delta"));
+        let with_refs_but_functional = "change_class: functional\nrequirements:\n  - id: REQ-XYZ-001\n    relation: touches\n";
+        assert!(run_class(with_refs_but_functional, "").iter().any(|p| p.code == "functional_without_delta"));
+
+        let violation = SPEC.replace("## ADDED Requirements", "## MODIFIED Requirements").replace(" MUST ", " ");
+        for class in ["technical_improvement", "operational"] {
+            let found = run_class(&format!("change_class: {class}\n"), &violation);
+            assert!(found.iter().any(|p| p.code == "requirement_without_normative_word"), "{class}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_class_is_refused_not_guessed() {
+        let found = run_class("change_class: experimental\n", SPEC);
+        assert!(found.iter().any(|p| p.code == "change_class_unreadable"), "{found:?}");
+        // Refused outright: a class the platform cannot name is never silently re-read as one it can.
     }
 
     #[test]
@@ -386,7 +514,7 @@ mod tests {
 
     fn source_problems(spec: &str) -> Vec<ProposalProblem> {
         let specs = [("model-display", spec)];
-        check_sources(&ProposalFiles { intent: "i", proposal: "p", design: "d", tasks: TASKS, specs: &specs }, &ledger())
+        check_sources(&ProposalFiles { intent: "i", proposal: "p", design: "d", tasks: TASKS, specs: &specs, change: "" }, &ledger())
     }
 
     #[test]

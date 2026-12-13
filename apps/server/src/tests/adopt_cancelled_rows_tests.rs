@@ -69,7 +69,7 @@ impl Change {
             title: Some("A change re-adopted after cancellation".into()),
             proposal: Some("proposal".into()),
             created_from_sha: commit.to_string(),
-            archived_at: None,
+            archived_at: None, change_class: None,
             repository_ids: std::iter::once(self.repo).chain(also_in.iter().copied()).map(|repo| repo.as_uuid()).collect(),
             deltas: vec![],
             tasks: spec::parse_tasks(&checklist(numbers)).unwrap(),
