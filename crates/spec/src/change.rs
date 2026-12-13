@@ -296,6 +296,47 @@ pub struct ChangeClassFile {
     pub change_class: Option<String>,
     #[serde(default)]
     pub requirements: Vec<ChangeRequirementRef>,
+    /// REQ-SDEL-002: the structured evidence an `implementation_correction` must carry. It lives
+    /// in the same versioned `change.yaml` as the classification (OpenSpec is the source of truth;
+    /// the database only projects it), so a correction is described where a reader already looks.
+    #[serde(default)]
+    pub correction: Option<CorrectionArtifacts>,
+}
+
+/// The five fields a correction owes a reader who has to trust it: what happens now, what should
+/// happen, how to see it happen, where the correction may reach, and how it will be verified.
+/// Every one is required — a correction that cannot say how to reproduce or verify itself is a
+/// wish, not an implementation correction.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CorrectionArtifacts {
+    #[serde(default)]
+    pub observed: Option<String>,
+    #[serde(default)]
+    pub expected: Option<String>,
+    #[serde(default)]
+    pub reproduction: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub verification: Option<String>,
+}
+
+impl CorrectionArtifacts {
+    /// The fields this correction leaves blank, in the contract's own order.
+    pub fn missing(&self) -> Vec<&'static str> {
+        [
+            ("observed", &self.observed),
+            ("expected", &self.expected),
+            ("reproduction", &self.reproduction),
+            ("scope", &self.scope),
+            ("verification", &self.verification),
+        ]
+        .into_iter()
+        .filter(|(_, value)| value.as_deref().map(str::trim).unwrap_or_default().is_empty())
+        .map(|(name, _)| name)
+        .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,7 +424,7 @@ pub fn parse_delta_file(capability_key: &str, content: &str) -> Result<(Vec<Chan
 /// joined into the one blob `spec_change_delta.text` stores — see
 /// [`ChangeDelta::text`]'s own doc for why scenarios are folded in here
 /// rather than kept as their own rows.
-fn render_delta_text(requirement: &Requirement) -> String {
+pub(crate) fn render_delta_text(requirement: &Requirement) -> String {
     let mut out = String::new();
     if !requirement.text.is_empty() {
         out.push_str(&requirement.text);
