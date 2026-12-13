@@ -429,6 +429,114 @@ async fn uncertain_target_blocker(source: &AdoptionSourceCtx<'_>, spec_change_id
     Ok(None)
 }
 
+/// The accepted specification revision evidence bindings may be resolved against: the merge
+/// commit of an accepted amendment of this change.
+struct AcceptedRevision {
+    oid: Oid,
+    /// Why this revision differs from the approved task plan; `None` when it is the same one.
+    advanced: Option<String>,
+}
+
+/// Which revision the evidence bindings of one change are resolved against. The approved task plan
+/// stays the adoption fence; the delta spec and `.platform/tasks.yaml` may come from the change's
+/// own later accepted amendment -- but only when that amendment is provable through the records
+/// the platform already keeps.
+enum BindingRevision {
+    /// No later accepted amendment exists: the approved task plan is still the current revision.
+    Plan,
+    /// A later accepted amendment was proven; bindings resolve against it.
+    Accepted(AcceptedRevision),
+    /// A later accepted amendment exists, but its revision cannot be proven. The plan's bindings
+    /// stay readable, yet they are not current -- the task must not look resolved.
+    Unproven(String),
+}
+
+/// The pure half of the acceptance proof, so every rejection is a test case rather than an untested
+/// branch. Any rejection means "stay with the approved task plan" (fail closed).
+fn advanced_revision_verdict(
+    is_accepted: bool,
+    plan_is_ancestor: bool,
+    delta_requirements: &[String],
+    change_requirements: &[String],
+) -> Result<(), &'static str> {
+    if !is_accepted {
+        return Err("the revision is not the merge commit of a merged amendment on its confirmed development line");
+    }
+    if !plan_is_ancestor {
+        return Err("the approved task plan is not an ancestor of the revision");
+    }
+    if delta_requirements.is_empty() {
+        return Err("the revision carries no delta spec for this change");
+    }
+    if !delta_requirements.iter().any(|wanted| change_requirements.iter().any(|known| known == wanted)) {
+        return Err("the delta spec at the revision names no requirement of this change");
+    }
+    Ok(())
+}
+
+fn requirement_ids(capabilities: &[spec::Capability]) -> Vec<String> {
+    capabilities
+        .iter()
+        .flat_map(|capability| capability.requirements.iter())
+        .map(|requirement| match &requirement.id {
+            spec::RequirementId::Stable(value) => value.clone(),
+            spec::RequirementId::Provisional(value) => value.clone(),
+        })
+        .collect()
+}
+
+/// Resolves which revision the evidence bindings of this change belong to, from records the
+/// platform already keeps. `created_from_sha` is mutable imported state, so it is never the revision
+/// bindings are read at: it only says where to start looking for the newest merged amendment on this
+/// change's spec path. Bindings then resolve against that amendment's merge commit (proven
+/// accepted), or against the approved task plan when no amendment exists.
+async fn binding_revision(
+    source: &AdoptionSourceCtx<'_>,
+    change: &spec::StoredChange,
+    _spec_change_id: Uuid,
+    task_plan: &Oid,
+) -> BindingRevision {
+    let spec_path = format!("openspec/changes/{}/specs", change.slug);
+    let Some((commit, merge_request_id)) =
+        latest_accepted_tasks_snapshot(source, &change.source_repo_id, &change.created_from_sha, &spec_path).await
+    else {
+        return BindingRevision::Plan;
+    };
+    let Ok(amendment) = Oid::new(commit) else {
+        return BindingRevision::Unproven("the accepted amendment's merge commit does not resolve to a commit".to_owned());
+    };
+    if amendment == *task_plan {
+        return BindingRevision::Plan;
+    }
+    let merged = matches!(
+        source.merge_requests.get(merge_request_id).await,
+        Ok(mr) if mr.status == metadata::MergeRequestStatus::Merged
+    );
+    let plan_is_ancestor = matches!(
+        source.git_backend.merge_base(change.source_repo_id, task_plan.clone(), amendment.clone(), None).await,
+        Ok(base) if base == *task_plan
+    );
+    let delta = read_capabilities(source, &change.source_repo_id, &amendment, &spec_path).await;
+    let delta_requirements = requirement_ids(&delta);
+    // "Names a requirement of this change" is read from the approved plan's own delta, so the check
+    // does not lean on a mutable projection table: the amendment must still speak about a
+    // requirement the approved task plan was written against.
+    let plan_delta = read_capabilities(source, &change.source_repo_id, task_plan, &spec_path).await;
+    let change_requirements = requirement_ids(&plan_delta);
+    match advanced_revision_verdict(merged, plan_is_ancestor, &delta_requirements, &change_requirements) {
+        Ok(()) => BindingRevision::Accepted(AcceptedRevision {
+            oid: amendment.clone(),
+            advanced: Some(format!(
+                "evidence bindings resolved against the accepted amendment {amendment} while the approved task plan is {task_plan}"
+            )),
+        }),
+        Err(reason) => {
+            tracing::warn!(slug = %change.slug, amendment = %amendment, task_plan = %task_plan, reason, "evidence binding: keeping the approved task plan");
+            BindingRevision::Unproven(format!("{reason} (amendment {amendment})"))
+        }
+    }
+}
+
 /// scenario-evidence-contract REQ-SEC-001: what each adopted task proves, resolved from the delta specs, the accepted specs and
 /// `.platform/tasks.yaml` at the pinned commit. Nothing that cannot be read fails the adoption: an unreadable source reads as
 /// absent, so a scenario a task names stays unresolved and blocks that task, never the whole change.
