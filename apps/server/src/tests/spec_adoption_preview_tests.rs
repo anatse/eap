@@ -1017,6 +1017,131 @@ async fn adopting_twice_does_not_duplicate_the_queue() {
 /// pinned commit; a task whose scenario resolves keeps its place and carries the binding, a task naming a scenario that exists
 /// nowhere is `blocked (evidence_unresolved)`, and neither fails the adoption. The files are the spec crate's own fixtures.
 #[tokio::test]
+/// One adopted task's binding row, read straight from the queue.
+async fn binding_rows(change: &FencedChange) -> Vec<(String, String, Option<String>, Option<serde_json::Value>)> {
+    sqlx::query_as(
+        "SELECT sct.number, t.status, t.blocked_reason, t.evidence_binding \
+           FROM agent_task t JOIN spec_change_task sct ON sct.id = t.spec_change_task_id \
+          WHERE sct.spec_change_id = $1 ORDER BY sct.number",
+    )
+    .bind(change.spec_change_id)
+    .fetch_all(&change.pool)
+    .await
+    .unwrap()
+}
+
+fn row_of<'a>(rows: &'a [(String, String, Option<String>, Option<serde_json::Value>)], number: &str)
+    -> &'a (String, String, Option<String>, Option<serde_json::Value>) {
+    rows.iter().find(|row| row.0 == number).unwrap_or_else(|| panic!("task {number}: {rows:?}"))
+}
+
+/// Owner decision 2026-12-13: the main end-to-end regression, reproducing the SDEL sequence. The
+/// approved revision knows one scenario; the task naming a second one is `evidence_unresolved`. A
+/// later accepted amendment adds that scenario's `verify:` binding without touching `tasks.md`;
+/// the reconciliation resolves the binding from the amendment while the approved task plan stays
+/// the fence. Repeated reconciliation is idempotent.
+#[tokio::test]
+async fn an_accepted_amendment_resolves_evidence_bindings_without_touching_tasks_md() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/spec/tests/fixtures/evidence-binding");
+    let read = |name: &str| std::fs::read(fixtures.join(name)).unwrap();
+    let tasks_md = "## 1. Plan\n\n- [ ] 1.1 Bound now (Sonnet; сценарий: REQ-D-001 «Есть проверка»)\n- [ ] 1.2 Bound by the amendment (Sonnet; сценарий: REQ-D-001 «Новая проверка»)\n".to_owned();
+    let change = fenced_change_from(
+        tasks_md,
+        vec![
+            ("openspec/specs/demo/spec.md".to_owned(), read("accepted-spec.md")),
+            ("openspec/changes/{slug}/specs/demo/spec.md".to_owned(), read("delta-spec-amendment-before.md")),
+            (".platform/tasks.yaml".to_owned(), read("tasks.yaml")),
+        ],
+    )
+    .await;
+
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "the first adoption applies: {body}");
+    let rows = binding_rows(&change).await;
+    assert_eq!((row_of(&rows, "1.1").1.as_str(), row_of(&rows, "1.1").2.as_deref()), ("open", None), "{rows:?}");
+    assert_eq!(
+        (row_of(&rows, "1.2").1.as_str(), row_of(&rows, "1.2").2.as_deref()),
+        ("blocked", Some("evidence_unresolved")),
+        "the scenario the approved revision never named cannot bind: {rows:?}"
+    );
+    // The approved task plan is the tasks snapshot the fence pinned, not the proposal commit: it is
+    // recorded so the reconciliation can be held to it.
+    let presented_task_plan = row_of(&rows, "1.1").3.as_ref().unwrap()["sources"]["task_plan_sha"].as_str().unwrap().to_owned();
+    assert_eq!(presented_task_plan.len(), 40, "the plan revision is a full commit id: {presented_task_plan}");
+
+    // The amendment lands on the change's line as a merged MR and changes only the delta spec.
+    let amendment = change.amend_delta(read("delta-spec-amendment-after.md"), true).await;
+
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "the reconciliation applies: {body}");
+    let rows = binding_rows(&change).await;
+    assert_eq!(
+        (row_of(&rows, "1.2").1.as_str(), row_of(&rows, "1.2").2.as_deref()),
+        ("open", None),
+        "the accepted amendment resolves the binding: {rows:?}"
+    );
+    let sources = row_of(&rows, "1.2").3.as_ref().unwrap()["sources"].clone();
+    assert_eq!(sources["task_plan_sha"], serde_json::json!(presented_task_plan), "the approved task plan SHA is preserved: {sources}");
+    assert_eq!(sources["evidence_source_sha"], serde_json::json!(amendment), "bindings come from the accepted amendment: {sources}");
+    assert_ne!(sources["task_plan_sha"], sources["evidence_source_sha"], "{sources}");
+    assert!(sources["advanced"].as_str().unwrap_or_default().contains("accepted amendment"), "{sources}");
+
+    // Idempotent: a repeated reconciliation rewrites nothing and reopens nothing.
+    let count_before = change.adopted_task_count().await;
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows_again = binding_rows(&change).await;
+    assert_eq!(change.adopted_task_count().await, count_before, "no duplicate queue rows");
+    assert_eq!(row_of(&rows_again, "1.2").1.as_str(), "open", "still resolved");
+    assert_eq!(row_of(&rows_again, "1.1").1.as_str(), "open", "a resolved task keeps its state");
+}
+
+/// Owner decision 2026-12-13: a revision the platform cannot prove -- here an MR that names the
+/// commit without merging it -- never becomes the evidence source, and the plan's historical
+/// bindings are not presented as current either: the task stays blocked.
+#[tokio::test]
+async fn an_unprovable_amendment_leaves_the_task_blocked_even_when_the_plan_bound_it() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/spec/tests/fixtures/evidence-binding");
+    let read = |name: &str| std::fs::read(fixtures.join(name)).unwrap();
+    let tasks_md = "## 1. Plan\n\n- [ ] 1.1 Bound now (Sonnet; сценарий: REQ-D-001 «Есть проверка»)\n- [ ] 1.2 Bound by the amendment (Sonnet; сценарий: REQ-D-001 «Новая проверка»)\n".to_owned();
+    let change = fenced_change_from(
+        tasks_md,
+        vec![
+            ("openspec/specs/demo/spec.md".to_owned(), read("accepted-spec.md")),
+            ("openspec/changes/{slug}/specs/demo/spec.md".to_owned(), read("delta-spec-amendment-before.md")),
+            (".platform/tasks.yaml".to_owned(), read("tasks.yaml")),
+        ],
+    )
+    .await;
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = binding_rows(&change).await;
+    assert_eq!(row_of(&rows, "1.1").1.as_str(), "open", "the plan resolved this one: {rows:?}");
+
+    // The commit is real and on the line, but no merge took it: the platform must not trust it.
+    change.amend_delta(read("delta-spec-amendment-after.md"), false).await;
+
+    let (status, body) = change.adopt(serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = binding_rows(&change).await;
+    assert_eq!(
+        (row_of(&rows, "1.1").1.as_str(), row_of(&rows, "1.1").2.as_deref()),
+        ("blocked", Some("evidence_unresolved")),
+        "stale plan bindings must not look current: {rows:?}"
+    );
+    let reasons = row_of(&rows, "1.1").3.as_ref().unwrap()["unresolved"].as_array().unwrap().clone();
+    assert!(
+        reasons.iter().any(|entry| entry["reason"].as_str().unwrap_or_default().contains("not current")),
+        "the block must name the unprovable revision: {reasons:?}"
+    );
+    assert_eq!(
+        (row_of(&rows, "1.2").1.as_str(), row_of(&rows, "1.2").2.as_deref()),
+        ("blocked", Some("evidence_unresolved")),
+        "the unaccepted amendment resolves nothing: {rows:?}"
+    );
+}
+
+#[tokio::test]
 async fn adoption_binds_scenarios_and_blocks_only_the_task_whose_scenario_is_unresolved() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/spec/tests/fixtures/evidence-binding");
     let read = |name: &str| std::fs::read(fixtures.join(name)).unwrap();
