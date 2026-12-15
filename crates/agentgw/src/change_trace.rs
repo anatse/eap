@@ -75,6 +75,8 @@ pub async fn read_change_trace(source: &ChangeTraceSource<'_>, claims: &Claims, 
                 text: delta.text,
             })
             .collect(),
+        correction: change.correction,
+        source_sha: change.created_from_sha,
         repositories,
     }))
 }

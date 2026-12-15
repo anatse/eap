@@ -7,6 +7,22 @@ tasks:
     type: test
     contexts: [ci/sdel-functional-without-delta, ci/sdel-classification-bypass]
     command: ["sh", "-lc", "cargo test --locked -p spec --lib proposal_check::tests::a_functional_change_without_a_delta_is_refused && cargo test --locked -p spec --lib proposal_check::tests::a_nonfunctional_class_cannot_add_requirements"]
+  - id: sdel-fictional-modified-delta
+    contexts: [ci/sdel-fictional-modified-delta]
+    type: test
+    command: ["cargo", "test", "--locked", "-p", "spec", "--lib", "proposal_check::tests::a_modified_delta_that_repeats_the_accepted_requirement_is_refused"]
+  - id: sdel-correction-without-delta
+    contexts: [ci/sdel-correction-without-delta]
+    type: test
+    # The scenario says both halves: a correction carrying its artifacts is accepted, and one
+    # missing them is refused. A run that only proved the first would pass on a validator that
+    # never checks.
+    command: ["sh", "-lc", "cargo test --locked -p spec --lib proposal_check::tests::an_implementation_correction_with_refs_is_accepted_without_a_normative_delta && cargo test --locked -p spec --lib proposal_check::tests::an_implementation_correction_without_its_artifacts_is_refused"]
+  - id: sdel-correction-trace
+    contexts: [ci/sdel-correction-trace]
+    type: test
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::spec_trace_tests::the_trace_of_a_task_reads_runs_merge_requests_and_the_verdict_from_platform_records"]
   - id: web-product-process-phase-result
     type: test
     contexts: [ci/product-process-phase-result]

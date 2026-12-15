@@ -1801,7 +1801,7 @@ pub(crate) async fn parse_line_changes(state: &AppState, repo_id: RepoId, sha: &
         .map_err(|error| { tracing::error!(%error, %repo_id, %sha, "failed to read selected OpenSpec changes"); (StatusCode::INTERNAL_SERVER_ERROR, "failed to read selected OpenSpec changes").into_response() })?
         .unwrap_or_default();
     let deps = crate::spec_import::SpecImportDeps { git_backend: state.git_backend.clone(), system_repositories: state.system_repositories.clone(), metadata: state.metadata.clone(), model_catalog: state.model_catalog.clone(), store: state.spec.as_ref().clone() };
-    crate::spec_import::parse_changes_tree(&deps, repo_id, sha, entries, &sha.to_string()).await.map_err(|error| Box::new(match error {
+    crate::spec_import::parse_changes_tree(&deps, repo_id, sha, entries, &sha.to_string()).await.map(|(changes, _corrections)| changes).map_err(|error| Box::new(match error {
         crate::spec_import::ChangesReadError::Retry(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to read selected OpenSpec change files").into_response(),
         crate::spec_import::ChangesReadError::ParseFailed(detail) => (StatusCode::UNPROCESSABLE_ENTITY, detail).into_response(),
     }))

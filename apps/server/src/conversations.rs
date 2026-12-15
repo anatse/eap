@@ -1806,7 +1806,7 @@ mod tests {
                 specs: &specs,
                 change: "",
             },
-            &|_| true,
+            &spec::RequirementCatalog::issued_only(&|_| true),
         );
         assert!(
             problems.iter().any(|p| p.code == "template_text"),

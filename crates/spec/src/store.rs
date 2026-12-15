@@ -444,6 +444,8 @@ pub struct StoredChange {
     /// D-01 (REQ-SDEL-001): the projected classification (`functional` …),
     /// separate from `repository_change.kind`.
     pub change_class: String,
+    /// REQ-SDEL-002: the projected correction artifacts, `None` for a change that declares none.
+    pub correction: Option<serde_json::Value>,
     pub deltas: Vec<ChangeDelta>,
     pub tasks: Vec<ChangeTask>,
 }
@@ -3005,6 +3007,54 @@ impl SpecStore {
         }
     }
 
+    /// REQ-SDEL-002: the accepted text the System currently holds for these requirement ids,
+    /// rendered exactly the way a delta's own text is (body plus its scenarios), so
+    /// "this MODIFIED delta repeats the requirement" is a comparison of like with like. An id the
+    /// System holds no accepted text for is simply absent.
+    pub async fn accepted_requirement_texts(&self, system_id: Uuid, ids: &[String]) -> Result<HashMap<String, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let bodies: Vec<(String, String)> = sqlx::query_as(
+            "SELECT r.requirement_key, r.text FROM spec_requirement r JOIN spec_source s ON s.repo_id = r.repo_id \
+             WHERE s.system_id = $1 AND r.requirement_key = ANY($2)",
+        )
+        .bind(system_id)
+        .bind(ids)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read accepted requirement text: {e}")))?;
+        if bodies.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let scenario_rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r.requirement_key, s.name, s.text FROM spec_scenario s \
+             JOIN spec_requirement r ON r.id = s.requirement_id JOIN spec_source src ON src.repo_id = r.repo_id \
+             WHERE src.system_id = $1 AND r.requirement_key = ANY($2) ORDER BY r.requirement_key, s.position",
+        )
+        .bind(system_id)
+        .bind(ids)
+        .fetch_all(&self.db_pool)
+        .await
+        .map_err(|e| Error::Other(format!("failed to read accepted scenario text: {e}")))?;
+        let mut scenarios: HashMap<String, Vec<Scenario>> = HashMap::new();
+        for (requirement_key, name, text) in scenario_rows {
+            scenarios.entry(requirement_key).or_default().push(Scenario { name, text, id: String::new() });
+        }
+        Ok(bodies
+            .into_iter()
+            .map(|(requirement_key, text)| {
+                let requirement = Requirement {
+                    id: RequirementId::Stable(requirement_key.clone()),
+                    name: String::new(),
+                    text,
+                    scenarios: scenarios.remove(&requirement_key).unwrap_or_default(),
+                };
+                (requirement_key, crate::change::render_delta_text(&requirement))
+            })
+            .collect())
+    }
+
     /// Whether the platform stands behind this requirement id for this System: it was
     /// handed out by [`Self::allocate_requirement_ids`] (its number is at most the
     /// prefix's counter) or it is already in the System's projection. The proposal
@@ -3299,6 +3349,21 @@ impl SpecStore {
     /// never calling this method when `spec::spec_scope` resolved to
     /// [`SpecScope::Repository`].
     pub async fn replace_changes(&self, repo_id: RepoId, system_id: Uuid, changes: &[ParsedChangeInput]) -> Result<()> {
+        self.replace_changes_with_corrections(repo_id, system_id, changes, &HashMap::new()).await
+    }
+
+    /// [`Self::replace_changes`] plus the correction each change declares in its own `change.yaml`,
+    /// keyed by slug (REQ-SDEL-002). It is a second input rather than a field of
+    /// [`ParsedChangeInput`] because nothing else in a change's parsed form carries it, and every
+    /// existing caller derives its changes without one. A slug with no entry projects `NULL`: a
+    /// change that declares no correction must not be given an empty one.
+    pub async fn replace_changes_with_corrections(
+        &self,
+        repo_id: RepoId,
+        system_id: Uuid,
+        changes: &[ParsedChangeInput],
+        corrections: &HashMap<String, serde_json::Value>,
+    ) -> Result<()> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
         sqlx::query("INSERT INTO system_line(system_id, line_key) VALUES ($1, 'legacy') ON CONFLICT (system_id, line_key) DO NOTHING")
             .bind(system_id)
@@ -3386,12 +3451,12 @@ impl SpecStore {
                 _ => change.created_from_sha.clone(),
             };
             let change_id: Uuid = sqlx::query_scalar(
-                "INSERT INTO spec_change (id, system_id, line_id, repo_id, slug, title, proposal, created_from_sha, archived_at, change_class) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, 'functional')) \
+                "INSERT INTO spec_change (id, system_id, line_id, repo_id, slug, title, proposal, created_from_sha, archived_at, change_class, correction) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, 'functional'), $11) \
                  ON CONFLICT (line_id, slug) DO UPDATE SET \
                    repo_id = EXCLUDED.repo_id, title = EXCLUDED.title, proposal = EXCLUDED.proposal, \
                    created_from_sha = EXCLUDED.created_from_sha, archived_at = EXCLUDED.archived_at, \
-                   change_class = EXCLUDED.change_class \
+                   change_class = EXCLUDED.change_class, correction = EXCLUDED.correction \
                  RETURNING id",
             )
             .bind(Uuid::new_v4())
@@ -3404,6 +3469,7 @@ impl SpecStore {
             .bind(&created_from_sha)
             .bind(change.archived_at)
             .bind(change.change_class.as_deref().map(str::trim).filter(|class| !class.is_empty()))
+            .bind(corrections.get(&change.slug).cloned())
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to upsert spec_change {:?}: {e}", change.slug)))?;
@@ -4466,9 +4532,9 @@ impl SpecStore {
     }
 
     pub async fn get_change_for_line(&self, system_id: Uuid, line_key: &str, slug: &str) -> Result<Option<StoredChange>> {
-        type ChangeRow = (Uuid, Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>, String);
-        let Some((id, source_repo_id, title, proposal, created_from_sha, archived_at, change_class)) = sqlx::query_as::<_, ChangeRow>(
-            "SELECT c.id, c.repo_id, c.title, c.proposal, c.created_from_sha, c.archived_at, c.change_class FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3))))",
+        type ChangeRow = (Uuid, Uuid, Option<String>, Option<String>, String, Option<DateTime<Utc>>, String, Option<serde_json::Value>);
+        let Some((id, source_repo_id, title, proposal, created_from_sha, archived_at, change_class, correction)) = sqlx::query_as::<_, ChangeRow>(
+            "SELECT c.id, c.repo_id, c.title, c.proposal, c.created_from_sha, c.archived_at, c.change_class, c.correction FROM spec_change c WHERE c.system_id = $1 AND c.slug = $2 AND (c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) OR (c.active_target_line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3) AND c.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') AND NOT EXISTS (SELECT 1 FROM spec_change selected WHERE selected.system_id = c.system_id AND selected.slug = c.slug AND selected.line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = $3))))",
         )
         .bind(system_id)
         .bind(slug)
@@ -4528,7 +4594,7 @@ impl SpecStore {
             .map(|(task_id, section, number, text, done, _position)| ChangeTask::new(section, number, text, done, Some(task_id)))
             .collect();
 
-        Ok(Some(StoredChange { source_repo_id: RepoId::new(source_repo_id), slug: slug.to_string(), title, proposal, created_from_sha, archived_at, change_class, deltas, tasks }))
+        Ok(Some(StoredChange { source_repo_id: RepoId::new(source_repo_id), slug: slug.to_string(), title, proposal, created_from_sha, archived_at, change_class, correction, deltas, tasks }))
     }
 }
 
@@ -5770,6 +5836,102 @@ mod tests {
         let row = store.list_repository_changes(system_id, "lifecycle-test").await.unwrap().pop().unwrap();
         assert_eq!(row.id, repository_change_id);
         assert_eq!(row.status, RepositoryChangeStatus::InProgress);
+    }
+
+    /// REQ-SDEL-002 (§3 of the owner decision 2026-12-13): the correction artifacts declared in
+    /// `change.yaml` are projected once, survive a repeated import of the same revision, are
+    /// replaced by a newer accepted revision, are simply absent for a historical change that never
+    /// declared them, and survive archival. The projection carries data only -- validation still
+    /// reads the file from git.
+    #[tokio::test]
+    async fn correction_artifacts_project_idempotently_and_survive_archival() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let (store, system_id, repo_id, _, _) = lifecycle_fixture(&pool).await;
+        // The change's own source repository, which the fixture created beside the implementation one.
+        let spec_repo = RepoId::new(
+            sqlx::query_scalar("SELECT repo_id FROM spec_change WHERE slug = 'lifecycle-test' AND system_id = $1")
+                .bind(system_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        );
+        let artifacts = || serde_json::json!({
+            "observed": "старое поведение",
+            "expected": "новое поведение",
+            "reproduction": "открыть ответ обычным пользователем",
+            "scope": "crates/spec proposal_check",
+            "verification": "red→green unit test",
+        });
+        let input = |archived_at: Option<DateTime<Utc>>| ParsedChangeInput {
+            slug: "lifecycle-test".to_string(),
+            title: None,
+            proposal: None,
+            created_from_sha: "correction-sha".to_string(),
+            archived_at,
+            change_class: Some("implementation_correction".to_string()),
+            repository_ids: vec![repo_id.as_uuid()],
+            deltas: vec![],
+            tasks: vec![ChangeTask::new(Some("Implementation".to_string()), Some("1.1".to_string()), "Correct it".to_string(), false, None)],
+        };
+        let write = |store: SpecStore, correction: Option<serde_json::Value>, archived_at: Option<DateTime<Utc>>| {
+            let corrections: HashMap<String, serde_json::Value> =
+                correction.map(|value| ("lifecycle-test".to_string(), value)).into_iter().collect();
+            async move { store.replace_changes_with_corrections(spec_repo, system_id, &[input(archived_at)], &corrections).await.unwrap() }
+        };
+        let read = |store: SpecStore| async move {
+            store.get_change(system_id, "lifecycle-test").await.unwrap().expect("the change is projected")
+        };
+
+        write(store.clone(), Some(artifacts()), None).await;
+        assert_eq!(read(store.clone()).await.correction, Some(artifacts()), "the first import projects the artifacts");
+
+        // The same revision pushed again: the projection is the same value, not a second copy.
+        write(store.clone(), Some(artifacts()), None).await;
+        assert_eq!(read(store.clone()).await.correction, Some(artifacts()), "a repeated import keeps the same projection");
+
+        // A later accepted revision that changes the artifacts replaces them.
+        let revised = serde_json::json!({"observed": "v2", "expected": "v2", "reproduction": "v2", "scope": "v2", "verification": "v2"});
+        write(store.clone(), Some(revised.clone()), None).await;
+        assert_eq!(read(store.clone()).await.correction, Some(revised), "a newer revision replaces the projection");
+
+        // A historical change that never declared a correction keeps NULL, not an empty object.
+        write(store.clone(), None, None).await;
+        assert_eq!(read(store.clone()).await.correction, None, "no correction projects as NULL");
+
+        // Archival is a lifecycle fact, not a content edit: the artifacts survive it.
+        let archived_at = Utc::now();
+        write(store.clone(), Some(artifacts()), Some(archived_at)).await;
+        let archived = read(store.clone()).await;
+        assert_eq!(archived.correction, Some(artifacts()), "archival keeps the correction");
+        assert!(archived.archived_at.is_some(), "the archival fact is projected too");
+    }
+
+    /// REQ-SDEL-002: the accepted text a MODIFIED delta is compared with is the requirement exactly
+    /// as the platform holds it -- its body plus its scenarios, in the same rendering a delta's own
+    /// text uses. An id the System holds no projection for has no text to compare with.
+    #[tokio::test]
+    async fn the_accepted_text_of_a_requirement_is_its_body_and_scenarios() {
+        let (store, repo_id) = store_with_repo().await;
+        let system_id = make_system(&store.db_pool).await;
+        let capability = Capability {
+            id: "correction".to_string(),
+            title: None,
+            purpose: None,
+            requirements: vec![Requirement {
+                id: stable("REQ-COR-001"),
+                name: "Old rule".to_string(),
+                text: "It MUST stay.".to_string(),
+                scenarios: vec![Scenario { name: "Old scenario".to_string(), text: "- **WHEN** a\n- **THEN** b".to_string(), id: String::new() }],
+            }],
+            findings: vec![],
+        };
+        store.replace_specs(repo_id, Some(system_id), SpecScope::System, "sha", &[capability]).await.unwrap();
+
+        let ids = vec!["REQ-COR-001".to_string(), "REQ-COR-404".to_string()];
+        let texts = store.accepted_requirement_texts(system_id, &ids).await.unwrap();
+        assert_eq!(texts.len(), 1, "only an id the System actually holds has accepted text: {texts:?}");
+        assert_eq!(texts["REQ-COR-001"], "It MUST stay.\n\n#### Scenario: Old scenario\n- **WHEN** a\n- **THEN** b");
+        assert!(store.accepted_requirement_texts(system_id, &[]).await.unwrap().is_empty(), "an empty request asks the database nothing");
     }
 
     #[tokio::test]
