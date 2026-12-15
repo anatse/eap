@@ -1186,17 +1186,17 @@ mod candidate_kept_scenario_tests {
             "## ADDED Requirements\n\n### Requirement: Live fixture gate\n<!-- id: REQ-CAG-012 -->\n{requirement_text}\n\n#### Scenario: {name}\n{VERIFY}\n{body}\n"
         );
         let (deltas, _) = spec::parse_delta_file("trace-cap", &content).expect("delta parses");
-        let delta = deltas.first().unwrap();
+        let delta = deltas.first().expect("fixture delta");
         let document = format!(
             "## Requirements\n### Requirement: {}\n<!-- id: {} -->\n{}\n",
             delta.name, delta.requirement_key, delta.text
         );
         let parsed = spec::parse("trace-cap", &document).expect("document parses");
-        let requirement = parsed.requirements.first().unwrap();
+        let requirement = parsed.requirements.first().expect("fixture requirement");
         TreeScenario {
             requirement: requirement.id.as_str().to_string(),
             requirement_text: requirement.text.clone(),
-            scenario: requirement.scenarios.first().unwrap().clone(),
+            scenario: requirement.scenarios.first().expect("fixture scenario").clone(),
         }
     }
 
