@@ -1278,6 +1278,19 @@ pub(crate) fn render_diff(diff: &TreeDiff) -> String {
 /// The production drain: one pass every idle interval, using the configured model gateway. Without
 /// a gateway no reviewer can run, so the task is not started at all (the runs wait in the queue).
 pub(crate) fn spawn(state: crate::AppState, validation: agentgw::AgentGateway) {
+    let fix_state = state.clone();
+    tokio::spawn(async move {
+        let mut cursor = None;
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            match crate::ai_review_fix::reconcile(&fix_state, cursor).await {
+                Ok(next) => cursor = next,
+                Err(error) => tracing::warn!(%error, "review fix reconciliation scan failed"),
+            }
+        }
+    });
     let Some(gateway) = state.model_gateway.clone() else {
         return;
     };
@@ -1315,6 +1328,9 @@ pub(crate) fn spawn(state: crate::AppState, validation: agentgw::AgentGateway) {
                     tracing::info!(%run_id, "AI review dry-run completed")
                 }
                 Ok(AiReviewDrainOutcome::Published { run_id, comment_id }) => {
+                    if let Err(error) = crate::ai_review_fix::enqueue_published(&state, run_id).await {
+                        tracing::warn!(%run_id, %error, "published AI review fixes could not be enqueued");
+                    }
                     tracing::info!(%run_id, %comment_id, "AI review run published")
                 }
                 Ok(AiReviewDrainOutcome::Refused { run_id, reason }) => {

@@ -943,6 +943,15 @@ pub async fn create_agent_run(
     {
         return error_response(Error::Other(format!("failed to persist managed agent identity: {error}")));
     }
+    if let Some(task_id) = fix_task
+        && let Err(error) = crate::ai_review_fix::bind_attempt(&state, repo_id, task_id, run.id).await
+    {
+        let _ = state.agent_runs.transition(
+            run.id, &subject, AgentRunStatus::Failed, Some("review fix admission refused"),
+            Some("review_fix_not_admitted"), &metadata::AgentRunUsageReport::default(),
+        ).await;
+        return error_response(error);
+    }
     let grant = match auth::pat::create_agent_scoped_for_run(
         &state.db_pool,
         &subject,
@@ -994,8 +1003,10 @@ pub async fn create_agent_run(
     // silently expand it.
     if let Ok(policy) = metadata::agent_autonomy_policy::resolve_for(
         &state.db_pool, repo_id, &task_tags, metadata::AutonomyMode::StrictControl, false,
-    ).await {
-        decision_json["autonomy_mode"] = serde_json::json!(policy.mode.as_str());
+    ).await
+        && let Some(decision) = decision_json.as_object_mut()
+    {
+        decision.insert("autonomy_mode".into(), serde_json::json!(policy.mode.as_str()));
     }
     if !replayed
         && let Err(error) = sqlx::query(
@@ -1024,16 +1035,6 @@ pub async fn create_agent_run(
             return error_response(error);
         }
     };
-    if let Some(task_id) = fix_task
-        && let Err(error) = crate::ai_review_fix::bind_attempt(&state, repo_id, task_id, run.id).await
-    {
-        let _ = auth::pat::revoke(&state.db_pool, grant.id, &subject).await;
-        let _ = state.agent_runs.transition(
-            run.id, &subject, AgentRunStatus::Failed, Some("review fix admission refused"),
-            Some("review_fix_not_admitted"), &metadata::AgentRunUsageReport::default(),
-        ).await;
-        return error_response(error);
-    }
     let mut response = match agent_run_response(&state, run).await {
         Ok(response) => response,
         Err(error) => return error_response(error),

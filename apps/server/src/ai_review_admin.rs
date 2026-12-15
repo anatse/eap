@@ -1067,7 +1067,8 @@ pub(crate) async fn record_ai_review_confirmation(
     let mut tx = metadata::ref_lock::acquire_many(
         &state.db_pool, &[repo.as_uuid(), mr.source_repo_id.as_uuid()],
     ).await.map_err(db_error)?;
-    let current: Option<(String, String, String, String, String, Option<Uuid>)> = sqlx::query_as(
+    type ConfirmationSnapshot = (String, String, String, String, String, Option<Uuid>);
+    let current: Option<ConfirmationSnapshot> = sqlx::query_as(
         "SELECT review.head_sha, review.base_sha, mr.source_branch, mr.target_branch, mr.title, review.process_id
          FROM ai_review_finding finding
          JOIN ai_review_run review ON review.id = finding.review_run_id
@@ -1110,6 +1111,9 @@ pub(crate) async fn record_ai_review_confirmation(
     .bind(comment_id).bind(subject)
     .execute(&mut *tx).await.map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
+    if let Err(error) = crate::ai_review_fix::enqueue(state, repo, mr_id, Some(comment_id)).await {
+        tracing::warn!(%repo, %mr_id, %comment_id, %error, "confirmed AI review fix could not be enqueued");
+    }
     Ok(())
 }
 

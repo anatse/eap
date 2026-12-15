@@ -45,7 +45,8 @@ impl AgentGateway {
         };
         let git_error = |error: common::Error| McpError::invalid_request(error.to_string(), None);
         let mut tx = metadata::ref_lock::acquire(&self.db_pool, repo.as_uuid()).await.map_err(db_error)?;
-        let snapshot: Option<(String, String, bool, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        type FixSnapshot = (String, String, bool, Option<Uuid>, Option<String>);
+        let snapshot: Option<FixSnapshot> = sqlx::query_as(
             "SELECT review.head_sha, review.base_sha, finding.confirmed_at IS NOT NULL,
                     attempt.evidence_execution_id, finding.requirement_id
              FROM ai_review_fix_attempt attempt
@@ -63,10 +64,10 @@ impl AgentGateway {
                AND mr.id = $4 AND mr.target_repo_id = $2 AND mr.source_repo_id = $2
                AND mr.source_branch = $5 AND mr.target_branch = $6 AND mr.status = 'open' AND NOT mr.is_draft
                AND attempt.applied_commit IS NULL
-               AND comment.category = 'issue' AND comment.review_state = 'open'
+               AND comment.category = 'issue' AND comment.review_state = 'open' AND finding.severity = 'critical'
                AND review.state = 'published' AND NOT review.dry_run
                AND generation.marker_present AND generation.generation = review.generation
-               AND rule.enabled AND finding.category = ANY(rule.auto_fix_categories)
+               AND rule.enabled AND rule.follow_up_tasks AND finding.category = ANY(rule.auto_fix_categories)
                AND (
                    (rule.trigger_mode = 'title' AND review.process_id IS NULL AND mr.title ILIKE '%AI Review%')
                    OR
