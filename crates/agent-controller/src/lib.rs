@@ -3541,3 +3541,10 @@ mod tests {
         );
     }
 }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ReviewFixCheckout {
+    pub merge_request_id: String,
+    pub source_branch: String,
+    pub head_sha: String,
+}

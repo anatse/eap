@@ -774,7 +774,8 @@ const UNDISPATCHED_GRACE_SECONDS: i64 = 30;
 async fn undispatched_tasks(pool: &sqlx::PgPool, grace_seconds: i64, repo_ids: &[Uuid]) -> Result<Vec<UndispatchedTask>, sqlx::Error> {
     sqlx::query_as::<_, UndispatchedTask>(
         "SELECT task.id AS task_id, task.repo_id, task.skill_tags,
-                (task.spec_change_task_id IS NOT NULL OR task.merge_request_id IS NOT NULL) AS coding_ready
+                (task.spec_change_task_id IS NOT NULL OR task.merge_request_id IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM ai_review_follow_up follow_up WHERE follow_up.fix_task_id = task.id)) AS coding_ready
            FROM agent_task task
           WHERE task.status = 'open'
             AND (task.execution_release IS NULL OR task.execution_release = 'released')

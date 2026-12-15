@@ -74,6 +74,10 @@ pub(super) fn routes() -> Router<AppState> {
             post(ai_review_admin::retry_mr_ai_review_stage),
         )
         .route(
+            "/repos/{id}/merge-requests/{mr_id}/ai-review-findings/{comment_id}/confirm",
+            post(ai_review_admin::confirm_ai_review_finding),
+        )
+        .route(
             "/repos/{id}/merge-requests/{mr_id}/ai-review-dry-runs",
             post(ai_review_admin::dry_run_ai_review),
         )

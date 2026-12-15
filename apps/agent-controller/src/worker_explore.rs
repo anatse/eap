@@ -1226,6 +1226,7 @@ pub(super) mod tests {
             repository_url: String::new(),
             base_ref: "master".into(),
             publish_base_ref: "master".into(),
+            review_fix: None,
             workspace: PathBuf::from("/nonexistent/explore-never-touches-the-disk"),
             model_url: format!("http://{model}"),
             model_id: "test-model".into(),

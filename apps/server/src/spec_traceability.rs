@@ -176,7 +176,7 @@ struct EvidenceLookup<'a> {
 /// repository task declaring the same context runs candidate-controlled code, so its
 /// execution must never satisfy this obligation: the evidence has to carry the server
 /// verifier's own producer marker, or it is not trusted at all.
-pub(crate) const SERVER_VERIFIED_CONTEXT: &str = "cag-stage-b-live";
+pub(crate) use agentgw::review_evidence::SERVER_VERIFIED_CONTEXT;
 
 /// Filters the succeeded executions of one SHA down to the ones whose producer is allowed to
 /// speak for the context they claim: a repository validation may attest a repository

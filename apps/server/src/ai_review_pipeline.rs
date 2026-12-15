@@ -538,6 +538,7 @@ mod tests {
             synthesizer_model: Some("synthesizer".to_owned()),
             token_budget: budget,
             follow_up_tasks: false,
+            auto_fix_categories: Vec::new(),
             reviewers: (0..reviewers)
                 .map(|index| AiReviewReviewer {
                     position: i16::try_from(index + 1).expect("test operation succeeds"),
@@ -742,7 +743,7 @@ mod tests {
         .expect("provider failure preserves completed reviewer output");
 
         assert_eq!(result.reviewers.len(), 1);
-        assert_eq!(result.reviewers[0].model, "reviewer-0");
+        assert_eq!(result.reviewers.first().expect("one reviewer result").model, "reviewer-0");
         assert!(result.synthesis.is_empty());
         assert!(matches!(
             result.failure,

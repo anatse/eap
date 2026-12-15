@@ -348,6 +348,8 @@ struct ManagedWorkerConfig {
     /// worker clones: a checkpoint continuation clones its restored branch but
     /// publishes onto the interrupted run's original base.
     publish_base_ref: String,
+    review_fix: Option<agent_controller_core::ReviewFixCheckout>,
+    review_fix_expected: bool,
     model_url: String,
     model_id: String,
     model_tool_call_mode: String,
@@ -456,6 +458,7 @@ struct ManagedCreateRequest<'a> {
     repository_change_id: &'a str,
     grant_token: Option<&'a str>,
     task_prompt: Option<&'a str>,
+    review_fix_expected: bool,
     resolved_skillsets: Option<&'a serde_json::Value>,
     worker_platform_base_url: &'a str,
     role: agent_controller_core::ProfileRole,
@@ -653,6 +656,8 @@ impl ManagedWorkerConfig {
             repository_url: env("APP_WORKER_REPOSITORY_URL").unwrap_or_default(),
             base_ref: base_ref.clone(),
             publish_base_ref: env("AGENT_WORKER_PUBLISH_BASE_REF").unwrap_or(base_ref),
+            review_fix: None,
+            review_fix_expected: false,
             model_url: model("APP_WORKER_MODEL_URL", deployment.map(|d| d.base_url.clone()))?,
             model_id: model("APP_WORKER_MODEL_ID", deployment.map(|d| d.model_id.clone()))?,
             model_tool_call_mode: tool_call_mode,
@@ -818,6 +823,7 @@ pub struct ResumedWorkspace {
 
 #[derive(Debug, Deserialize)]
 struct AgentRunStatusResponse {
+    review_fix: Option<agent_controller_core::ReviewFixCheckout>,
     status: String,
     #[serde(default)]
     outcome: Option<String>,
@@ -1191,6 +1197,7 @@ impl KubernetesJobClient {
             repository_change_id,
             grant_token,
             task_prompt,
+            review_fix_expected,
             resolved_skillsets,
             worker_platform_base_url,
             role,
@@ -1220,6 +1227,7 @@ impl KubernetesJobClient {
             .map(serde_json::Value::to_string);
         apply_run_limits(&mut worker_config, spec);
         worker_config.worker_mode = worker_mode_for(role).into();
+        worker_config.review_fix_expected = review_fix_expected;
         worker_config.max_model_rounds = max_model_rounds;
         worker_config.max_tool_calls = max_tool_calls;
         worker_config.process = process;
@@ -1475,6 +1483,7 @@ impl KubernetesJobClient {
         worker_config.max_model_rounds = recovery.max_model_rounds;
         worker_config.max_tool_calls = recovery.max_tool_calls;
         let task = PlatformTaskClient::task_details(platform, &recovery.repo_id, &recovery.task_id).await?;
+        worker_config.review_fix_expected = task.skill_tags.iter().any(|tag| tag == "ai-review-fix");
         worker_config.stage_skillsets = task.resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(|pins| pins.to_string());
@@ -2337,6 +2346,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_REPOSITORY_URL", "value": worker_config.repository_url},
             {"name": "AGENT_WORKER_BASE_REF", "value": worker_config.base_ref},
             {"name": "AGENT_WORKER_PUBLISH_BASE_REF", "value": worker_config.publish_base_ref},
+            {"name": "AGENT_WORKER_REVIEW_FIX", "value": worker_config.review_fix.as_ref().map(|fix| serde_json::json!(fix).to_string()).unwrap_or_default()},
             {"name": "AGENT_WORKER_WORKSPACE", "value": "/workspace"},
             {"name": "AGENT_WORKER_MODEL_URL", "value": worker_config.model_url},
             {"name": "AGENT_WORKER_MODEL_ID", "value": worker_config.model_id},
@@ -3289,8 +3299,19 @@ impl PlatformTaskClient {
         run_secret: &str,
     ) -> anyhow::Result<bool> {
         let gateway_url = config.gateway_url.clone();
-        let Some(gateway_url) = gateway_url.as_deref().map(str::trim).filter(|url| !url.is_empty()) else { return Ok(false) };
+        let gateway_url = gateway_url.as_deref().map(str::trim).filter(|url| !url.is_empty());
+        if gateway_url.is_none() && !config.review_fix_expected {
+            return Ok(false);
+        }
         let run = self.agent_run_status(repo_id, run_id).await?;
+        if config.review_fix_expected && run.review_fix.is_none() {
+            anyhow::bail!("managed review fix has no bound checkout");
+        }
+        if let Some(fix) = run.review_fix {
+            config.base_ref.clone_from(&fix.source_branch);
+            config.review_fix = Some(fix);
+        }
+        let Some(gateway_url) = gateway_url else { return Ok(false) };
         if !matches!(run.gateway_mode.as_deref(), Some("shadow" | "enforce")) { return Ok(false) }
         let deployment_id = run.deployment_catalog_entity_id.as_deref()
             .filter(|id| !id.is_empty()).ok_or_else(|| anyhow::anyhow!("gateway run has no pinned deployment identity"))?;
@@ -4054,7 +4075,7 @@ async fn reconcile_managed_intents(
             }
         }
 
-        let (run_id, grant_token, task_id, repository_change_id, task_prompt, resolved_skillsets) =
+        let (run_id, grant_token, task_id, repository_change_id, task_prompt, resolved_skillsets, review_fix_expected) =
             if let Some(run_id) = intent.run_id.clone() {
             match end_intent_whose_run_cannot_start(client, &intent, &run_id, None).await {
                 Ok(true) => {
@@ -4092,6 +4113,7 @@ async fn reconcile_managed_intents(
                 task.repository_change_id,
                 Some(task.description),
                 task.resolved_skillsets,
+                task.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
             )
         } else {
             let (run, task) = match client
@@ -4161,6 +4183,7 @@ async fn reconcile_managed_intents(
                 task.repository_change_id,
                 Some(task.description),
                 task.resolved_skillsets,
+                task.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
             )
         };
 
@@ -4206,6 +4229,7 @@ async fn reconcile_managed_intents(
                     repository_change_id: &repository_change_id,
                     grant_token: grant_token.as_deref(),
                     task_prompt: task_prompt.as_deref(),
+                    review_fix_expected,
                     resolved_skillsets: resolved_skillsets.as_ref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
@@ -4576,6 +4600,7 @@ async fn reconcile_managed_retries(
                 repository_change_id,
                 grant_token: run.grant_token.as_deref(),
                 task_prompt: Some(&task.description),
+                review_fix_expected: task.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
                 resolved_skillsets: task.resolved_skillsets.as_ref(),
                 worker_platform_base_url,
                 role: selection.runtime.role,
@@ -4970,6 +4995,7 @@ async fn dispatch_managed_plan(
                         repository_change_id: &repository_change_id,
                         grant_token: grant_token.as_deref(),
                         task_prompt: task_prompt.as_deref(),
+                        review_fix_expected: plan.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
                         resolved_skillsets: resolved_skillsets.as_ref(),
                         worker_platform_base_url: &worker_url,
                         role,
@@ -5340,7 +5366,7 @@ mod tests {
     /// server, or an attempt that did nothing would end the chain as a success.
     #[test]
     fn a_completed_verified_noop_goes_to_the_server_for_its_decision() {
-        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None, deployment_version: None };
+        let run = |status: &str, outcome: Option<&str>| AgentRunStatusResponse { review_fix: None, status: status.into(), outcome: outcome.map(str::to_owned), agent_task_id: None, gateway_mode: None, deployment_catalog_entity_id: None, deployment_version: None };
         assert!(continues_after_run(&run("completed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("verified_noop"))));
         assert!(continues_after_run(&run("failed", Some("failed"))));
@@ -6226,7 +6252,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: recovery.workspace.branch.clone(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None, review_fix_expected: false,
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
@@ -6292,7 +6318,7 @@ mod tests {
     fn test_worker_config() -> ManagedWorkerConfig {
         ManagedWorkerConfig {
             platform_url: "https://platform.internal:8080".into(), repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
-            base_ref: "master".into(), publish_base_ref: "master".into(), model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
+            base_ref: "master".into(), publish_base_ref: "master".into(), review_fix: None, review_fix_expected: false, model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(), model_secret_key: "api_key".into(), task_prompt: "Implement the task".into(),
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             compile_check_command: String::new(),
@@ -6720,7 +6746,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None, review_fix_expected: false,
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),
@@ -6829,7 +6855,7 @@ mod tests {
             platform_url: "https://platform.internal:8080".into(),
             repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None, review_fix_expected: false,
             model_url: "https://model.internal/v1".into(),
             model_id: "internal-model".into(),
             model_secret_name: "model-credentials".into(),

@@ -27,6 +27,8 @@ const MAX_LIMIT: i64 = 200;
 
 #[derive(Debug, Serialize)]
 pub struct AgentRunResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) review_fix: Option<crate::ai_review_fix::ReviewFixCheckout>,
     pub id: Uuid,
     pub repo_id: Uuid,
     pub system_id: Option<Uuid>,
@@ -191,6 +193,7 @@ impl From<AgentRun> for AgentRunResponse {
             policy_decision_id: None,
             risk_class: None,
             grant_token: None,
+            review_fix: None,
             diagnostics: None,
             waiting_external_operation: None,
         }
@@ -226,7 +229,9 @@ async fn agent_run_response(state: &AppState, run: AgentRun) -> Result<AgentRunR
     } else {
         None
     };
+    let review_fix = crate::ai_review_fix::checkout_for_run(&state.db_pool, run.id).await?;
     let mut response = AgentRunResponse::from(run);
+    response.review_fix = review_fix;
     if let Some((id, risk_class)) = policy {
         response.policy_decision_id = Some(id);
         response.risk_class = Some(risk_class);
@@ -791,6 +796,13 @@ pub async fn create_agent_run(
         profile_allowed_tools.as_deref(),
         process_tools.as_deref(),
     );
+    let fix_task = request.agent_task_id.filter(|_| task_tags.iter().any(|tag| tag == "ai-review-fix"));
+    if fix_task.is_some()
+        && (request.harness != "managed"
+            || !grant_scope.tool_allowlist.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "apply_review_fix")))
+    {
+        return error_response(Error::Forbidden("the fix task requires a managed profile authorized for apply_review_fix".into()));
+    }
     if grant_scope.repo_ids.as_ref().is_some_and(Vec::is_empty)
         || grant_scope.tool_allowlist.as_ref().is_some_and(Vec::is_empty)
     {
@@ -931,6 +943,15 @@ pub async fn create_agent_run(
     {
         return error_response(Error::Other(format!("failed to persist managed agent identity: {error}")));
     }
+    if let Some(task_id) = fix_task
+        && let Err(error) = crate::ai_review_fix::bind_attempt(&state, repo_id, task_id, run.id).await
+    {
+        let _ = state.agent_runs.transition(
+            run.id, &subject, AgentRunStatus::Failed, Some("review fix admission refused"),
+            Some("review_fix_not_admitted"), &metadata::AgentRunUsageReport::default(),
+        ).await;
+        return error_response(error);
+    }
     let grant = match auth::pat::create_agent_scoped_for_run(
         &state.db_pool,
         &subject,
@@ -982,8 +1003,10 @@ pub async fn create_agent_run(
     // silently expand it.
     if let Ok(policy) = metadata::agent_autonomy_policy::resolve_for(
         &state.db_pool, repo_id, &task_tags, metadata::AutonomyMode::StrictControl, false,
-    ).await {
-        decision_json["autonomy_mode"] = serde_json::json!(policy.mode.as_str());
+    ).await
+        && let Some(decision) = decision_json.as_object_mut()
+    {
+        decision.insert("autonomy_mode".into(), serde_json::json!(policy.mode.as_str()));
     }
     if !replayed
         && let Err(error) = sqlx::query(

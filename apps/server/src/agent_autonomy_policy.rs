@@ -64,6 +64,7 @@ async fn authorize(state: &AppState, headers: &HeaderMap, resource: Resource, ac
     Ok(claims)
 }
 
+#[allow(clippy::result_large_err)] // The handlers already return the API error response directly.
 async fn effective(state: &AppState, repo_id: RepoId) -> Result<Json<EffectiveAutonomyPolicyResponse>, axum::response::Response> {
     metadata::agent_autonomy_policy::resolve_for(&state.db_pool, repo_id, &[], AutonomyMode::StrictControl, false)
         .await

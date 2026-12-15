@@ -407,6 +407,9 @@ impl AgentGateway {
                 .skill_tags,
             None => Vec::new(),
         };
+        if task_tags.iter().any(|tag| tag == "ai-review-fix") {
+            return Err(McpError::invalid_request("review fix runs are admitted by managed dispatch", None));
+        }
         let process_tools = match params.agent_task_id {
             Some(task_id) => pinned_process_tools_for_task(&self.db_pool, task_id).await
                 .map_err(|error| McpError::internal_error(format!("failed to read the chain's process for the run scope: {error}"), None))?,

@@ -63,7 +63,16 @@ pub async fn handler(
     // here, before repository resolution even runs (`authenticate_or_anonymous`'s
     // own doc: presenting-but-failing must never silently downgrade to
     // anonymous).
-    let claims = match authn::authenticate_or_anonymous(&state, &headers).await {
+    let git_fetch = path.split_once(".git/").is_some_and(|(_, operation)| {
+        (method == Method::POST && operation == "git-upload-pack")
+            || (method == Method::GET && operation == "info/refs" && uri.query() == Some("service=git-upload-pack"))
+    });
+    let identity = if git_fetch {
+        authn::authenticate_git_fetch(&state, &headers).await
+    } else {
+        authn::authenticate_or_anonymous(&state, &headers).await
+    };
+    let claims = match identity {
         Ok(claims) => claims,
         Err(response) => return response,
     };

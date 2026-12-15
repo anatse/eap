@@ -666,8 +666,7 @@ mod tests {
         assert_eq!(cfg.continuation_pack_max_bytes, 32 * 1024);
         assert!(cfg.validate().is_ok(), "the defaults are a valid configuration");
 
-        let mut bad = AppConfig::default();
-        bad.checkpoint_max_artifacts = 0;
+        let bad = AppConfig { checkpoint_max_artifacts: 0, ..AppConfig::default() };
         assert!(bad.validate().unwrap_err().contains("APP_CHECKPOINT_MAX_ARTIFACTS"));
 
         let mut bad = AppConfig::default();

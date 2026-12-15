@@ -203,6 +203,14 @@ pub struct ProposeFileChangeOutput {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ApplyReviewFixParams {
+    pub repo_id: Uuid,
+    pub merge_request_id: Uuid,
+    pub files: Vec<FileChangeParam>,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DeleteBranchParams {
     pub repo_id: Uuid,
     /// The branch's short name (`"agent/claude/some-topic"`, never

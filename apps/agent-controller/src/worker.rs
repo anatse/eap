@@ -788,6 +788,8 @@ impl std::fmt::Display for StopRequested {
 
 impl std::error::Error for StopRequested {}
 
+use agent_controller_core::ReviewFixCheckout;
+
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
     pub mode: WorkerMode,
@@ -803,6 +805,7 @@ pub struct WorkerConfig {
     /// checkpoint continuation clones its restored branch but publishes onto
     /// the interrupted run's original base.
     pub publish_base_ref: String,
+    pub review_fix: Option<ReviewFixCheckout>,
     pub workspace: PathBuf,
     pub model_url: String,
     pub model_id: String,
@@ -930,6 +933,8 @@ impl WorkerConfig {
             repository_url: coding_only("AGENT_WORKER_REPOSITORY_URL")?,
             base_ref: base_ref.clone(),
             publish_base_ref: env::var("AGENT_WORKER_PUBLISH_BASE_REF").unwrap_or(base_ref),
+            review_fix: env::var("AGENT_WORKER_REVIEW_FIX").ok().filter(|value| !value.is_empty())
+                .map(|value| serde_json::from_str(&value)).transpose().context("invalid review fix checkout")?,
             workspace: PathBuf::from(
                 env::var("AGENT_WORKER_WORKSPACE").unwrap_or_else(|_| "/tmp/workspace".into()),
             ),
@@ -2664,6 +2669,11 @@ impl Worker {
             workspace: self.config.workspace.display().to_string(),
         });
         self.prepare_checkout().await?;
+        if let Some(fix) = &self.config.review_fix
+            && self.head_sha().await? != fix.head_sha
+        {
+            bail!("review fix source moved before the worker checked it out");
+        }
         self.emit(HarnessEvent::CheckoutCompleted {
             reference: self.config.base_ref.clone(),
         });
@@ -2671,8 +2681,10 @@ impl Worker {
         // checkpoint of an earlier attempt is put back, so neither can change them.
         self.apply_repo_settings().await?;
         self.mcp.initialize().await?;
-        self.restore_best_checkpoint().await?;
-        self.checkpoint_workspace("checkout completed").await?;
+        if self.config.review_fix.is_none() {
+            self.restore_best_checkpoint().await?;
+            self.checkpoint_workspace("checkout completed").await?;
+        }
         let mcp_tools = permitted_worker_mcp_tools(self.mcp.tools().await?);
         let tools = local_tool_definitions()
             .into_iter()
@@ -2713,18 +2725,28 @@ impl Worker {
         };
         if !changed && !uncommitted && !restored_work {
             let reason = "check passed and the model produced no workspace diff";
+            let outcome = if self.config.review_fix.is_some() { "review_fix_no_progress" } else { "verified_noop" };
             self.emit(HarnessEvent::NoOp {
                 reason: reason.into(),
             });
-            self.report_terminal("completed", reason, "verified_noop").await?;
+            self.report_terminal("completed", reason, outcome).await?;
             self.emit(HarnessEvent::Finished {
-                outcome: "verified_noop".into(),
+                outcome: outcome.into(),
             });
             return Ok(());
         }
         let sha = if uncommitted { self.commit_workspace().await? } else { self.head_sha().await? };
         self.emit(HarnessEvent::Committed { sha: sha.clone() });
         let (branch, merge_request_id, published_commit) = self.publish_artifact(&sha).await?;
+        if self.config.review_fix.is_some() {
+            self.report_terminal(
+                "completed",
+                &format!("applied review fix {published_commit} in {branch} for merge request {merge_request_id}"),
+                "review_fix_applied",
+            ).await?;
+            self.emit(HarnessEvent::Finished { outcome: "review_fix_applied".into() });
+            return Ok(());
+        }
         self.emit(HarnessEvent::MergeRequestOpened {
             id: merge_request_id.clone(),
             commit: published_commit.clone(),
@@ -2745,6 +2767,18 @@ impl Worker {
         let files = self.changed_files().await?;
         if files.is_empty() {
             bail!("workspace commit {commit} contains no changed files");
+        }
+        if let Some(fix) = &self.config.review_fix {
+            let applied = self.mcp.call("mcp__apply_review_fix", json!({
+                "repo_id": self.config.repository_id,
+                "merge_request_id": fix.merge_request_id,
+                "message": "managed worker: apply confirmed review fix",
+                "files": files,
+            })).await.context("apply managed review fix")?;
+            let result = structured_result(&applied);
+            let branch = result["branch"].as_str().ok_or_else(|| anyhow!("apply_review_fix returned no branch"))?;
+            let commit = result["commit"].as_str().ok_or_else(|| anyhow!("apply_review_fix returned no commit"))?;
+            return Ok((branch.to_owned(), fix.merge_request_id.clone(), commit.to_owned()));
         }
         let branch = format!("agent/managed/{}", self.config.agent_run_id);
         let proposed = self
@@ -5453,7 +5487,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None,
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -5523,7 +5557,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None,
             workspace,
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -5608,7 +5642,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None,
             workspace,
             model_url: "https://model".into(),
             model_id: "internal-coder".into(),
@@ -7243,6 +7277,31 @@ mod tests {
         fs::remove_dir_all(source).unwrap();
     }
 
+    #[tokio::test]
+    async fn review_fix_worker_publishes_the_patch_to_the_bound_merge_request() {
+        let workspace = git_checkout("review-fix", &[("src/lib.rs", "pub const VALUE: u8 = 1;\n".into())]);
+        let (platform, calls) = mock_platform_answering(json!({})).await;
+        let mut worker = evidence_worker(workspace.clone(), "http://127.0.0.1:1");
+        worker.config.platform_url = platform;
+        worker.config.review_fix = Some(super::ReviewFixCheckout {
+            merge_request_id: "existing-review-mr".into(),
+            source_branch: "feature".into(),
+            head_sha: worker.head_sha().await.unwrap(),
+        });
+        worker.mcp = super::McpBridge::new(&worker.config).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "pub const VALUE: u8 = 2;\n").unwrap();
+        let commit = worker.commit_workspace().await.unwrap();
+
+        let (branch, mr, sha) = worker.publish_artifact(&commit).await.unwrap();
+        assert_eq!((branch.as_str(), mr.as_str(), sha.as_str()), ("feature", "existing-review-mr", "deadbeef"));
+        let calls = calls.lock().unwrap();
+        let names: Vec<_> = calls.iter().filter_map(|call| call["name"].as_str()).collect();
+        assert_eq!(names, ["apply_review_fix"]);
+        assert_eq!(calls[0]["arguments"]["merge_request_id"], "existing-review-mr");
+        assert_eq!(calls[0]["arguments"]["files"][0]["path"], "src/lib.rs");
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
     /// The continuation publishes the change the platform restored, not a new
     /// commit: the tree is clean, so `commit_workspace` would fail and the
     /// no-op guard would drop the artifact. The proposal targets the original
@@ -7860,6 +7919,7 @@ mod tests {
                     Some("prove_task_evidence") => declared.clone(),
                     Some("get_best_checkpoint") => best.clone(),
                     Some("propose_file_change") => json!({ "branch": "agent/managed/test", "commit": "deadbeef" }),
+                    Some("apply_review_fix") => json!({ "branch": "feature", "commit": "deadbeef" }),
                     Some("open_merge_request") => json!({ "id": "mr-1" }),
                     _ => json!({ "id": "checkpoint" }),
                 };
@@ -9690,7 +9750,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None,
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"),
             model_id: "internal-coder".into(),
@@ -9735,7 +9795,7 @@ mod tests {
         let config = WorkerConfig {
             mode: WorkerMode::Propose,
             repository_id: "repo".into(), agent_run_id: "run".into(), agent_task_id: "task".into(), repository_change_id: "change".into(),
-            platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), publish_base_ref: "master".into(), workspace: PathBuf::from("/tmp/workspace"),
+            platform_url: "https://platform".into(), platform_token: "secret".into(), repository_url: "https://git/repo".into(), base_ref: "master".into(), publish_base_ref: "master".into(), review_fix: None, workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"), model_id: "compatible-model".into(), model_api_key: "secret".into(), model_tool_call_mode: ModelToolCallMode::Standard, gateway_mode: GatewayMode::Direct, model_request_timeout: std::time::Duration::from_secs(180),
             max_model_rounds: 32, max_tool_calls: 256,
             task_prompt: "write proposal".into(), check_command: Vec::new(), proof_stages: Vec::new(), evidence_test_command: Vec::new(), validation_image: None, allowed_commands: Vec::new(), max_command_seconds: 30, command_hard_cap_seconds: 3600, tls_insecure: false, skills: None, stage_skillsets: Vec::new(), history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None,
@@ -9775,7 +9835,7 @@ mod tests {
             platform_token: "secret".into(),
             repository_url: "https://git/repo".into(),
             base_ref: "master".into(),
-            publish_base_ref: "master".into(),
+            publish_base_ref: "master".into(), review_fix: None,
             workspace: PathBuf::from("/tmp/workspace"),
             model_url: format!("http://{address}"),
             model_id: "qwen2.5-coder:1.5b-instruct".into(),

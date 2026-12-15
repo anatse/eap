@@ -135,6 +135,7 @@ async fn fixture(budget: i64) -> Fixture {
                 synthesizer_model: Some(synthesizer),
                 token_budget: Some(budget),
                 follow_up_tasks: true,
+                auto_fix_categories: None,
                 reviewers: vec![
                     NewAiReviewReviewer { model: first_reviewer, focus: "correctness".to_owned(), skills: vec![] },
                     NewAiReviewReviewer { model: second_reviewer, focus: "tests".to_owned(), skills: vec![] },
@@ -221,6 +222,145 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_the_source() {
+    use base64::Engine as _;
+    use metadata::agent_run_path_policy::{AgentRunPathPolicyRepository, PostgresAgentRunPathPolicyRepository};
+
+    let f = fixture(10_000_000).await;
+    let owner = "review-fix-test-owner";
+    bind_and_invalidate(&f.state, f.org_id, owner, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    PostgresAgentRunPathPolicyRepository::new(f.pool.clone())
+        .set_repo(f.repo, &["a.rs".into()], Some(owner)).await.unwrap();
+    let app = build_app(f.state.clone());
+    let session = mcp_initialize(&app).await;
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    let review = f.enqueue(generation, &f.head).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { .. }));
+    let comment: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_finding WHERE review_run_id = $1")
+        .bind(review).fetch_one(&f.pool).await.unwrap();
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, comment, owner).await.unwrap();
+    let human = auth::pat::create(&f.pool, owner, "fixture operator", None).await.unwrap();
+    let human = format!("Bearer {}", human.token);
+    let run = mcp_call_tool(&app, &session, Some(&human), "create_agent_run", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "harness": "codex"
+    })).await;
+    let run_id: Uuid = serde_json::from_value(run["result"]["structuredContent"]["id"].clone())
+        .unwrap_or_else(|_| panic!("could not create test run: {}", run["error"]));
+    let started = mcp_call_tool(&app, &session, Some(&human), "transition_agent_run", serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "run_id": run_id, "status": "running"
+    })).await;
+    assert_eq!(started["result"]["structuredContent"]["status"], "running", "{started}");
+    let scope = agentgw::run_scope_for_task(
+        f.repo, &auth::pat::AgentScope::default(), &["ai-review-fix".into()],
+        Some(&["apply_review_fix".into()]),
+    );
+    let grant = auth::pat::create_agent_scoped_for_run(&f.pool, owner, "fixture fix grant", None, scope, run_id).await.unwrap();
+    f.state.agent_runs.set_grant_id(run_id, owner, grant.id).await.unwrap();
+    let bearer = format!("Bearer {}", grant.token);
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", grant.token)));
+    let clone_path: String = sqlx::query_scalar(
+        "SELECT org.path::text || '/' || repo.path FROM repository repo JOIN organization org ON org.id = repo.org_id WHERE repo.id = $1",
+    ).bind(f.repo.as_uuid()).fetch_one(&f.pool).await.unwrap();
+    for (service, expected) in [("git-upload-pack", StatusCode::OK), ("git-receive-pack", StatusCode::FORBIDDEN)] {
+        let response = app.clone().oneshot(Request::builder()
+            .uri(format!("/{clone_path}.git/info/refs?service={service}"))
+            .header("authorization", &basic)
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), expected, "{service}");
+    }
+    let merge_uri = format!("/repos/{}/merge-requests/{}/merge", f.repo, f.mr);
+    let (status, body) = post_json_as(&app, Some(&basic), &merge_uri, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let params = serde_json::json!({
+        "repo_id": f.repo.as_uuid(), "merge_request_id": f.mr, "message": "Fix the finding",
+        "files": [{"path":"a.rs","content":"corrected\n"}]
+    });
+    let apply = || mcp_call_tool(&app, &session, Some(&bearer), "apply_review_fix", params.clone());
+
+    let unbound = apply().await;
+    assert!(unbound.to_string().contains("no longer authorized"), "{unbound}");
+    sqlx::query("INSERT INTO ai_review_fix_attempt (agent_run_id, finding_comment_id) VALUES ($1, $2)")
+        .bind(run_id).bind(comment).execute(&f.pool).await.unwrap();
+    let checkout = crate::ai_review_fix::checkout_for_run(&f.pool, run_id).await.unwrap().unwrap();
+    assert_eq!(serde_json::to_value(checkout).unwrap(), serde_json::json!({
+        "merge_request_id": f.mr, "source_branch": "feature", "head_sha": f.head,
+    }));
+    let denied = apply().await;
+    assert!(denied.to_string().contains("no longer authorized"), "{denied}");
+    sqlx::query("UPDATE ai_review_rule SET auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = false WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    let revoked = apply().await;
+    assert!(revoked.to_string().contains("no longer authorized"), "{revoked}");
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE ai_review_finding SET confirmed_at = NULL, confirmed_by = NULL WHERE comment_id = $1")
+        .bind(comment).execute(&f.pool).await.unwrap();
+    let unconfirmed = apply().await;
+    assert!(unconfirmed.to_string().contains("no longer has current confirmation"), "{unconfirmed}");
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, comment, owner).await.unwrap();
+    sqlx::query("UPDATE merge_request SET is_draft = true WHERE id = $1")
+        .bind(f.mr).execute(&f.pool).await.unwrap();
+    let draft = apply().await;
+    assert!(draft.to_string().contains("no longer authorized"), "{draft}");
+    sqlx::query("UPDATE merge_request SET is_draft = false WHERE id = $1")
+        .bind(f.mr).execute(&f.pool).await.unwrap();
+    f.state.merge_requests.close(f.mr).await.unwrap();
+    let closed = apply().await;
+    assert!(closed.to_string().contains("no longer authorized"), "{closed}");
+    f.state.merge_requests.reopen(f.mr).await.unwrap();
+    let old_base = common::Oid::new(f.base.clone()).unwrap();
+    let old_head = common::Oid::new(f.head.clone()).unwrap();
+    f.state.git_backend.update_ref(f.repo, "refs/heads/main", old_base.clone(), old_head.clone()).await.unwrap();
+    let stale = apply().await;
+    assert!(stale.to_string().contains("head or merge base changed"), "{stale}");
+    let feature = || crate::merge_requests::resolve_branch_tip(f.state.git_backend.as_ref(), f.repo, "feature");
+    assert_eq!(feature().await.unwrap(), old_head);
+    f.state.git_backend.update_ref(f.repo, "refs/heads/main", old_head.clone(), old_base.clone()).await.unwrap();
+
+    f.state.git_backend.update_ref(f.repo, "refs/heads/feature", old_head.clone(), old_base.clone()).await.unwrap();
+    let stale_head = apply().await;
+    assert!(stale_head.to_string().contains("head or merge base changed"), "{stale_head}");
+    assert_eq!(feature().await.unwrap(), old_base);
+    f.state.git_backend.update_ref(f.repo, "refs/heads/feature", old_base.clone(), old_head).await.unwrap();
+
+    let applied = apply().await;
+    let commit = applied["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("{applied}"));
+    assert_eq!(feature().await.unwrap().as_str(), commit);
+    assert_eq!(crate::merge_requests::resolve_branch_tip(f.state.git_backend.as_ref(), f.repo, "main").await.unwrap(), old_base);
+    let repeated = apply().await;
+    assert!(repeated.to_string().contains("no longer authorized"), "{repeated}");
+    assert_eq!(feature().await.unwrap().as_str(), commit);
+
+    let payload: serde_json::Value = sqlx::query_scalar(
+        "SELECT payload FROM outbox WHERE repo_id = $1 AND topic = $2 AND payload->>'new' = $3",
+    )
+    .bind(f.repo.as_uuid()).bind(crate::events::REPOSITORY_UPDATED_TOPIC).bind(commit)
+    .fetch_one(&f.pool).await.unwrap();
+    let trigger = crate::ai_review_trigger::AiReviewTriggerDeps {
+        rules: &rules,
+        check_runs: f.state.check_runs.as_ref(),
+        merge_requests: f.state.merge_requests.as_ref(),
+        git_backend: f.state.git_backend.as_ref(),
+        metadata: f.state.metadata.as_ref(),
+        organizations: f.state.organizations.as_ref(),
+    };
+    assert!(matches!(
+        crate::ai_review_trigger::handle(
+            &trigger, crate::events::REPOSITORY_UPDATED_TOPIC, &serde_json::to_vec(&payload).unwrap(),
+        ).await,
+        crate::dlq::HandlerOutcome::Handled
+    ));
+    let AiReviewDrainOutcome::Published { run_id, .. } = f.drain().await else {
+        panic!("a source-branch fix must trigger a new review");
+    };
+    assert_ne!(run_id, review);
+    assert_eq!(rules.get_run(run_id).await.unwrap().unwrap().head_sha, commit);
+}
+
+#[tokio::test]
 async fn a_published_run_is_real_model_calls_one_summary_and_a_retry_does_nothing() {
     let fixture = fixture(10_000_000).await;
     let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
@@ -267,7 +407,7 @@ async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call
     let fixture = fixture(10_000_000).await;
     let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
     let generation = rules.observe_title(fixture.repo, fixture.mr, true).await.unwrap().generation;
-    fixture.enqueue(generation, &fixture.head).await;
+    let run_id = fixture.enqueue(generation, &fixture.head).await;
     assert!(matches!(fixture.drain().await, AiReviewDrainOutcome::Published { .. }));
 
     let task = PostgresAgentTaskRepository::new(fixture.pool.clone())
@@ -288,8 +428,10 @@ async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call
         .bind(fixture.repo.as_uuid()).bind(fixture.mr).execute(&fixture.pool).await.unwrap();
     sqlx::query("UPDATE ai_review_summary SET created_at = now() - interval '2 days' WHERE repo_id = $1 AND mr_id = $2")
         .bind(fixture.repo.as_uuid()).bind(fixture.mr).execute(&fixture.pool).await.unwrap();
-    let audit_before: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call'")
-        .fetch_one(&fixture.pool).await.unwrap();
+    let audit_sql = "SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call' AND payload->>'run_id' = $1";
+    let audit_before: i64 = sqlx::query_scalar(audit_sql)
+        .bind(run_id.to_string()).fetch_one(&fixture.pool).await.unwrap();
+    assert!(audit_before > 0);
     let comment_id: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_summary WHERE repo_id = $1 AND mr_id = $2")
         .bind(fixture.repo.as_uuid()).bind(fixture.mr).fetch_one(&fixture.pool).await.unwrap();
 
@@ -307,8 +449,8 @@ async fn ai_review_retention_scrubs_results_and_summary_but_keeps_links_and_call
         .bind(comment_id).fetch_one(&fixture.pool).await.unwrap();
     assert_eq!(summary_body, "[AI review content expired]");
     assert_eq!(comment, ("[AI review content expired]".to_owned(), comment_id));
-    let audit_after: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_event WHERE event_type = 'managed-review-model-call'")
-        .fetch_one(&fixture.pool).await.unwrap();
+    let audit_after: i64 = sqlx::query_scalar(audit_sql)
+        .bind(run_id.to_string()).fetch_one(&fixture.pool).await.unwrap();
     assert_eq!(audit_after, audit_before, "model-call audit remains intact");
 }
 
@@ -371,6 +513,8 @@ async fn unverified_critical_findings_are_advisory_under_required_review() {
 #[tokio::test]
 async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
     let f = fixture(10_000_000).await;
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true, auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
     f.state.branch_protection.create_rule(
         Uuid::new_v4(), f.repo, "main", false, true, 0, 0,
         &[crate::ai_review_check::REQUIRED_CONTEXT.to_owned()], &[],
@@ -427,6 +571,48 @@ async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
     let mr = f.state.merge_requests.get(f.mr).await.unwrap();
     assert!(!crate::merge_requests::evaluate_merge_gate_for(&f.state, &mr).await.unwrap().allowed);
 
+    crate::ai_review_fix::reconcile(&f.state, None).await.unwrap();
+    crate::ai_review_fix::enqueue_published(&f.state, run).await.unwrap();
+    let (follow_up, task): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT task_id, fix_task_id FROM ai_review_follow_up WHERE repo_id = $1 AND mr_id = $2",
+    )
+    .bind(f.repo.as_uuid()).bind(f.mr).fetch_one(&f.pool).await.unwrap();
+    assert_ne!(follow_up, task);
+    assert_eq!(f.state.agent_tasks.get(follow_up).await.unwrap().skill_tags, ["ai-review"]);
+    let events: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM outbox WHERE topic = 'task-status-changed' AND event_key = $1",
+    )
+    .bind(task.to_string()).fetch_all(&f.pool).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["coding_ready"], true);
+    assert_eq!(events[0]["skill_tags"], serde_json::json!(["coding", "ai-review-fix"]));
+    let change = f.state.agent_tasks.get(task).await.unwrap().repository_change_id.unwrap();
+    let attempt = async || {
+        f.state.agent_runs.create(metadata::NewAgentRun {
+            id: Uuid::new_v4(), repo_id: f.repo, system_id: None, spec_change_id: None,
+            agent_task_id: Some(task), repository_change_id: Some(change), parent_run_id: None,
+            subject: "test-coder".into(), token_kind: "agent".into(), harness: "managed".into(),
+            provider: None, model_id: None, profile_id: None, profile_version: None,
+            deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+            model_secret_store: None, model_secret_name: None, model_secret_version: None,
+        }).await.unwrap().id
+    };
+    let first = attempt().await;
+    crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, first).await.unwrap();
+    let evidence: Uuid = sqlx::query_scalar("SELECT evidence_execution_id FROM ai_review_fix_attempt WHERE agent_run_id = $1")
+        .bind(first).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(Some(evidence), expected);
+    let second = attempt().await;
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, second).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("active or applied fix")
+    ));
+    let fail = async |id| {
+        f.state.agent_runs.transition(id, "test-coder", metadata::AgentRunStatus::Failed,
+            None, None, &metadata::AgentRunUsageReport::default()).await.unwrap();
+    };
+    fail(first).await;
+
     let previous = executions.get(expected.unwrap()).await.unwrap();
     let retry_id = Uuid::new_v4();
     executions.reserve(metadata::NewValidationExecution {
@@ -443,6 +629,60 @@ async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
     let lease = executions.claim(retry_id, 60).await.unwrap().unwrap();
     assert!(executions.finish(retry_id, lease.lease_token, "succeeded", "").await.unwrap());
     assert!(crate::merge_requests::evaluate_merge_gate_for(&f.state, &mr).await.unwrap().allowed);
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, second).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("lacks confirmation")
+    ));
+    let finding: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_finding WHERE review_run_id = $1")
+        .bind(run).fetch_one(&f.pool).await.unwrap();
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, finding, "alice").await.unwrap();
+    crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, second).await.unwrap();
+    fail(second).await;
+    let third = attempt().await;
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("exhausted its attempts")
+    ));
+    sqlx::query("UPDATE agent_run SET outcome = 'review_fix_no_progress' WHERE id = $1")
+        .bind(second).execute(&f.pool).await.unwrap();
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("stopped without progress")
+    ));
+}
+
+#[tokio::test]
+async fn a_fix_task_requires_opt_in_and_current_evidence() {
+    let f = fixture(10_000_000).await;
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    let run = f.enqueue(generation, &f.head).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { .. }));
+    let comment: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_finding WHERE review_run_id = $1")
+        .bind(run).fetch_one(&f.pool).await.unwrap();
+    let fix_task = async || {
+        sqlx::query_scalar::<_, Option<Uuid>>("SELECT fix_task_id FROM ai_review_follow_up WHERE repo_id = $1 AND mr_id = $2")
+            .bind(f.repo.as_uuid()).bind(f.mr).fetch_one(&f.pool).await.unwrap()
+    };
+    crate::ai_review_fix::enqueue_published(&f.state, run).await.unwrap();
+    assert_eq!(fix_task().await, None, "auto-fix defaults to off");
+    sqlx::query("UPDATE ai_review_rule SET auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    crate::ai_review_fix::enqueue_published(&f.state, run).await.unwrap();
+    assert_eq!(fix_task().await, None, "policy does not supply evidence");
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = false WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, comment, "alice").await.unwrap();
+    assert_eq!(fix_task().await, None, "a confirmation does not override follow-up policy");
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, comment, "alice").await.unwrap();
+    let task = fix_task().await.expect("human confirmation must dispatch an eligible finding");
+    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, comment, "alice").await.unwrap();
+    assert_eq!(fix_task().await, Some(task));
+    let dispatched = f.state.agent_tasks.get(task).await.unwrap();
+    assert!(dispatched.repository_change_id.is_some());
+    assert_eq!(dispatched.merge_request_id, None);
 }
 
 #[tokio::test]
