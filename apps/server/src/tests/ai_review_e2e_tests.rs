@@ -649,6 +649,18 @@ async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
         crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
         Err(common::Error::Conflict(reason)) if reason.contains("stopped without progress")
     ));
+    sqlx::query("UPDATE agent_run SET outcome = NULL WHERE id = $1")
+        .bind(second).execute(&f.pool).await.unwrap();
+    for _ in 2..8 {
+        let extra = attempt().await;
+        sqlx::query("INSERT INTO ai_review_fix_attempt (agent_run_id, finding_comment_id) VALUES ($1, $2)")
+            .bind(extra).bind(finding).execute(&f.pool).await.unwrap();
+        fail(extra).await;
+    }
+    assert!(matches!(
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
+        Err(common::Error::Conflict(reason)) if reason.contains("exhausted its fix budget")
+    ));
 }
 
 #[tokio::test]
