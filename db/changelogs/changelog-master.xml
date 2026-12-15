@@ -295,4 +295,5 @@
     <include file="0265-ai-review-controller-profile-pin.sql" relativeToChangelogFile="true"/>
     <include file="0266-ai-review-advisory-follow-up.sql" relativeToChangelogFile="true"/>
     <include file="0267-sdel-change-class.sql" relativeToChangelogFile="true"/>
+    <include file="0268-sdel-correction-artifacts.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

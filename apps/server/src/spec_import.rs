@@ -120,6 +120,7 @@ use git::GitBackend;
 use metadata::{CatalogEntity, CatalogKind, MetadataRepository, ModelCatalogRepository, SystemRepositoryRepository, SystemRepositoryRole};
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use spec::{Capability, ParsedChangeInput, SpecScope, SpecStore};
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -329,7 +330,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
     // loop above does and stops, leaving both the spec projection *and*
     // the change projection exactly as they were -- `replace_specs`
     // below has not run yet.
-    let parsed_changes: Vec<ParsedChangeInput> = if project_changes {
+    let (parsed_changes, corrections): (Vec<ParsedChangeInput>, HashMap<String, serde_json::Value>) = if project_changes {
         let entries = changes_entries.expect("project_changes is only true when changes_entries.is_some()");
         match parse_changes_tree(deps, repo_id, &new_oid, entries, &event.new).await {
             Ok(v) => v,
@@ -337,7 +338,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
             Err(ChangesReadError::ParseFailed(e)) => return record_error(deps, repo_id, system_id, scope, &event.new, &e).await,
         }
     } else {
-        Vec::new()
+        (Vec::new(), HashMap::new())
     };
 
     let parsed_processes = match process_entries {
@@ -361,7 +362,7 @@ pub(crate) async fn import(deps: &SpecImportDeps, payload: &[u8]) -> HandlerOutc
         let Some(system_id) = system_id else {
             return HandlerOutcome::Poison(format!("SpecScope::System resolved with no system_id for repo {repo_id} -- spec_scope's own invariant broke"));
         };
-        if let Err(e) = deps.store.replace_changes(repo_id, system_id, &parsed_changes).await {
+        if let Err(e) = deps.store.replace_changes_with_corrections(repo_id, system_id, &parsed_changes, &corrections).await {
             return HandlerOutcome::Retry(format!("failed to store the change projection for repo {repo_id}: {e}"));
         }
     }
@@ -541,13 +542,16 @@ pub(crate) enum ChangesReadError {
 /// **Nothing is written to [`spec::SpecStore`] from here** — [`import`]
 /// only calls [`spec::SpecStore::replace_changes`] once every change in
 /// the push parsed cleanly.
+/// The projected changes and, beside them, the correction each one declares in its own
+/// `change.yaml` keyed by slug (REQ-SDEL-002). Two values because the correction is an optional,
+/// separately stored projection of the same file, not a part of the change's parsed form.
 pub(crate) async fn parse_changes_tree(
     deps: &SpecImportDeps,
     repo_id: RepoId,
     oid: &Oid,
     top_entries: Vec<git::TreeEntry>,
     source_sha: &str,
-) -> Result<Vec<ParsedChangeInput>, ChangesReadError> {
+) -> Result<(Vec<ParsedChangeInput>, HashMap<String, serde_json::Value>), ChangesReadError> {
     // (slug, directory path, archived_at) -- the identity is always the
     // slug (this module's own doc), never a directory basename.
     let mut change_dirs: Vec<(String, String, Option<DateTime<Utc>>)> = Vec::new();
@@ -596,10 +600,15 @@ pub(crate) async fn parse_changes_tree(
     }
 
     let mut changes = Vec::with_capacity(change_dirs.len());
+    let mut corrections = HashMap::new();
     for (slug, dir_path, archived_at) in change_dirs {
-        changes.push(read_one_change(deps, repo_id, oid, &slug, &dir_path, archived_at, source_sha).await?);
+        let (change, correction) = read_one_change(deps, repo_id, oid, &slug, &dir_path, archived_at, source_sha).await?;
+        if let Some(correction) = correction {
+            corrections.insert(slug, correction);
+        }
+        changes.push(change);
     }
-    Ok(changes)
+    Ok((changes, corrections))
 }
 
 /// `read_blob_at_path` plus the UTF-8 decode every text file in a change
@@ -634,7 +643,7 @@ async fn read_one_change(
     dir_path: &str,
     archived_at: Option<DateTime<Utc>>,
     source_sha: &str,
-) -> Result<ParsedChangeInput, ChangesReadError> {
+) -> Result<(ParsedChangeInput, Option<serde_json::Value>), ChangesReadError> {
     let proposal_path = format!("{dir_path}/proposal.md");
     let proposal = match read_blob_text(deps, repo_id, oid, &proposal_path).await? {
         Some(content) => Some(spec::parse_proposal(&content).map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, {proposal_path:?}: {e}")))?),
@@ -657,10 +666,28 @@ async fn read_one_change(
     // `functional` (the historical default), a malformed one fails the import
     // like any other unreadable platform-owned artifact.
     let change_class_path = format!("{dir_path}/change.yaml");
+    let mut correction: Option<serde_json::Value> = None;
     let change_class = match read_blob_text(deps, repo_id, oid, &change_class_path).await? {
         Some(content) => {
             let parsed = spec::parse_change_class_file(&content)
                 .map_err(|e| ChangesReadError::ParseFailed(format!("change {slug:?}, {change_class_path:?}: {e}")))?;
+            // REQ-SDEL-002/003: the correction -- the stable requirements it corrects and the five
+            // artifacts it owes -- rides the same versioned file as the classification. The
+            // projection stores it so a reader (and the change trace) gets it without a git walk;
+            // validation still reads it from git.
+            correction = parsed.correction.as_ref().map(|artifacts|{
+                serde_json::json!({
+                    "requirements": parsed.requirements.iter().map(|reference| serde_json::json!({
+                        "id": reference.id,
+                        "relation": reference.relation,
+                    })).collect::<Vec<_>>(),
+                    "observed": artifacts.observed,
+                    "expected": artifacts.expected,
+                    "reproduction": artifacts.reproduction,
+                    "scope": artifacts.scope,
+                    "verification": artifacts.verification,
+                })
+            });
             parsed.change_class
         }
         None => None,
@@ -692,7 +719,7 @@ async fn read_one_change(
         }
     }
 
-    Ok(ParsedChangeInput {
+    Ok((ParsedChangeInput {
         slug: slug.to_string(),
         title: proposal.as_ref().and_then(|p| p.title.clone()),
         proposal: proposal.map(|p| p.raw),
@@ -702,7 +729,7 @@ async fn read_one_change(
         change_class,
         deltas,
         tasks,
-    })
+    }, correction))
 }
 
 /// **D14**: `SpecScope::System` (with that System's id) when `repo_id` is
@@ -1457,6 +1484,92 @@ mod tests {
         let after = deps.store.get_change(system_id.as_uuid(), "repro-tasks-disappear").await.unwrap().expect("the change must still exist after an unrelated push");
         assert_eq!(after.tasks.len(), 2, "an unrelated push must not drop an untouched change's own tasks -- got {:?}", after.tasks);
         assert_eq!(after.tasks, before.tasks, "the tasks themselves must be unchanged by an unrelated push, not just non-empty");
+    }
+
+    /// REQ-SDEL-002/003, task 2.2: an implementation correction goes through the same real import
+    /// every change does. It keeps the stable requirement ids it corrects and the five artifacts it
+    /// owes; a repeated import of the same tree keeps them; archiving the change -- the directory
+    /// moving under `archive/<date>-<slug>` and the import running again -- keeps them too, with the
+    /// commit they were read from and the normative requirement text untouched.
+    #[tokio::test]
+    async fn a_real_implementation_correction_keeps_its_refs_and_evidence_through_reimport_and_archive() {
+        const CHANGE_YAML: &str = "change_class: implementation_correction\nrequirements:\n  - id: REQ-REL-001\n    relation: corrects\ncorrection:\n  observed: \"тег перезаписывается при повторной выкатке\"\n  expected: \"тег остаётся неизменным\"\n  reproduction: \"выкатить дважды и сравнить тег\"\n  scope: \"crates/release\"\n  verification: \"red→green unit test\"\n";
+        const PROPOSAL: &str = "# Тег не перезаписывается\n\n## Why\nПовторная выкатка меняет уже выставленный тег.\n";
+        const TASKS: &str = "## 1. Implementation\n\n- [ ] 1.1 Держать тег неизменным (REQ-REL-001)\n";
+        let pool = test_support::ephemeral_db_pool().await;
+        let (deps, repo_id, bare_path, work, _pool) = setup().await;
+        let system_id = OrgId::generate();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id.as_uuid())
+            .bind(format!("system-{system_id}"))
+            .bind(system_id.as_uuid().simple().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        deps.system_repositories.add(system_id, repo_id, SystemRepositoryRole::Spec).await.unwrap();
+
+        let active = "openspec/changes/keep-the-release-tag";
+        let sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[
+                ("openspec/specs/release/spec.md", Some(RELEASE_SPEC)),
+                (&format!("{active}/change.yaml"), Some(CHANGE_YAML)),
+                (&format!("{active}/proposal.md"), Some(PROPOSAL)),
+                (&format!("{active}/tasks.md"), Some(TASKS)),
+            ],
+            "open an implementation correction",
+        )
+        .await;
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &"0".repeat(40), &sha)).await, HandlerOutcome::Handled));
+
+        let read = || async { deps.store.get_change(system_id.as_uuid(), "keep-the-release-tag").await.unwrap().expect("the correction must be projected") };
+        let correction = |change: &spec::StoredChange| change.correction.clone().unwrap_or_else(|| panic!("{:?} carries no correction", change.slug));
+        let first = read().await;
+        let projected = correction(&first);
+        assert_eq!(projected["requirements"], serde_json::json!([{"id": "REQ-REL-001", "relation": "corrects"}]), "the stable requirement the correction names must be projected");
+        assert_eq!(projected["observed"], serde_json::json!("тег перезаписывается при повторной выкатке"));
+        assert_eq!(projected["verification"], serde_json::json!("red→green unit test"));
+        assert_eq!(first.change_class, "implementation_correction");
+        assert_eq!(first.created_from_sha, sha);
+
+        // Reimport: the very same tree reaches the importer again through a new default-branch
+        // commit (an unrelated file), and the correction is neither duplicated nor dropped.
+        let reimport_sha = commit_and_push_files(&work, &bare_path, "main", &[("src/unrelated.rs", Some("// unrelated\n"))], "unrelated push").await;
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &sha, &reimport_sha)).await, HandlerOutcome::Handled));
+        assert_eq!(correction(&read().await), projected, "a repeated import must keep the same correction, not a second copy");
+
+        // Archive: the change directory moves under `archive/<date>-<slug>`, exactly the shape the
+        // platform's own archival produces, and the import runs again on that commit.
+        let archived = "openspec/changes/archive/2026-12-13-keep-the-release-tag";
+        let archive_sha = commit_and_push_files(
+            &work,
+            &bare_path,
+            "main",
+            &[
+                (&format!("{active}/change.yaml"), None),
+                (&format!("{active}/proposal.md"), None),
+                (&format!("{active}/tasks.md"), None),
+                (&format!("{archived}/change.yaml"), Some(CHANGE_YAML)),
+                (&format!("{archived}/proposal.md"), Some(PROPOSAL)),
+                (&format!("{archived}/tasks.md"), Some(TASKS)),
+            ],
+            "archive the correction",
+        )
+        .await;
+        assert!(matches!(import(&deps, &event(repo_id, "refs/heads/main", &reimport_sha, &archive_sha)).await, HandlerOutcome::Handled));
+
+        let archived_change = read().await;
+        assert!(archived_change.archived_at.is_some(), "the archived directory must be projected as archived");
+        assert_eq!(correction(&archived_change), projected, "archival is a lifecycle fact, not a content edit: refs and evidence survive it");
+        assert_eq!(archived_change.created_from_sha, archive_sha, "the trace must name the commit the archived artifacts were actually read from");
+
+        // REQ-SDEL-003: the normative requirement the correction points at is not rewritten by any
+        // of this -- the correction amends no normative text, so the spec still says what it said.
+        let specs = deps.store.get_specs(repo_id).await.unwrap().expect("the spec projection must exist");
+        let release = specs.capabilities.iter().flat_map(|capability| capability.requirements.iter()).find(|requirement| matches!(&requirement.id, spec::RequirementId::Stable(key) if key == "REQ-REL-001")).expect("REQ-REL-001 must still be projected");
+        assert!(release.text.contains("Every release MUST carry an immutable tag."), "the normative text must be unchanged, got {:?}", release.text);
     }
 
     #[tokio::test]

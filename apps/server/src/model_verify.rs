@@ -419,7 +419,7 @@ fn hold_to_the_fixture(arguments: &Value) -> Vec<Value> {
     let (intent, proposal, design, tasks) = (text("intent"), text("proposal"), text("design"), text("tasks"));
     let files = spec::ProposalFiles { intent: &intent, proposal: &proposal, design: &design, tasks: &tasks, specs: &spec_refs, change: "" };
     let ledger = spec::SourceLedger { message_sequences: [1].into_iter().collect(), seen: [format!("file:{FIXTURE_FILE}")].into_iter().collect() };
-    let mut problems = spec::check_proposal(&files, &|id| FIXTURE_IDS.contains(&id));
+    let mut problems = spec::check_proposal(&files, &spec::RequirementCatalog::issued_only(&|id| FIXTURE_IDS.contains(&id)));
     problems.extend(spec::check_sources(&files, &ledger));
     problems.into_iter().map(|p| json!({"code": p.code, "subject": p.subject, "detail": p.detail})).collect()
 }

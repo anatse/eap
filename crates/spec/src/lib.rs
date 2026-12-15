@@ -80,7 +80,7 @@ pub use task_graph::{
     TaskBindingStatus, TestFilter, TestNameFormat, TEST_PLACEHOLDER,
 };
 pub use task_result::{canonical_context, persist_task_result, persist_task_result_for_contexts, RepositoryTaskArtifact, RepositoryTaskResult, RepositoryTaskResultError, MAX_LOGS_BYTES};
-pub use proposal_check::{check_proposal, check_proposal_with_scope, check_sources, requirement_ids_in, ProposalFiles, ProposalProblem, SourceLedger};
+pub use proposal_check::{check_proposal, check_proposal_with_scope, check_sources, requirement_ids_in, ProposalFiles, ProposalProblem, RequirementCatalog, SourceLedger};
 pub use render::render;
 pub use store::{
     validate_allocation_count, validate_allocation_prefix, BindingRestoreDecisionInput, ChangeSnapshotInput, FutureTargetDecisionInput, OperationsChange, ParsedChangeInput, RepositoryChangeProgress, RepositoryChangeStatus, SpecScope, SpecStore,

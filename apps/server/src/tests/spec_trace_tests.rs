@@ -56,7 +56,32 @@ use super::*;
         let tasks = spec::parse_tasks("## 1. Work\n- [ ] 1.1 Red task (Sonnet; REQ-TRC-001; без зависимостей; ловушка: x)\n- [ ] 1.2 Green task (Opus; REQ-TRC-001; без зависимостей)\n- [ ] 1.3 Task without any Merge Request (Sonnet)\n- [ ] 1.4 Task whose branch is gone (Sonnet)\n").unwrap();
         let delta = spec::ChangeDelta { capability_key: "trace-cap".into(), requirement_key: "REQ-TRC-001".into(), operation: spec::ChangeOperation::Added, name: "Trace thing".into(), text: "The platform MUST trace.".into() };
         let change = spec::ParsedChangeInput { slug: slug.clone(), title: Some("Trace change".into()), proposal: Some("p".into()), created_from_sha: pinned_sha.clone(), archived_at: None, change_class: None, repository_ids: vec![repo_id.as_uuid()], deltas: vec![delta], tasks };
-        state.spec.replace_changes(repo_id, system_id.as_uuid(), &[change]).await.unwrap();
+        // REQ-SDEL-003: an archived implementation correction -- the trace must still name the stable
+        // requirement it corrects, the commit its artifacts came from and the evidence it owes.
+        let correction_slug = format!("trace-correction-{}", Uuid::new_v4().simple());
+        let correction_change = spec::ParsedChangeInput {
+            slug: correction_slug.clone(),
+            title: Some("Trace correction".into()),
+            proposal: Some("p".into()),
+            created_from_sha: "correction-sha-1".into(),
+            archived_at: Some(chrono::Utc::now()),
+            change_class: Some("implementation_correction".into()),
+            repository_ids: vec![repo_id.as_uuid()],
+            deltas: vec![],
+            tasks: vec![],
+        };
+        let corrections = std::collections::HashMap::from([(
+            correction_slug.clone(),
+            serde_json::json!({
+                "requirements": [{"id": "REQ-TRC-001", "relation": "corrects"}],
+                "observed": "трассировка теряется",
+                "expected": "трассировка сохраняется",
+                "reproduction": "заархивировать change и прочитать trace",
+                "scope": "apps/server spec_trace",
+                "verification": "этот тест",
+            }),
+        )]);
+        state.spec.replace_changes_with_corrections(repo_id, system_id.as_uuid(), &[change, correction_change], &corrections).await.unwrap();
 
         let agent_subject = format!("trace-agent-{}", Uuid::new_v4().simple());
         let person = format!("trace-person-{}", Uuid::new_v4().simple());
@@ -67,7 +92,7 @@ use super::*;
         let stranger = format!("trace-stranger-{}", Uuid::new_v4().simple());
         let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &agent_subject, "trace agent", None).await.unwrap().token);
         let (person_auth, stranger_auth) = (authenticated_as(&pool, &person).await, authenticated_as(&pool, &stranger).await);
-        let (checks, merge_requests) = (state.check_runs.clone(), state.merge_requests.clone());
+        let (checks, merge_requests, agent_tasks) = (state.check_runs.clone(), state.merge_requests.clone(), state.agent_tasks.clone());
         let app = build_app(state);
         let session = mcp_initialize(&app).await;
         let mcp = |tool: &'static str, args: serde_json::Value| {
@@ -81,6 +106,9 @@ use super::*;
         let adopted = mcp("adopt_spec_change", serde_json::json!({"system_id": system_id.as_uuid(), "slug": slug, "repo_id": repo_id.as_uuid()})).await;
         let repository_change_id = adopted["repository_change_id"].as_str().unwrap_or_else(|| panic!("adoption failed: {adopted}")).parse::<Uuid>().unwrap();
         let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2").bind(system_id.as_uuid()).bind(&slug).fetch_one(&pool).await.unwrap();
+        // Adoption holds a change until a person releases it (REQ-SDEL-004). This test is about the
+        // trace of tasks that are already being worked on, so it takes that step the way an owner does.
+        agent_tasks.release_execution_for_change(repository_change_id, repo_id, "trace-owner", "the trace test works on released tasks").await.unwrap();
 
         // One adopted task per number, a run with its own model, and (for three of them) a Merge Request.
         let mut task_ids = std::collections::HashMap::new();
@@ -179,6 +207,16 @@ use super::*;
         let mcp_trace = mcp("get_change_trace", serde_json::json!({"system_id": system_id.as_uuid(), "slug": slug})).await;
         let mcp_task_ids: Vec<&str> = mcp_trace["repositories"][0]["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_str()).collect();
         assert!(mcp_task_ids.contains(&task_ids["1.1"].to_string().as_str()), "{mcp_trace}");
+        assert_eq!(mcp_trace["source_sha"], *pinned_sha, "the trace names the commit the change's artifacts came from: {mcp_trace}");
+        assert!(mcp_trace.get("correction").is_none(), "a change that declares no correction carries none: {mcp_trace}");
+
+        // REQ-SDEL-003: after archival the correction still answers with its stable requirement
+        // reference, the commit its artifacts came from and the evidence it owes.
+        let archived_trace = mcp("get_change_trace", serde_json::json!({"system_id": system_id.as_uuid(), "slug": correction_slug})).await;
+        assert_eq!(archived_trace["correction"]["requirements"][0]["id"], "REQ-TRC-001", "{archived_trace}");
+        assert_eq!(archived_trace["correction"]["requirements"][0]["relation"], "corrects", "{archived_trace}");
+        assert_eq!(archived_trace["correction"]["verification"], "этот тест", "{archived_trace}");
+        assert_eq!(archived_trace["source_sha"], "correction-sha-1", "{archived_trace}");
 
         // Design D6: one answer holds the verdict of every task line, from the same function as the per-task answers.
         // The branch of 1.2 got an unfinished check just above, so its verdict is `none` here too.

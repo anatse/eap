@@ -46,10 +46,14 @@ criteria. `design.md` MUST NOT требоваться, если архитект
 принятие остаётся существующим human review/merge gate.
 
 #### Scenario: Исправление без delta
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-correction-without-delta; command=cargo test --locked -p spec --lib proposal_check::tests::an_implementation_correction_with_refs_is_accepted_without_a_normative_delta -->
 - **WHEN** implementation correction ссылается на REQ-AUTH-001 и содержит observed/expected/reproduction/scope/verification
 - **THEN** proposal принимается без нормативной delta
 
 #### Scenario: Фиктивная delta
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-fictional-modified-delta; command=cargo test --locked -p spec --lib proposal_check::tests::a_modified_delta_that_repeats_the_accepted_requirement_is_refused -->
 - **WHEN** correction добавляет `MODIFIED` delta, текст которой совпадает с действующим требованием
 - **THEN** proposal отклоняется
 
@@ -65,6 +69,8 @@ references MUST сохраняться при adoption и archive. Послед�
 удаление требования MUST NOT терять исторические ссылки.
 
 #### Scenario: Trace после archive
+<!-- acceptance: required -->
+<!-- verify: context=ci/sdel-correction-trace; command=cargo test --locked -p server tests::spec_trace_tests::the_trace_of_a_task_reads_runs_merge_requests_and_the_verdict_from_platform_records -->
 - **WHEN** implementation correction принята и заархивирована
 - **THEN** requirement reference, source SHA и evidence доступны в trace
 - **AND** нормативный текст требования не изменён
