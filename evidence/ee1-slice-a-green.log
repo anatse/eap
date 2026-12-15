@@ -1,0 +1,15 @@
+# EE-1 slice A, task 1.1 — GREEN evidence (after implementation)
+# Command: cargo test -p verification-results
+# Tests run on recorded fixtures of REAL cargo test runs:
+#   fixtures/run.txt, fixtures/list.txt        — sample crate: 1 passed, 1 FAILED, 1 ignored
+#   fixtures/run-empty.txt, fixtures/list-empty.txt — empty crate: exit 0, "test result: ok. 0 passed"
+
+running 6 tests
+test fabricated_test_line_is_detected_by_expected_set ... ok
+test manifest_is_incomplete_when_a_test_failed ... ok
+test parser_reads_real_list_enumeration ... ok
+test parser_reads_real_run_sections ... ok
+test summary_counts_disagreement_marks_manifest_incomplete ... ok
+test zero_test_success_exit_zero_is_not_evidence ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s

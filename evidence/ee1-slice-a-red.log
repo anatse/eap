@@ -1,0 +1,13 @@
+# EE-1 slice A, task 1.1 — RED evidence (first run of the parser/builder tests)
+# Recorded real cargo test output before implementation. Stubs were `todo!()`.
+# Command: cargo test -p verification-results
+
+failures:
+    fabricated_test_line_is_detected_by_expected_set
+    manifest_is_incomplete_when_a_test_failed
+    parser_reads_real_list_enumeration
+    parser_reads_real_run_sections
+    summary_counts_disagreement_marks_manifest_incomplete
+    zero_test_success_exit_zero_is_not_evidence
+
+test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
