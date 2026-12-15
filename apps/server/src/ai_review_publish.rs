@@ -652,7 +652,7 @@ mod tests {
         )]);
 
         assert!(filter_dismissed_findings(std::slice::from_ref(&finding), &dismissed).is_empty());
-        assert_eq!(filter_dismissed_findings(&[finding.clone()], &HashSet::new()), vec![finding]);
+        assert_eq!(filter_dismissed_findings(std::slice::from_ref(&finding), &HashSet::new()), vec![finding]);
     }
 
     struct Fixture {

@@ -268,7 +268,7 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
         "merge_commit",
         load_merge_commit(git, repo_id, &merge_sha).await
     );
-    let candidate_sha = fact!(eval, "merge_parents", candidate_from_merge(&merge));
+    let (target_parent, candidate_sha) = fact!(eval, "merge_parents", merge_parents(&merge));
     let grant = fact!(
         eval,
         "authorization_row",
@@ -299,8 +299,8 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
         find_required_scenario(&baseline_scenarios, FIXTURE_SCENARIO_KEPT)
     );
     let allocation = spec::scenario_identity::ScenarioAllocation::default();
-    let (removed_canonical, _) = scenario_identity(&baseline_removed, &allocation);
-    let (kept_canonical, kept_fingerprint) = scenario_identity(&baseline_kept, &allocation);
+    let (removed_canonical, _) = scenario_identity(baseline_removed, &allocation);
+    let (kept_canonical, kept_fingerprint) = scenario_identity(baseline_kept, &allocation);
     fact!(
         eval,
         "authorization_canonical_scenario",
@@ -321,7 +321,7 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
         "candidate_kept_scenario",
         find_candidate_kept_scenario(
             &candidate_scenarios,
-            &baseline_kept,
+            baseline_kept,
             &kept_canonical,
             &kept_fingerprint,
         )
@@ -351,7 +351,7 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
             &grant,
             &fixture_mr,
             &candidate_sha,
-            &merge.parents[0],
+            target_parent,
         )
         .await
     );
@@ -380,7 +380,7 @@ async fn evaluate_fixture(state: &AppState, repo_id: RepoId) -> Eval {
     fact!(
         eval,
         "fixture_requirement",
-        check_fixture_requirement(&baseline_removed)
+        check_fixture_requirement(baseline_removed)
     );
     eval
 }
@@ -452,13 +452,14 @@ async fn load_fixture_mr_id(pool: &PgPool, repository_change_id: Uuid) -> Result
     .fetch_all(pool)
     .await
     .map_err(|error| format!("fixture MR provenance unreadable: {error}"))?;
-    match ids.len() {
-        0 => Err(format!(
+    match ids.as_slice() {
+        [] => Err(format!(
             "fixture repository change {repository_change_id} has no merge request in agent_provenance"
         )),
-        1 => Ok(ids[0]),
-        count => Err(format!(
-            "fixture repository change {repository_change_id} links {count} merge requests through agent_provenance — ambiguous (fail-closed)"
+        [id] => Ok(*id),
+        ids => Err(format!(
+            "fixture repository change {repository_change_id} links {} merge requests through agent_provenance — ambiguous (fail-closed)",
+            ids.len()
         )),
     }
 }
@@ -522,15 +523,15 @@ async fn load_merge_commit(
     Ok(commit)
 }
 
-fn candidate_from_merge(merge: &CommitInfo) -> Result<Oid, String> {
-    if merge.parents.len() != 2 {
+fn merge_parents(merge: &CommitInfo) -> Result<(&Oid, Oid), String> {
+    let [target, candidate] = merge.parents.as_slice() else {
         return Err(format!(
             "merge commit {} has {} parents, expected exactly two",
             merge.oid,
             merge.parents.len()
         ));
-    }
-    Ok(merge.parents[1].clone())
+    };
+    Ok((target, candidate.clone()))
 }
 
 type AuthorizationRow = (
@@ -1185,17 +1186,17 @@ mod candidate_kept_scenario_tests {
             "## ADDED Requirements\n\n### Requirement: Live fixture gate\n<!-- id: REQ-CAG-012 -->\n{requirement_text}\n\n#### Scenario: {name}\n{VERIFY}\n{body}\n"
         );
         let (deltas, _) = spec::parse_delta_file("trace-cap", &content).expect("delta parses");
-        let delta = &deltas[0];
+        let delta = deltas.first().unwrap();
         let document = format!(
             "## Requirements\n### Requirement: {}\n<!-- id: {} -->\n{}\n",
             delta.name, delta.requirement_key, delta.text
         );
         let parsed = spec::parse("trace-cap", &document).expect("document parses");
-        let requirement = &parsed.requirements[0];
+        let requirement = parsed.requirements.first().unwrap();
         TreeScenario {
             requirement: requirement.id.as_str().to_string(),
             requirement_text: requirement.text.clone(),
-            scenario: requirement.scenarios[0].clone(),
+            scenario: requirement.scenarios.first().unwrap().clone(),
         }
     }
 
@@ -1240,11 +1241,8 @@ mod candidate_kept_scenario_tests {
             "- **WHEN** the amendment keeps this scenario required\n- **THEN** a human note is enough",
         );
         let (canonical, fingerprint) = identity(&baseline);
-        let Err(error) =
-            find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
-        else {
-            panic!("a changed fingerprint is not the accepted obligation")
-        };
+        let error = find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
+            .err().expect("a changed fingerprint is not the accepted obligation");
         assert!(error.contains("changed"), "{error}");
     }
 
@@ -1253,11 +1251,8 @@ mod candidate_kept_scenario_tests {
         let baseline = tree(REQUIREMENT, FIXTURE_SCENARIO_KEPT, BODY);
         let candidate = tree(REQUIREMENT, "Another scenario", BODY);
         let (canonical, fingerprint) = identity(&baseline);
-        let Err(error) =
-            find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
-        else {
-            panic!("a missing obligation is fail-closed")
-        };
+        let error = find_candidate_kept_scenario(std::slice::from_ref(&candidate), &baseline, &canonical, &fingerprint)
+            .err().expect("a missing obligation is fail-closed");
         assert!(error.contains("does not carry"), "{error}");
     }
 }

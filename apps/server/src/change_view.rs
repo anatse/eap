@@ -119,7 +119,8 @@ pub async fn get_change_view(
         return authn::forbidden(error);
     }
 
-    let change: Option<(Uuid, Option<Uuid>, String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = match sqlx::query_as(
+    type ChangeReleaseRow = (Uuid, Option<Uuid>, String, String, Option<String>, Option<String>, Option<String>, Option<String>);
+    let change: Option<ChangeReleaseRow> = match sqlx::query_as(
         "SELECT id, spec_change_id, kind, status, execution_release, execution_release_at::text, execution_release_by, execution_release_reason FROM repository_change WHERE id = $1 AND repo_id = $2",
     )
     .bind(change_id)

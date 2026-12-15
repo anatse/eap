@@ -743,7 +743,7 @@ mod tests {
         .expect("provider failure preserves completed reviewer output");
 
         assert_eq!(result.reviewers.len(), 1);
-        assert_eq!(result.reviewers[0].model, "reviewer-0");
+        assert_eq!(result.reviewers.first().unwrap().model, "reviewer-0");
         assert!(result.synthesis.is_empty());
         assert!(matches!(
             result.failure,

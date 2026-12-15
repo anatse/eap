@@ -471,7 +471,7 @@ async fn owner_confirms_an_uncertain_change_on_the_primary_line_without_a_snapsh
     let advanced = state.git_backend.create_commit(
         repo_id,
         common::Oid::new(git::EMPTY_TREE_OID).unwrap(),
-        &[base.clone()],
+        std::slice::from_ref(&base),
         git::Signature { name: "test-owner".into(), email: "owner@example.invalid".into() },
         "advance confirmed primary line",
     ).await.unwrap();

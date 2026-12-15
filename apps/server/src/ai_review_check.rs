@@ -122,7 +122,6 @@ pub(crate) async fn complete(
     let conclusion = conclusion(required, outcome, !scenario_failures.is_empty());
     let annotations = annotations(findings);
     let mut details = details(identity, mr, trigger_mode, outcome, reason);
-    details["blocking_evidence"] = json!(scenario_failures);
     let findings_linked_to_failed_scenarios: Vec<_> = findings.iter().filter_map(|finding| {
         let requirement_id = finding.requirement_id.as_deref()?;
         let line = finding.line?;
@@ -135,7 +134,10 @@ pub(crate) async fn complete(
             "execution_id": evidence.execution_id,
         }))
     }).collect();
-    details["findings_linked_to_failed_scenarios"] = json!(findings_linked_to_failed_scenarios);
+    if let Some(details) = details.as_object_mut() {
+        details.insert("blocking_evidence".into(), json!(scenario_failures));
+        details.insert("findings_linked_to_failed_scenarios".into(), json!(findings_linked_to_failed_scenarios));
+    }
     checks
         .upsert_check_run(
             identity.repo_id,
