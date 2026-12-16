@@ -167,6 +167,67 @@ fn parse_counts(rest: &str) -> Option<(u64, u64, u64, u64)> {
     Some((passed?, failed?, ignored?, filtered?))
 }
 
+/// The libtest name filters one declared `cargo test` command names: the
+/// positional arguments (after `test`, and after `--` when present). Flags are
+/// skipped, including the value of flags that take one (`-p spec`,
+/// `--manifest-path ...`), so a package selector is never mistaken for a test
+/// name. An empty result means the command names no specific expected test
+/// identity - the run's own tally is then the only expectation.
+// The iterator is consumed two tokens at a time (flag + value), which the
+// `for`-loop lint cannot express.
+#[allow(clippy::while_let_on_iterator)]
+pub fn declared_test_filters(command: &str) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-p", "--package", "--manifest-path", "--target", "--features",
+        "--jobs", "-j", "--profile", "--target-dir", "--config", "--exclude",
+        "--test", "--bench", "--example", "--bin",
+    ];
+    let mut tokens = command.split_whitespace().peekable();
+    // Skip the driver (`cargo`, `sh -c '...'` remnants) up to the `test` verb.
+    while let Some(token) = tokens.next() {
+        if token == "test" {
+            break;
+        }
+    }
+    let mut filters: Vec<String> = Vec::new();
+    let mut after_separator = false;
+    while let Some(token) = tokens.next() {
+        if token == "--" {
+            after_separator = true;
+            continue;
+        }
+        if !after_separator && token.starts_with('-') {
+            if VALUE_FLAGS.contains(&token) {
+                tokens.next(); // its value
+            }
+            continue;
+        }
+        filters.push(token.to_string());
+    }
+    filters
+}
+
+/// True when the declared command is a `cargo test` invocation - the
+/// test-based verification scope REQ-UVE-009 applies to. A scenario bound to
+/// a build/lint/other task keeps its own acceptance contract.
+pub fn is_cargo_test_command(command: &str) -> bool {
+    command.split_whitespace().any(|token| token == "test") && command.contains("cargo")
+}
+
+/// Integrity binding: the stored sha256 matches the manifest bytes exactly.
+pub fn verify_manifest_binding(manifest_json: &serde_json::Value, manifest_sha256: &str) -> bool {
+    manifest_digest(manifest_json) == manifest_sha256
+}
+
+/// Canonical sha256 of the manifest as stored (the integrity binding).
+pub fn manifest_digest(manifest_json: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(manifest_json).expect("manifest serialization");
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Parse `cargo test -- --list` output: `NAME: test` lines are identities.
 pub fn parse_list_output(output: &str) -> Vec<String> {
     let mut ids = BTreeSet::new();
