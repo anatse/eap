@@ -1297,12 +1297,24 @@ pub async fn run_and_publish(
     sha: &Oid,
     branch: &str,
 ) -> Result<CheckRun> {
-    // Trust (design D6, owner review §2): the same succeeded-execution verification the
-    // synchronous gate applies — the structural check must not trust check-run details
-    // either.
-    let trusted_executions: Vec<(Uuid, String)> = trusted_executions_for(sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-        "SELECT id, manifest->>'check_context', manifest->'producer'->>'kind' FROM validation_execution \
-         WHERE repo_id = $1 AND implementation_sha = $2 AND status = 'succeeded'",
+    // EE-1 task 1.3 (REQ-UVE-009): the ingested structured results travel
+    // with each trusted execution, so the gate can refuse evidence whose
+    // execution never actually ran the expected tests.
+    let trusted_executions: Vec<TrustedExecution> = trusted_executions_for(sqlx::query_as::<_, (
+        Uuid,
+        String,
+        Option<String>,
+        Option<serde_json::Value>,
+        Option<String>,
+        Option<bool>,
+        Option<bool>,
+        Option<bool>,
+    )>(
+        "SELECT ve.id, ve.manifest->>'check_context', ve.manifest->'producer'->>'kind', \
+         vm.manifest, vm.manifest_sha256, vm.completeness, vm.authenticity, vm.provenance \
+         FROM validation_execution ve \
+         LEFT JOIN verification_manifest vm ON vm.execution_id = ve.id \
+         WHERE ve.repo_id = $1 AND ve.implementation_sha = $2 AND ve.status = 'succeeded'",
     )
     .bind(repo_id.as_uuid())
     .bind(sha.as_str())
@@ -1312,7 +1324,20 @@ pub async fn run_and_publish(
         common::Error::Other(format!(
             "failed to read validation executions for repo {repo_id}: {e}"
         ))
-    })?);
+    })?
+    .into_iter()
+    .map(|(id, context, producer, manifest, manifest_sha256, completeness, authenticity, provenance)| {
+        (
+            id,
+            context,
+            producer,
+            manifest.zip(manifest_sha256).zip(completeness).zip(authenticity).zip(provenance)
+                .map(|((((manifest_json, manifest_sha256), completeness), authenticity), provenance)| {
+                    TrustedExecutionManifest { manifest_json, manifest_sha256, completeness, authenticity, provenance }
+                }),
+        )
+    })
+    .collect());
     type ChangeRow = (Uuid, Uuid, String, String);
     let rows: Vec<ChangeRow> = sqlx::query_as(
         "SELECT rc.id, rc.spec_change_id, sc.slug, rc.status \
