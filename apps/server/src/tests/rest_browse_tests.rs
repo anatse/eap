@@ -674,9 +674,10 @@ TWO (unrelated to feature)
         run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
 
         run_git(&["checkout", "-b", "feature"], w).await;
-        let line = "0123456789abcde\n";
+        let line = "0123456789abcdeé\n";
+        let line_count = 6 * 1024 * 1024 / line.len();
         std::fs::write(work.path().join("a-prefix.txt"), line.repeat(3 * 1024 * 1024 / line.len())).unwrap();
-        std::fs::write(work.path().join("z-selected.txt"), line.repeat(2 * 1024 * 1024 / line.len())).unwrap();
+        std::fs::write(work.path().join("z-selected.txt"), line.repeat(line_count)).unwrap();
         run_git(&["add", "-A"], w).await;
         run_git(&["commit", "-m", "add files larger than the shared budget"], w).await;
         run_git(&["push", bare_repo_path.to_str().unwrap(), "feature"], w).await;
@@ -697,16 +698,42 @@ TWO (unrelated to feature)
         assert_eq!(page["truncated"], true, "the aggregate page must remain bounded: {page}");
         let selected = page["files"].as_array().unwrap().iter().find(|file| file["path"] == "z-selected.txt").unwrap();
         assert_eq!(selected["truncated"], true, "the second file was omitted only because the first spent the page budget: {page}");
+        let target_oid = page["target_oid"].as_str().unwrap();
+        let source_oid = page["source_oid"].as_str().unwrap();
+        let wrong_target_oid = target_oid.strip_prefix('0').map_or_else(|| format!("0{target_oid}"), |rest| format!("1{rest}"));
+        let stale_url = format!("/repos/{repo_id}/merge-requests/{mr_id}/diff-file?path=z-selected.txt&target_oid={wrong_target_oid}&source_oid={source_oid}");
+        let (stale_status, _) = get_json_as(&app, Some(&alice), &stale_url).await;
+        assert_eq!(stale_status, StatusCode::CONFLICT, "a page from another diff snapshot is rejected");
 
-        let (status, file_window) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff?offset=1&limit=1")).await;
-        assert_eq!(status, StatusCode::OK, "{file_window}");
-        assert_eq!(file_window["files"].as_array().unwrap().len(), 2, "the path list remains complete: {file_window}");
-        let selected = file_window["files"].as_array().unwrap().iter().find(|file| file["path"] == "z-selected.txt").unwrap();
-        assert_eq!(selected["truncated"], false, "a selected file under the per-request cap loads on its own: {file_window}");
-        assert!(!selected["hunks"].as_array().unwrap().is_empty());
+        let mut offset = 0;
+        let mut page_count = 0;
+        let mut first_page = String::new();
+        let last_page;
+        let mut all_content = String::new();
+        loop {
+            let url = format!("/repos/{repo_id}/merge-requests/{mr_id}/diff-file?path=z-selected.txt&target_oid={target_oid}&source_oid={source_oid}&offset={offset}");
+            let (status, page) = get_json_as(&app, Some(&alice), &url).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let content = page["content"].as_str().unwrap();
+            assert!(content.len() <= 256 * 1024, "each response stays within its fixed byte budget");
+            if page_count == 0 { first_page = content.to_owned(); }
+            all_content.push_str(content);
+            page_count += 1;
+            match page["next_offset"].as_u64() {
+                Some(next) => offset = next as usize,
+                None => {
+                    last_page = content.to_owned();
+                    break;
+                }
+            }
+        }
+        assert!(page_count > 1, "the selected file is exposed in multiple pages");
+        assert!(first_page.starts_with("diff --git a/z-selected.txt b/z-selected.txt"));
+        assert!(last_page.contains("0123456789abcde"), "the last page contains actual changed content");
+        assert_eq!(all_content.matches("+0123456789abcdeé").count(), line_count, "all Unicode file lines survive page boundaries");
 
-        let (unauthorized, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff?offset=1&limit=1")).await;
-        assert_eq!(unauthorized, StatusCode::UNAUTHORIZED, "the point read keeps the same read authorization");
+        let (unauthorized, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff-file?path=z-selected.txt")).await;
+        assert_eq!(unauthorized, StatusCode::UNAUTHORIZED, "the file-content page keeps the same read authorization");
     }
 
     /// `review-work-items` task 2.2 (REQ-CR-007/008): after the source

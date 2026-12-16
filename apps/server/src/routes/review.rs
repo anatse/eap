@@ -60,6 +60,7 @@ pub(super) fn routes() -> Router<AppState> {
         )
         // UI-4a: real diff content for an MR (`merge_requests::get_mr_diff`).
         .route("/repos/{id}/merge-requests/{mr_id}/diff", get(merge_requests::get_mr_diff))
+        .route("/repos/{id}/merge-requests/{mr_id}/diff-file", get(merge_requests::get_mr_diff_file))
         // UI-4d: the actual commit range an MR would add (`merge_requests::get_mr_commits`).
         .route("/repos/{id}/merge-requests/{mr_id}/commits", get(merge_requests::get_mr_commits))
         // UI-4f: every comment across the MR's own commit range, not just the current tip

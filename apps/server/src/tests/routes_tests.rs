@@ -293,6 +293,7 @@ use super::*;
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/requested-reviewers", body: Some(r#"{"subject":"alice"}"#) },
         RouteSpec { method: "DELETE", path: "/repos/{id}/merge-requests/{mr_id}/requested-reviewers/{subject}", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff", body: None },
+        RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/diff-file", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/commits", body: None },
         RouteSpec { method: "GET", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: None },
         RouteSpec { method: "POST", path: "/repos/{id}/merge-requests/{mr_id}/comments", body: Some(r#"{"body":"x"}"#) },

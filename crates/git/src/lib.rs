@@ -58,6 +58,12 @@ pub struct TreeDiff {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffContentPage {
+    pub content: String,
+    pub next_offset: Option<usize>,
+}
+
 /// REQ-OPS-010: how much blob content one tree diff may read in order to
 /// build line hunks. The bound exists because the hunks are the expensive
 /// part: a tree that adds a vendored dependency directory turns into
@@ -474,6 +480,11 @@ pub trait GitBackend: Send + Sync {
     /// large diff page by page instead of one request per file: each call opens
     /// the repository once and walks the tree once, never N+1.
     async fn diff_tree_page(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget, offset: usize, limit: usize) -> Result<TreeDiff>;
+    /// Read one bounded byte window from a single path's unified diff.
+    async fn diff_file_page(&self, id: RepoId, from: Oid, to: Oid, path: &str, offset: usize, limit: usize) -> Result<DiffContentPage> {
+        let _ = (id, from, to, path, offset, limit);
+        Err(common::Error::NotImplemented("GitBackend::diff_file_page"))
+    }
     /// REQ-OPS-011: the composition of a diff — changed paths, their kind,
     /// and old/new oids, including rename/copy detection — without building
     /// line hunks or reading any blob content. Not the same as calling

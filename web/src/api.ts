@@ -2456,6 +2456,12 @@ export async function getMrDiff(repoId: string, mrId: string, offset = 0, limit 
   return (await res.json()) as MrDiff;
 }
 
+export async function getMrDiffFilePage(repoId: string, mrId: string, path: string, targetOid: string, sourceOid: string, offset = 0): Promise<{ content: string; next_offset?: number | null }> {
+  const qs = new URLSearchParams({ path, target_oid: targetOid, source_oid: sourceOid, offset: String(offset) });
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff-file?${qs}`), "GET diff file page");
+  return (await res.json()) as { content: string; next_offset?: number | null };
+}
+
 /// `GET /repos/{id}/merge-requests/{mrId}/commits` (UI-4d) -- the real
 /// `target..source` commit range this MR would add, newest first.
 export async function getMrCommits(repoId: string, mrId: string): Promise<CommitInfo[]> {
