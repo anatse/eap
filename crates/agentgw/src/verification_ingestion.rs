@@ -148,12 +148,10 @@ pub fn ingest(
     })
 }
 
-/// Canonical sha256 of the manifest as stored.
+/// Canonical sha256 of the manifest as stored — the shared schema-level
+/// binding (`verification_results::manifest_digest`), never a second copy.
 pub fn manifest_digest(manifest_json: &Value) -> String {
-    let bytes = serde_json::to_vec(manifest_json).expect("manifest serialization");
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    hex(&hasher.finalize())
+    verification_results::manifest_digest(manifest_json)
 }
 
 fn hex(digest: &[u8]) -> String {
