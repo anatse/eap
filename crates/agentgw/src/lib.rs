@@ -175,6 +175,7 @@ pub mod edit_scope;
 pub mod evidence_command;
 pub mod context_select;
 pub mod validation_services;
+pub mod verification_ingestion;
 pub mod review_evidence;
 mod validation_build_profiles;
 pub mod model_catalog_service;
