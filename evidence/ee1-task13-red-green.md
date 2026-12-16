@@ -30,6 +30,20 @@
 Run'ов кандидата c4b0dcec зелёные при «running 0 tests» в логах — историческое
 evidence красного поведения (не перезаписывается).
 
+**Найдено авторитетной validation на этом MR (реальный red платформенного
+дефекта, закрыт здесь же)**: integrity binding манифеста не переживал jsonb
+round-trip — Postgres `jsonb` переупорядочивает ключи объекта (по длине, затем
+байтно), поэтому sha256 по серийной форме serde не совпадал с прочитанным.
+Следствие: любой сохранённый манифест «не проходил» собственную целостность.
+Исправление: `manifest_digest` считает дайджест по jsonb-канонической форме
+(ключи по (длина, байты)); регрессионный тест
+`the_digest_survives_a_jsonb_key_reorder`. Эффект виден и за пределами MR:
+task 1.2's `verify_manifest_binding` теперь работает на прочитанных из БД
+манифестах. Второй red той же validation — consolidation fixture без
+structured results, которую новый fail-closed гейт честно отказал; fixture
+переведена на настоящий evidence-контракт (реальный манифест с passed
+identity), и тест зелёный на реальном ephemeral Postgres.
+
 Красные прогоны новых тестов в процессе разработки (реальные выводы cargo test):
 
 1. `verification-results::filters::positionals_are_filters_and_flags_keep_their_values`
@@ -58,7 +72,8 @@ failures:
 `evidence/ee1-task13-green.log` — реальные прогоны:
 - `cargo test -p agentgw acceptance_verdict` (11 тестов) — ok;
 - `cargo test -p server spec_traceability` (19 тестов: 12 прежних + 7 новых) — ok;
-- `cargo test -p verification-results` (4 + 6) — ok;
+- `cargo test -p verification-results` (5 + 6) — ok;
+- `cargo test -p server --bin server cag_gate_tests` (27, реальные ephemeral Postgres) — ok, включая ранее красный consolidation-тест;
 - `cargo clippy -p verification-results -p agentgw --all-targets`, `cargo clippy -p server` — без предупреждений.
 
 Регрессии по списку владельца §3: exit 0 при нуле тестов; suite без ожидаемого
