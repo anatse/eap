@@ -1652,9 +1652,98 @@ mod tests {
     }
 
     /// The execution id a real runner record names, and the trust set that verifies it.
-    fn trusted_executions_for(context: &str) -> (Uuid, Vec<(Uuid, String)>) {
+    fn trusted_executions_for(context: &str) -> (Uuid, Vec<TrustedExecution>) {
         let id = Uuid::new_v4();
-        (id, vec![(id, context.to_string())])
+        (
+            id,
+            vec![TrustedExecution { id, context: context.to_string(), manifest: None }],
+        )
+    }
+
+    /// A trusted execution carrying an ingested manifest built from real
+    /// libtest fixtures (the run/list fixtures of crates/verification-results,
+    /// or inline real-shaped outputs where the declared identity matters).
+    #[allow(clippy::too_many_arguments)]
+    fn trusted_execution_with_manifest(
+        id: Uuid,
+        context: &str,
+        sha: &str,
+        run_fixture: &str,
+        list_fixture: &str,
+        completeness: bool,
+        provenance: bool,
+    ) -> TrustedExecution {
+        let manifest = verification_results::build_manifest(
+            &id.to_string(),
+            sha,
+            "rust-1.98",
+            "",
+            &[],
+            &[],
+            "spec",
+            1,
+            run_fixture,
+            list_fixture,
+        );
+        let manifest_json = serde_json::to_value(&manifest).expect("manifest serialization");
+        let manifest_sha256 = verification_results::manifest_digest(&manifest_json);
+        TrustedExecution {
+            id,
+            context: context.to_string(),
+            manifest: Some(TrustedExecutionManifest {
+                manifest_json,
+                manifest_sha256,
+                completeness,
+                authenticity: false,
+                provenance,
+            }),
+        }
+    }
+
+    /// The acceptance contract of the new regression tests: a test-based
+    /// scenario whose declared command names the expected test identity.
+    fn test_based_contract() -> spec::ScenarioVerification {
+        spec::ScenarioVerification {
+            context: "ci/build".to_string(),
+            command: Some("cargo test --locked -p spec expected_test_identity".to_string()),
+            required: true,
+        }
+    }
+
+    /// Details of a check run naming the test-based command, with the
+    /// canonical identity and fingerprint computed the same way
+    /// `build_scenario_evidence` computes them (the real runner writes both
+    /// from the spec's own verification contract, command included).
+    fn runner_details_for_test_based_contract(
+        requirement: &str,
+        requirement_text: &str,
+        scenario_name: &str,
+        scenario_text: &str,
+        sha_text: &str,
+        verification_context: &str,
+        execution_id: Uuid,
+    ) -> serde_json::Value {
+        let contract = test_based_contract();
+        let (canonical0, fingerprint0) = scenario_identity(
+            requirement,
+            &demo_scenario(scenario_name, scenario_text),
+            std::slice::from_ref(&contract),
+            &default_allocation(),
+        );
+        runner_details(
+            requirement,
+            requirement_text,
+            scenario_name,
+            scenario_text,
+            sha_text,
+            verification_context,
+            serde_json::json!({
+                "execution_id": execution_id,
+                "command": "cargo test --locked -p spec expected_test_identity",
+                "canonical_scenario_id": canonical0,
+                "scenario_fingerprint": fingerprint0,
+            }),
+        )
     }
 
     fn change(status: &str, task_adopted: bool, artifact_recorded: bool) -> ChangeFacts {
