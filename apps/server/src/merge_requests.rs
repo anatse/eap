@@ -1805,14 +1805,14 @@ impl From<&MergeFailure> for MergeFailureResponse {
 /// that skipped the gate, the conflict check or the ref CAS would not be a
 /// drifting copy, it would be a hole -- and the set path is precisely the
 /// one an agent can reach.
-async fn ensure_spec_change_merge_target(
+pub(crate) async fn ensure_spec_change_merge_target(
     state: &AppState,
     repo_id: RepoId,
     mr: &MergeRequest,
 ) -> Result<(), Error> {
-    type Target = (Option<String>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, bool);
+    type Target = (Option<String>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, bool, Option<String>, Option<String>);
     let target: Option<Target> = sqlx::query_as(
-        "SELECT snapshot.target_ref, snapshot.base_sha, snapshot.binding_generation_id, current_binding.id, current_binding.continuity, line.line_key, (source_line.line_key = 'legacy' AND change.historical_target_state = 'CONFIRMED' AND change.active_target_line_id IS NULL) \
+        "SELECT snapshot.target_ref, snapshot.base_sha, snapshot.binding_generation_id, current_binding.id, current_binding.continuity, line.line_key, (source_line.line_key = 'legacy' AND change.historical_target_state = 'CONFIRMED' AND change.active_target_line_id IS NULL), pinned.ref_name, pinned.observed_sha \
          FROM agent_provenance provenance \
          JOIN repository_change change_row ON change_row.id = provenance.repository_change_id \
          JOIN spec_change change ON change.id = change_row.spec_change_id \
@@ -1829,7 +1829,7 @@ async fn ensure_spec_change_merge_target(
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| Error::Other(format!("failed to resolve the merge request's OpenSpec target: {error}")))?;
-    let Some((target_ref, base_sha, generation_id, current_generation, continuity, line_key, legacy_compatible)) = target else {
+    let Some((target_ref, base_sha, generation_id, current_generation, continuity, line_key, legacy_compatible, generation_ref, generation_observed)) = target else {
         return Ok(());
     };
     if target_ref.is_none() && base_sha.is_none() && legacy_compatible {
@@ -1845,7 +1845,35 @@ async fn ensure_spec_change_merge_target(
         return Err(Error::Conflict("spec-linked merge request has no current immutable target snapshot".into()));
     };
     if generation_id != current_generation || continuity != "CONTINUOUS" {
-        return Err(Error::Conflict(format!("spec-linked merge request target {target_ref:?} has broken or changed binding continuity")));
+        // (2026-12-16, the EE-1 task 1.3 merge blocker): the ref mirror can
+        // leave the generation a snapshot is pinned to stale and marked
+        // BROKEN while the branch itself only ever fast-forwarded -- the
+        // mirror's own current-generation lookup is not scoped by line, so
+        // an unrelated BROKEN generation on another line can shadow the
+        // advance (see the ref-mirror defect). The continuity a merge
+        // actually depends on is the pinned generation's own lineage: the
+        // target must still be a fast-forward continuation of what that
+        // generation observed. A genuinely rewritten target (force-push,
+        // deletion) fails the merge-base test and stays a conflict.
+        let generation_tip = resolve_branch_tip(state.git_backend.as_ref(), repo_id, &mr.target_branch).await?;
+        let pinned_lineage = generation_ref
+            .as_deref()
+            .zip(generation_observed.as_deref())
+            .filter(|(generation_ref, _)| *generation_ref == target_ref.as_str())
+            .and_then(|(_, observed)| Oid::new(observed).ok())
+            .map(|observed| {
+                let observed = observed.clone();
+                let observed_for_compare = observed.clone();
+                let git_backend = state.git_backend.clone();
+                async move { git_backend.merge_base(repo_id, observed, generation_tip, None).await.ok().is_some_and(|merge_base| merge_base == observed_for_compare) }
+            });
+        let pinned_lineage_continuous = match pinned_lineage {
+            Some(check) => check.await,
+            None => false,
+        };
+        if !pinned_lineage_continuous {
+            return Err(Error::Conflict(format!("spec-linked merge request target {target_ref:?} has broken or changed binding continuity")));
+        }
     }
     let expected_ref = format!("refs/heads/{}", mr.target_branch);
     if target_ref != expected_ref {
