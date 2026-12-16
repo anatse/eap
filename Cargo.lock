@@ -8046,6 +8046,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+ "verification-results",
 ]
 
 [[package]]
