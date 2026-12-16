@@ -5558,6 +5558,71 @@ paths:
           description: Authenticated, but lacks `read` on this repository.
         "404":
           description: No such merge request on this repository.
+  /repos/{id}/merge-requests/{mr_id}/diff-file:
+    get:
+      operationId: getMergeRequestDiffFilePage
+      summary: A bounded page of one changed file's unified diff.
+      security:
+        - bearerAuth: []
+        - basicAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mr_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+        - name: target_oid
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: source_oid
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: One diff page; `next_offset` is null at end of file.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [content, next_offset]
+                properties:
+                  content:
+                    type: string
+                  next_offset:
+                    type: integer
+                    nullable: true
+        "400":
+          description: The requested path is empty or invalid.
+        "401":
+          description: Missing or invalid credentials.
+        "403":
+          description: Authenticated, but lacks `read` on this repository.
+        "404":
+          description: No such merge request on this repository.
+        "409":
+          description: The merge request diff moved since this page sequence started.
   /repos/{id}/merge-requests/{mr_id}/commits:
     get:
       operationId: getMergeRequestCommits

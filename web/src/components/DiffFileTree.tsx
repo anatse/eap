@@ -87,7 +87,7 @@ function TreeNodeRow({ node, depth, selected, onSelect }: { node: TreeNode; dept
               <File className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1 truncate">{child.name}</span>
               {child.file.truncated && (
-                <span title="Content too large to show in full">
+                <span title="Open the file to review its content in pages">
                   <AlertTriangle className="size-3 shrink-0 text-amber-600" />
                 </span>
               )}

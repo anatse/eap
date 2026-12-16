@@ -2,7 +2,7 @@ import { createContext, Fragment, useContext, useEffect, useRef, useState } from
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, FileDiff as FileDiffIcon, MessageSquarePlus, XCircle } from "lucide-react";
 import { highlightLines } from "@/highlight";
-import { createComment, createMrComment, getBlobRaw, getMrComments, getMrDiff, isNotFound, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
+import { createComment, createMrComment, getBlobRaw, getMrComments, getMrDiffFilePage, isNotFound, listComments, type CheckRunInfo, type CommitComment, type DiffHunk, type FileChange } from "@/api";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -105,8 +105,6 @@ export function DiffView({
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
   const [files, setFiles] = useState<FileChange[]>(diff.files);
-  const requestedFiles = useRef<Set<string>>(new Set());
-  const loadingFiles = useRef<Set<string>>(new Set());
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
   const [reloadTick, setReloadTick] = useState(0);
   // The file tree is resizable and scrolls independently of the selected
@@ -121,8 +119,6 @@ export function DiffView({
 
   useEffect(() => {
     setFiles(diff.files);
-    requestedFiles.current.clear();
-    loadingFiles.current.clear();
   }, [diff]);
 
   useEffect(() => {
@@ -244,29 +240,6 @@ export function DiffView({
   const selectedFile = files.find((f) => f.path === selectedPath) ?? files[0];
   const truncatedFileCount = files.filter((f) => f.truncated).length;
 
-  useEffect(() => {
-    if (!mrId || !selectedFile?.truncated) return;
-    const index = files.findIndex((f) => f.path === selectedFile.path);
-    if (index < 0) return;
-    const requestKey = `${diff.target_oid ?? ""}:${diff.source_oid ?? ""}:${selectedFile.path}`;
-    if (requestedFiles.current.has(requestKey) || loadingFiles.current.has(requestKey)) return;
-    loadingFiles.current.add(requestKey);
-    // A one-file request gets a fresh server budget after the aggregate page omitted this file.
-    getMrDiff(repoId, mrId, index, 1)
-      .then((loaded) => {
-        const file = loaded.files.find((candidate) => candidate.path === selectedFile.path);
-        if (!file || loaded.target_oid !== diff.target_oid || loaded.source_oid !== diff.source_oid) return;
-        requestedFiles.current.add(requestKey);
-        setFiles((previous) => {
-          return previous.map((current) => current.path === file.path ? file : current);
-        });
-      })
-      .catch(() => {
-        // Leave the file's metadata visible; selecting it again retries.
-      })
-      .finally(() => loadingFiles.current.delete(requestKey));
-  }, [diff.source_oid, diff.target_oid, files, mrId, repoId, selectedFile?.path, selectedFile?.truncated]);
-
   if (files.length === 0) {
     return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
   }
@@ -278,8 +251,8 @@ export function DiffView({
         <Alert>
           <AlertTriangle />
           <AlertDescription>
-            This diff is large. Select a file to load its content; files over the size limit stay truncated. {truncatedFileCount} of {files.length} changed file
-            {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "is" : "are"} not loaded yet.
+            This diff is large. Select a file to review its content in pages. {truncatedFileCount} of {files.length} changed file
+            {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "uses" : "use"} paged content.
           </AlertDescription>
         </Alert>
       )}
@@ -320,6 +293,7 @@ export function DiffView({
           <FileDiffCard
             key={`${selectedFile.path}:${selectedFile.from ?? ""}`}
             repoId={repoId}
+            mrId={mrId}
             oldRef={diff.target_oid ?? sha}
             newRef={diff.source_oid ?? sha}
             file={selectedFile}
@@ -340,6 +314,7 @@ export function DiffView({
 
 interface FileDiffCardProps {
   repoId: string;
+  mrId?: string;
   oldRef: string;
   newRef: string;
   file: FileChange;
@@ -352,7 +327,7 @@ interface FileDiffCardProps {
   onSubmitComment: (side: Side, startLine: number, endLine: number, body: string, category?: "comment" | "improvement" | "issue", severity?: "minor" | "major" | "blocking") => Promise<void>;
 }
 
-function FileDiffCard({ repoId, oldRef, newRef, file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
+function FileDiffCard({ repoId, mrId, oldRef, newRef, file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
   return (
@@ -370,7 +345,7 @@ function FileDiffCard({ repoId, oldRef, newRef, file, commentsFor, annotationsFo
         {file.truncated && (
           <Badge variant="outline" className="gap-1 border-amber-500/40 text-amber-500 dark:text-amber-400">
             <AlertTriangle className="size-3" />
-            truncated
+            paged
           </Badge>
         )}
       </div>
@@ -381,15 +356,7 @@ function FileDiffCard({ repoId, oldRef, newRef, file, commentsFor, annotationsFo
           <div className="px-4 py-6 text-center text-sm text-muted-foreground">Binary file not shown.</div>
         )
       ) : file.truncated ? (
-        // REQ-OPS-010's own named trap: `hunks` is empty here for the same
-        // reason a genuinely unchanged file's is -- this branch must come
-        // before the `hunks.length === 0` check below, or a truncated file
-        // (real changes, content just not sent) renders as "No content
-        // changes," indistinguishable from a file that truly has none.
-        // shortcut: a single file over the diff cap stays truncated; add bounded patch download if full inspection is required.
-        <div className="px-4 py-6 text-center text-sm text-muted-foreground">
-          This file's content exceeds the diff size limit and was not included in this view.
-        </div>
+        mrId ? <LargeDiffPager repoId={repoId} mrId={mrId} path={file.path} targetOid={oldRef} sourceOid={newRef} /> : <div className="px-4 py-6 text-center text-sm text-muted-foreground">This commit diff is too large to display here.</div>
       ) : file.hunks.length === 0 ? (
         <div className="px-4 py-6 text-center text-sm text-muted-foreground">No content changes.</div>
       ) : (
@@ -407,6 +374,48 @@ function FileDiffCard({ repoId, oldRef, newRef, file, commentsFor, annotationsFo
         </div>
       )}
     </Card>
+  );
+}
+
+function LargeDiffPager({ repoId, mrId, path, targetOid, sourceOid }: { repoId: string; mrId: string; path: string; targetOid: string; sourceOid: string }) {
+  const [offset, setOffset] = useState(0);
+  const [previous, setPrevious] = useState<number[]>([]);
+  const [content, setContent] = useState<string | null>(null);
+  const [next, setNext] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setContent(null);
+    setError(null);
+    getMrDiffFilePage(repoId, mrId, path, targetOid, sourceOid, offset).then((page) => {
+      if (!cancelled) {
+        setContent(page.content);
+        setNext(page.next_offset ?? null);
+      }
+    }).catch((cause: unknown) => {
+      if (!cancelled) setError(String(cause));
+    });
+    return () => { cancelled = true; };
+  }, [repoId, mrId, path, targetOid, sourceOid, offset]);
+
+  return (
+    <div className="space-y-2 p-2">
+      <div className="flex items-center justify-between text-xs text-muted-foreground">
+        <Button variant="outline" size="sm" disabled={!previous.length || content === null} onClick={() => {
+          const back = previous[previous.length - 1];
+          setPrevious((items) => items.slice(0, -1));
+          setOffset(back);
+        }}>Previous page</Button>
+        <span>Unified diff · byte {offset.toLocaleString()}</span>
+        <Button variant="outline" size="sm" disabled={next === null || content === null} onClick={() => {
+          if (next === null) return;
+          setPrevious((items) => [...items, offset]);
+          setOffset(next);
+        }}>Next page</Button>
+      </div>
+      {error ? <p role="alert" className="p-4 text-sm text-destructive">{error}</p> : content === null ? <Skeleton className="h-32 w-full" /> : <pre className="max-h-[65vh] overflow-auto whitespace-pre rounded bg-muted/30 p-3 font-mono text-xs">{content || "No more diff content."}</pre>}
+    </div>
   );
 }
 

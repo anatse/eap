@@ -2661,6 +2661,23 @@ pub struct DiffQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DiffFileQuery {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub target_oid: Option<String>,
+    #[serde(default)]
+    pub source_oid: Option<String>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DiffFilePageResponse {
+    pub content: String,
+    pub next_offset: Option<usize>,
+}
+
 /// `GET /repos/{id}/merge-requests/{mr_id}/diff` (UI-4a) — the one real
 /// gap UI-4's own entry check found: `GitBackend::diff_tree` (P2-3) has
 /// been a real, tested primitive since Phase 2, and `get_codeowners_for_mr`
@@ -2741,6 +2758,41 @@ pub async fn get_mr_diff(
             .into_response()
         }
         Err(e) => error_response(e),
+    }
+}
+
+/// A bounded page of the selected file's unified patch.
+pub async fn get_mr_diff_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, mr_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<DiffFileQuery>,
+) -> impl IntoResponse {
+    let repo_id = RepoId::new(id);
+    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+        return response;
+    }
+    if query.path.is_empty() || query.path.contains('\0') {
+        return (StatusCode::BAD_REQUEST, "path must be non-empty and contain no NUL").into_response();
+    }
+    let mr = match get_owned(&state, repo_id, mr_id).await {
+        Ok(mr) => mr,
+        Err(error) => return error_response(error),
+    };
+    let (target_tip, source_tip) = match resolve_mr_diff_tips(&state, repo_id, &mr, mr_id).await {
+        Ok(tips) => tips,
+        Err(error) => return error_response(error),
+    };
+    if query.target_oid.as_deref() != Some(target_tip.as_str()) || query.source_oid.as_deref() != Some(source_tip.as_str()) {
+        return (StatusCode::CONFLICT, "merge request diff moved; reload the review").into_response();
+    }
+    let diff_base = match state.git_backend.merge_base(repo_id, target_tip, source_tip.clone(), None).await {
+        Ok(base) => base,
+        Err(error) => return error_response(error),
+    };
+    match state.git_backend.diff_file_page(repo_id, diff_base, source_tip, &query.path, query.offset.unwrap_or(0), 256 * 1024).await {
+        Ok(page) => Json(DiffFilePageResponse { content: page.content, next_offset: page.next_offset }).into_response(),
+        Err(error) => error_response(error),
     }
 }
 

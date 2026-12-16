@@ -7,7 +7,7 @@
 //! for why and which task owns each.
 
 use crate::{
-    BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileMode, FileOp, GitBackend, GrepHit, GrepLimits,
+    BlameLine, ChangeKind, CommitInfo, DiffBudget, DiffContentPage, DiffHunk, DiffLine, DiffLineKind, FetchReport, FileChange, FileMode, FileOp, GitBackend, GrepHit, GrepLimits,
     MergeResult, MergeStrategy, PackStream, PathChange, PushReport, RebaseOutcome, RefSpec, RefUpdate, RemoteCredentials,
     Signature, TreeDiff, TreeEntry,
 };
@@ -1314,6 +1314,67 @@ impl<S: RepositoryStorage> GitBackend for GitBinaryBackend<S> {
 
     async fn diff_tree_page(&self, id: RepoId, from: Oid, to: Oid, budget: DiffBudget, offset: usize, limit: usize) -> Result<TreeDiff> {
         diff_tree_window(self, id, from, to, budget, offset, limit).await
+    }
+
+    async fn diff_file_page(&self, id: RepoId, from: Oid, to: Oid, path: &str, offset: usize, limit: usize) -> Result<DiffContentPage> {
+        use tokio::io::AsyncReadExt;
+        let limit = limit.max(4);
+        if path.is_empty() || path.contains('\0') {
+            return Err(Error::Other("diff path must be non-empty and contain no NUL".into()));
+        }
+        let mut child = tokio::process::Command::new(&self.git_binary)
+            .args(["--git-dir", ".", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3", from.as_str(), to.as_str(), "--"])
+            .arg(path)
+            .current_dir(self.storage.repo_dir(id))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = child.stdout.take().ok_or_else(|| Error::Other("git diff stdout unavailable".into()))?;
+        // shortcut: each page reruns diff and skips prior bytes, upgrade to a resumable stream cursor if measured latency warrants it.
+        let mut skipped = 0usize;
+        let mut discard = [0u8; 8192];
+        while skipped < offset {
+            let chunk = discard.len().min(offset - skipped);
+            let count = stdout.read(&mut discard[..chunk]).await?;
+            if count == 0 {
+                let output = child.wait_with_output().await?;
+                if !output.status.success() {
+                    return Err(Error::Other(format!("git diff failed: {}", String::from_utf8_lossy(&output.stderr))));
+                }
+                return Ok(DiffContentPage { content: String::new(), next_offset: None });
+            }
+            skipped += count;
+        }
+        let mut bytes = vec![0; limit.saturating_add(4)];
+        let mut filled = 0;
+        while filled < bytes.len() {
+            let count = stdout.read(&mut bytes[filled..]).await?;
+            if count == 0 { break; }
+            filled += count;
+        }
+        bytes.truncate(filled);
+        let mut page_len = filled.min(limit);
+        if filled > limit && let Some(line_end) = bytes[..limit].iter().rposition(|byte| *byte == b'\n') {
+            page_len = line_end + 1;
+        }
+        if let Err(error) = std::str::from_utf8(&bytes[..page_len]) && error.error_len().is_none() {
+            page_len = error.valid_up_to();
+        }
+        while page_len > 0 && page_len < filled && bytes[page_len] & 0b1100_0000 == 0b1000_0000 {
+            page_len -= 1;
+        }
+        let has_more = filled > page_len;
+        drop(stdout);
+        if has_more { child.kill().await?; }
+        let output = child.wait_with_output().await?;
+        if !has_more && !output.status.success() {
+            return Err(Error::Other(format!("git diff failed: {}", String::from_utf8_lossy(&output.stderr))));
+        }
+        Ok(DiffContentPage {
+            content: String::from_utf8_lossy(&bytes[..page_len]).into_owned(),
+            next_offset: has_more.then_some(offset.saturating_add(page_len)),
+        })
     }
 
     /// REQ-OPS-011. Same tree-diff walk `diff_tree` uses, but
