@@ -220,12 +220,54 @@ pub fn verify_manifest_binding(manifest_json: &serde_json::Value, manifest_sha25
 }
 
 /// Canonical sha256 of the manifest as stored (the integrity binding).
+/// Postgres `jsonb` does not preserve key order — it reorders object keys by
+/// length, then bytewise — so the digest is computed over that canonical
+/// form: a manifest's sha256 is the same before storage and after a jsonb
+/// round-trip.
 pub fn manifest_digest(manifest_json: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(manifest_json).expect("manifest serialization");
+    let mut canonical = String::new();
+    write_canonical_json(manifest_json, &mut canonical);
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    hasher.update(canonical.as_bytes());
     hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// jsonb-shaped canonical serialization: no whitespace, object keys sorted by
+/// (length, bytes). Numbers in a verification manifest are integers, whose
+/// jsonb text form equals their serde form.
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => out.push_str(&serde_json::to_string(s).expect("string serialization")),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then(a.as_bytes().cmp(b.as_bytes())));
+            out.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).expect("key serialization"));
+                out.push(':');
+                write_canonical_json(item, out);
+            }
+            out.push('}');
+        }
+    }
 }
 
 /// Parse `cargo test -- --list` output: `NAME: test` lines are identities.
@@ -392,5 +434,38 @@ mod filters {
         assert!(is_cargo_test_command("sh -c 'cargo test a_thing'"));
         assert!(!is_cargo_test_command("cargo build --locked"));
         assert!(!is_cargo_test_command("cargo clippy --all-targets"));
+    }
+
+    /// Postgres `jsonb` reorders object keys (shorter first, then bytewise):
+    /// the digest must not depend on the key order a serialization happens to
+    /// have. Found live: a manifest stored through jsonb failed its own
+    /// integrity binding when the gate read it back.
+    #[test]
+    fn the_digest_survives_a_jsonb_key_reorder() {
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "zero_executed": false,
+            "evidence_ok": true,
+            "counts": { "executed": 2, "failed": 0, "passed": 2, "ignored": 0 },
+            "results": [
+                { "identity": "b", "status": "passed", "attempt": 1 },
+                { "identity": "aaa", "status": "passed", "attempt": 1 }
+            ],
+        });
+        let reordered = serde_json::json!({
+            "results": [
+                { "attempt": 1, "status": "passed", "identity": "b" },
+                { "attempt": 1, "status": "passed", "identity": "aaa" }
+            ],
+            "counts": { "ignored": 0, "failed": 0, "passed": 2, "executed": 2 },
+            "evidence_ok": true,
+            "schema_version": 1,
+            "zero_executed": false,
+        });
+        assert_eq!(manifest_digest(&manifest), manifest_digest(&reordered));
+        // And a genuinely different manifest still digests differently.
+        let mut different = manifest.clone();
+        different["counts"]["executed"] = serde_json::json!(3);
+        assert_ne!(manifest_digest(&manifest), manifest_digest(&different));
     }
 }
