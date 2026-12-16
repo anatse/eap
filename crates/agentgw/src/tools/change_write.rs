@@ -834,6 +834,9 @@ impl AgentGateway {
                 // check-run writer; the execution id is what the gate verifies against the
                 // server-internal validation_execution record.
                 details["execution_id"] = serde_json::json!(execution_id);
+                if let Some(reason) = &acceptance_refusal {
+                    details["acceptance_refusal"] = serde_json::json!(reason);
+                }
                 details
             }
             Err(_) => serde_json::json!({

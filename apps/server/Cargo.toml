@@ -19,6 +19,9 @@ agent-controller-core = { workspace = true }
 adapter-contracts = { workspace = true }
 # 7A: the Agent Gateway MCP server (`crates/agentgw`), mounted at `/mcp`.
 agentgw = { workspace = true }
+# EE-1 task 1.3 (REQ-UVE-009): the Merge Gate reads collected structured
+# verification results; the manifest schema and its pure checks are shared.
+verification-results = { path = "../../crates/verification-results" }
 architecture = { workspace = true }
 async-trait = "0.1"
 auth = { workspace = true }
