@@ -182,16 +182,101 @@ pub(crate) use agentgw::review_evidence::SERVER_VERIFIED_CONTEXT;
 /// speak for the context they claim: a repository validation may attest a repository
 /// verification, while `SERVER_VERIFIED_CONTEXT` is reserved for the registered server
 /// verifier's own execution.
+/// The manifest task 1.2's trusted ingestion stored for one execution (EE-1
+/// migration 0272), as the Merge Gate reads it: first-class structured results
+/// that survive log truncation, integrity-bound to the execution record.
+#[derive(Clone, Debug)]
+pub(crate) struct TrustedExecutionManifest {
+    pub manifest_json: serde_json::Value,
+    pub manifest_sha256: String,
+    pub completeness: bool,
+    /// Recorded honestly; the trust policy (owner 2026-12-16 §2) accepts
+    /// in-process harness results under the declared verification policy
+    /// without demanding independent attestation.
+    #[allow(dead_code)]
+    pub authenticity: bool,
+    pub provenance: bool,
+}
+
+/// One succeeded validation execution the gate trusts, with whatever
+/// structured verification results were ingested for it.
+#[derive(Clone, Debug)]
+pub(crate) struct TrustedExecution {
+    pub id: Uuid,
+    pub context: String,
+    pub manifest: Option<TrustedExecutionManifest>,
+}
+
+/// Filters the succeeded executions of one SHA down to the ones whose producer is allowed to
+/// speak for the context they claim: a repository validation may attest a repository
+/// verification, while `SERVER_VERIFIED_CONTEXT` is reserved for the registered server
+/// verifier's own execution.
 fn trusted_executions_for(
-    rows: Vec<(Uuid, String, Option<String>)>,
-) -> Vec<(Uuid, String)> {
+    rows: Vec<(Uuid, String, Option<String>, Option<TrustedExecutionManifest>)>,
+) -> Vec<TrustedExecution> {
     rows.into_iter()
-        .filter(|(_, context, producer)| {
+        .filter(|(_, context, producer, _)| {
             let reserved = context.ends_with(&format!("/{SERVER_VERIFIED_CONTEXT}"));
             !reserved || producer.as_deref() == Some("platform_server_verifier")
         })
-        .map(|(id, context, _)| (id, context))
+        .map(|(id, context, _, manifest)| TrustedExecution { id, context, manifest })
         .collect()
+}
+
+/// REQ-UVE-009/010 (EE-1 task 1.3, the c06907bb correction): a test-based
+/// scenario's trusted execution must carry collected structured results that
+/// actually executed the expected tests — a green execution with zero tests,
+/// an incomplete manifest, conflicting outcomes of one identity or an invalid
+/// provenance never backs successful evidence. `authenticity` is honestly
+/// `false` for the in-process harness and accepted under the declared
+/// verification policy (owner trust policy 2026-12-16 §2); specialized
+/// non-test contracts keep their own rules and are not touched here.
+fn execution_supports_test_based_evidence(
+    trusted: &TrustedExecution,
+    declared_command: Option<&str>,
+    candidate_sha: &str,
+) -> bool {
+    let Some(command) = declared_command else {
+        return true;
+    };
+    if !verification_results::is_cargo_test_command(command) {
+        return true;
+    }
+    let Some(manifest) = &trusted.manifest else {
+        return false;
+    };
+    let integrity = verification_results::verify_manifest_binding(
+        &manifest.manifest_json,
+        &manifest.manifest_sha256,
+    );
+    let Ok(parsed) =
+        serde_json::from_value::<verification_results::Manifest>(manifest.manifest_json.clone())
+    else {
+        return false;
+    };
+    let filters = verification_results::declared_test_filters(command);
+    let identity_passed = |filter: &str| {
+        parsed.results.iter().any(|result| {
+            result.identity.contains(filter) && result.status == verification_results::Status::Passed
+        })
+    };
+    // REQ-UVE-010: conflicting outcomes of one identity in one attempt are
+    // fail-closed, never two independent successes.
+    let no_conflicts = parsed.results.iter().all(|result| {
+        parsed
+            .results
+            .iter()
+            .filter(|other| other.identity == result.identity && other.attempt == result.attempt)
+            .all(|other| other.status == result.status)
+    });
+    integrity
+        && manifest.completeness
+        && manifest.provenance
+        && parsed.candidate_sha == candidate_sha
+        && parsed.counts.executed > 0
+        && parsed.counts.failed == 0
+        && no_conflicts
+        && filters.iter().all(|filter| identity_passed(filter))
 }
 
 fn build_scenario_evidence(
