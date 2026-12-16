@@ -354,8 +354,14 @@ fn build_scenario_evidence(
                     lookup
                         .trusted_executions
                         .iter()
-                        .any(|(trusted_id, trusted_context)| {
-                            *trusted_id == execution_id && trusted_context == &context
+                        .any(|trusted| {
+                            trusted.id == execution_id
+                                && trusted.context == context
+                                && execution_supports_test_based_evidence(
+                                    trusted,
+                                    verification.command.as_deref(),
+                                    run.sha.as_str(),
+                                )
                         })
                 })
     });
