@@ -2771,6 +2771,7 @@ export interface ChangeViewInfo {
   blockers: Array<{ kind: string; id: string; reason: string; run_id: string | null; waiting_on: "agent" | "person" | "system"; next_action: string }>;
   usage: { attempts: number; input_tokens: number | null; output_tokens: number | null; reported_cost_micros: number | null; input_tokens_reported: boolean; output_tokens_reported: boolean; cost_reported: boolean };
   checks: Array<{ id: string; sha: string; context: string; status: string; conclusion: string | null; target_url: string | null }>;
+  required_scenario_checks: Array<{ requirement_id: string; requirement_name: string; scenario_name: string; context: string; scenario_key: string; status: "missing" | "pending" | "failed" | "stale" | "passed"; sha: string | null; check_status: string | null; conclusion: string | null; target_url: string | null }>;
   dev_evidence: Array<{ id: string; execution_plan_id: string; environment: string; status: string; desired_versions: unknown; actual_versions: unknown; desired_parameters: unknown; evidence: { status_url?: string | null; logs_url?: string | null; message?: string | null; verification?: string } }>;
 }
 

@@ -368,18 +368,39 @@ pub async fn get_change_view(
                 .into_response();
         }
     };
-    let candidate_sha = artifacts.iter().rev().find_map(|artifact| artifact.get("commit_sha").and_then(Value::as_str));
+    let candidate_sha = artifacts.iter().rev().find_map(|artifact| {
+        artifact.get("commit_sha").and_then(Value::as_str)
+            .filter(|_| artifact.get("merge_request_id").and_then(Value::as_str).is_some())
+            .map(str::to_owned)
+    });
+    let required_scenario_checks = match crate::mvp_acceptance::required_scenario_checks(
+        &state, repo_id, id, candidate_sha.as_deref(),
+    ).await {
+        Ok(checks) => checks,
+        Err(error) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    };
     blockers.extend(checks.iter().filter(|check| {
-        check.get("sha").and_then(Value::as_str) == candidate_sha
-            && check.get("conclusion").and_then(Value::as_str).is_some_and(|conclusion| conclusion != "success")
+        check.get("sha").and_then(Value::as_str) == candidate_sha.as_deref()
+            && (check.get("status").and_then(Value::as_str) != Some("completed")
+                || check.get("conclusion").and_then(Value::as_str) != Some("success"))
     }).map(|check| {
         let (waiting_on, next_action) = waiting_for("check", "failed");
         json!({"kind": "check", "id": check["id"], "reason": format!("required check {} is {}", check["context"].as_str().unwrap_or("unknown"), check["conclusion"].as_str().unwrap_or("pending")), "waiting_on": waiting_on, "next_action": next_action})
     }));
+    blockers.extend(required_scenario_checks.iter().filter(|scenario| scenario.status != "passed").map(|scenario| {
+        let waiting_on = if scenario.status == "pending" { "system" } else { "agent" };
+        json!({
+            "kind": "required_scenario", "id": scenario.context,
+            "reason": format!("required scenario {} ({}) is {} on selected SHA {}", scenario.scenario_name, scenario.requirement_id, scenario.status, candidate_sha.as_deref().unwrap_or("unknown")),
+            "run_id": null, "waiting_on": waiting_on,
+            "next_action": if scenario.status == "pending" { "Wait for the acceptance check to finish" } else { "Run the required acceptance check for the selected SHA" }
+        })
+    }));
     // A check that failed so often in a row that the repository's limit stopped the rework tasks is for a person.
     let failing_contexts: Vec<String> = checks.iter().filter(|check| {
-        check.get("sha").and_then(Value::as_str) == candidate_sha
-            && check.get("conclusion").and_then(Value::as_str).is_some_and(|conclusion| conclusion != "success")
+        check.get("sha").and_then(Value::as_str) == candidate_sha.as_deref()
+            && (check.get("status").and_then(Value::as_str) != Some("completed")
+                || check.get("conclusion").and_then(Value::as_str) != Some("success"))
     }).filter_map(|check| check.get("context").and_then(Value::as_str).map(str::to_string)).collect();
     if !failing_contexts.is_empty() {
         let stops: Vec<(String, i32)> = sqlx::query_as("SELECT context, consecutive FROM agent_rework_stop WHERE repo_id = $1 AND context = ANY($2::text[]) ORDER BY context")
@@ -409,6 +430,6 @@ pub async fn get_change_view(
         "usage": {"attempts": usage.0, "input_tokens": usage.1, "output_tokens": usage.2, "reported_cost_micros": usage.3,
                    "input_tokens_reported": usage.4 == usage.0, "output_tokens_reported": usage.5 == usage.0,
                    "cost_reported": usage.6 == usage.0},
-        "checks": checks, "dev_evidence": dev_evidence
+        "checks": checks, "required_scenario_checks": required_scenario_checks, "dev_evidence": dev_evidence
     })).into_response()
 }
