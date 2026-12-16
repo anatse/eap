@@ -96,7 +96,17 @@ export function RepoChangeViewPage() {
         commit_sha: artifact.commit_sha,
         client_event_id: crypto.randomUUID(),
       });
-      setAcceptanceMessage(result.accepted ? "Решение записано: эта версия принята, change архивирован." : `Пока нельзя принять. Не выполнено: ${acceptanceMissing(result.missing)}.`);
+      if (result.accepted) {
+        setAcceptanceMessage("Решение записано: эта версия принята, change архивирован.");
+      } else {
+        const updated = await getChangeView(repoId, changeId);
+        setView(updated);
+        const scenarioFailures = updated.required_scenario_checks.filter((check) => check.status !== "passed");
+        const detail = scenarioFailures.length > 0
+          ? ` Обязательные сценарии: ${scenarioFailures.map((check) => `${check.requirement_id} — ${check.scenario_name}: ${t(`change_view.scenario_${check.status}`)} (${check.context})`).join("; ")}.`
+          : "";
+        setAcceptanceMessage(`Пока нельзя принять. Не выполнено: ${acceptanceMissing(result.missing)}.${detail}`);
+      }
     } catch (reason) {
       setAcceptanceMessage(String(reason));
     } finally {
@@ -171,6 +181,7 @@ export function RepoChangeViewPage() {
   const taskCounts = countBy(view.tasks, (task) => task.status);
   const mergeable = view.artifacts.filter((item) => item.commit_sha && item.merge_request_id).at(-1)?.commit_sha ?? null;
   const unmerged = view.merge_requests.filter((mr) => mr.status !== "merged").length;
+  const acceptanceReady = mergeable !== null && unmerged === 0 && view.required_scenario_checks.every((check) => check.status === "passed");
   const reported = (value: number | null) => (value === null ? t("change_view.not_reported") : String(value));
   const open = (next: ChangeTab) => setParams(next === "process" ? {} : { tab: next });
   const counts: Partial<Record<ChangeTab, number>> = { tasks: view.tasks.length, runs: view.runs.length, mr: view.merge_requests.length, checkpoints: view.checkpoints.length, conversation: view.conversations.length };
@@ -276,7 +287,7 @@ export function RepoChangeViewPage() {
           <Card className="gap-3 p-4" data-testid="acceptance">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold">{t("change_view.accept_title")}</h2>
-              <span className={cn("rounded-md px-2 py-0.5 text-xs", mergeable ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-muted text-muted-foreground")}>{mergeable ? t("change_view.accept_ready") : t("change_view.accept_not_ready")}</span>
+              <span className={cn("rounded-md px-2 py-0.5 text-xs", acceptanceReady ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-muted text-muted-foreground")}>{acceptanceReady ? t("change_view.accept_ready") : t("change_view.accept_not_ready")}</span>
             </div>
             <p className="text-xs text-muted-foreground">{t("change_view.accept_text")}</p>
             <ul className="space-y-2 text-xs">
@@ -287,6 +298,21 @@ export function RepoChangeViewPage() {
               {view.merge_requests.length > 0 && <li className="flex gap-2"><span aria-hidden="true">{unmerged === 0 ? "✓" : "○"}</span><span>{unmerged === 0 ? t("change_view.accept_all_merged", { count: view.merge_requests.length }) : t("change_view.accept_unmerged", { count: unmerged })}</span></li>}
               <li className="flex gap-2"><span aria-hidden="true">{view.conversations.length > 0 ? "✓" : "i"}</span><span>{view.conversations.length > 0 ? `${t("change_view.accept_conversation")}: ${view.conversations[0].title ?? t("change_view.untitled")}` : t("change_view.accept_direct")}</span></li>
             </ul>
+            <section className="space-y-1.5 border-t pt-3" aria-label={t("change_view.required_scenarios")}>
+              <h3 className="text-xs font-semibold">{t("change_view.required_scenarios")}</h3>
+              {view.required_scenario_checks.length === 0
+                ? <p className="text-xs text-muted-foreground">{t("change_view.no_required_scenarios")}</p>
+                : <ul className="space-y-1.5 text-xs">{view.required_scenario_checks.map((check) => (
+                  <li key={check.context} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span aria-label={t(`change_view.scenario_${check.status}`)}>{check.status === "passed" ? "✓" : "!"}</span>
+                    <span className={check.status === "passed" ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400"}>{t(`change_view.scenario_${check.status}`)}</span>
+                    <span>{check.requirement_id} · {check.scenario_name}</span>
+                    <code className="break-all text-muted-foreground">{check.context}</code>
+                    {check.sha && <code className="font-mono text-muted-foreground" title={check.sha}>{check.sha.slice(0, 7)}</code>}
+                    {check.target_url && <a className="underline" href={check.target_url} target="_blank" rel="noreferrer">{t("change_view.build")}</a>}
+                  </li>
+                ))}</ul>}
+            </section>
             <button type="button" className="rounded bg-primary px-3 py-2 text-sm text-primary-foreground disabled:opacity-50" disabled={accepting || !view.artifacts.some((item) => item.commit_sha && item.merge_request_id)} onClick={() => void accept()}>
               {accepting ? t("change_view.accepting") : t("change_view.accept_button")}
             </button>

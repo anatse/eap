@@ -312,7 +312,14 @@
     "accept_conversation": "Conversation",
     "accept_direct": "No conversation: the change is accepted directly and the decision is recorded for the chosen SHA.",
     "accept_button": "Confirm acceptance of this version",
-    "accepting": "Checking the result…"
+    "accepting": "Checking the result…",
+    "required_scenarios": "Required scenarios",
+    "no_required_scenarios": "There are no required scenarios; this gate passes.",
+    "scenario_missing": "check missing",
+    "scenario_pending": "check in progress",
+    "scenario_failed": "check failed",
+    "scenario_stale": "check is for another SHA",
+    "scenario_passed": "passed"
   },
   "product_processes": {
     "title": "Product lifecycles",

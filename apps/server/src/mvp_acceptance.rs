@@ -123,6 +123,87 @@ pub struct AcceptanceVerdict {
     pub missing: Vec<AcceptanceItem>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RequiredScenarioCheck {
+    pub requirement_id: String,
+    pub requirement_name: String,
+    pub scenario_name: String,
+    pub context: String,
+    pub scenario_key: String,
+    pub status: &'static str,
+    pub sha: Option<String>,
+    pub check_status: Option<String>,
+    pub conclusion: Option<String>,
+    pub target_url: Option<String>,
+}
+
+/// Projects each explicit required verification against one exact candidate SHA.
+pub(crate) async fn required_scenario_checks(
+    state: &AppState,
+    repo_id: RepoId,
+    repository_change_id: Uuid,
+    candidate_sha: Option<&str>,
+) -> Result<Vec<RequiredScenarioCheck>> {
+    let deltas: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT d.capability_key, d.requirement_key, d.name, d.text
+         FROM spec_change_delta d
+         JOIN repository_change rc ON rc.spec_change_id = d.spec_change_id
+         WHERE rc.id = $1 AND rc.repo_id = $2
+         ORDER BY d.position, d.id",
+    )
+    .bind(repository_change_id)
+    .bind(repo_id.as_uuid())
+    .fetch_all(&state.db_pool)
+    .await
+    .map_err(|e| Error::Other(format!("failed to read required scenarios: {e}")))?;
+
+    let mut required = Vec::new();
+    for (capability, requirement_id, requirement_name, text) in deltas {
+        let source = format!("## ADDED Requirements\n\n### Requirement: {requirement_name}\n<!-- id: {requirement_id} -->\n{text}");
+        let parsed = spec::parse(&capability, &source)
+            .map_err(|e| Error::Other(format!("failed to parse stored delta {capability:?}: {e}")))?;
+        for requirement in parsed.requirements {
+            for scenario in requirement.scenarios {
+                let verifications: Vec<_> = spec::scenario_verifications(&scenario.text)
+                    .into_iter().filter(|verification| verification.required).collect();
+                if verifications.is_empty() { continue; }
+                let scenario_key = spec::scenario_key(&requirement_id, &requirement.text, &scenario.name, &scenario.text);
+                for verification in verifications {
+                    required.push((requirement_id.clone(), requirement_name.clone(), scenario.name.clone(), scenario_key.clone(), format!("acceptance/{scenario_key}/{}", verification.context)));
+                }
+            }
+        }
+    }
+    if required.is_empty() { return Ok(Vec::new()); }
+
+    let contexts: Vec<String> = required.iter().map(|item| item.4.clone()).collect();
+    let checks: Vec<(String, String, String, Option<String>, Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT sha, context, status, conclusion, target_url, details_json
+         FROM mr_status_check WHERE repo_id = $1 AND context = ANY($2::text[]) ORDER BY updated_at DESC",
+    )
+    .bind(repo_id.as_uuid()).bind(&contexts).fetch_all(&state.db_pool).await
+    .map_err(|e| Error::Other(format!("failed to read required scenario checks: {e}")))?;
+
+    Ok(required.into_iter().map(|(requirement_id, requirement_name, scenario_name, scenario_key, context)| {
+        let exact = candidate_sha.and_then(|sha| checks.iter().find(|check| check.0 == sha && check.1 == context));
+        let old = checks.iter().find(|check| check.1 == context);
+        let (status, row) = match exact {
+            Some(row) if row.2 != "completed" => ("pending", Some(row)),
+            Some(row) if row.3.as_deref() == Some("success")
+                && row.5.get("scenario_key").and_then(serde_json::Value::as_str) == Some(scenario_key.as_str())
+                && row.5.get("implementation_sha").and_then(serde_json::Value::as_str) == Some(row.0.as_str()) => ("passed", Some(row)),
+            Some(row) => ("failed", Some(row)),
+            None if old.is_some() => ("stale", old),
+            None => ("missing", None),
+        };
+        RequiredScenarioCheck {
+            requirement_id, requirement_name, scenario_name, context, scenario_key, status,
+            sha: row.map(|check| check.0.clone()), check_status: row.map(|check| check.2.clone()),
+            conclusion: row.and_then(|check| check.3.clone()), target_url: row.and_then(|check| check.4.clone()),
+        }
+    }).collect())
+}
+
 impl AcceptanceVerdict {
     /// MVP is reached for this run only when every item is present --
     /// REQ-AIP-009's own "MUST считаться достигнутым только после" is an
@@ -316,18 +397,8 @@ async fn evaluate_spec_human_acceptance(
         .map_err(|e| Error::Other(e.to_string()))?;
     if !merged_mr { missing.push(AcceptanceItem::MergedScope); }
 
-    let required_scenarios = sqlx::query_scalar::<_, i64>(
-        "SELECT COALESCE(SUM((length(text) - length(replace(text, '<!-- acceptance: required -->', ''))) / length('<!-- acceptance: required -->')), 0)
-         FROM spec_change_delta WHERE spec_change_id = (SELECT spec_change_id FROM repository_change WHERE id = $1 AND repo_id = $2)"
-    ).bind(repository_change_id).bind(repo_id.as_uuid()).fetch_one(&state.db_pool).await
-        .map_err(|e| Error::Other(e.to_string()))?;
-    let (passed, not_passed): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE status = 'completed' AND conclusion = 'success' AND details_json ? 'scenario_key'),
-                count(*) FILTER (WHERE status <> 'completed' OR conclusion IS DISTINCT FROM 'success' OR NOT (details_json ? 'scenario_key'))
-         FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context LIKE 'acceptance/%'"
-    ).bind(repo_id.as_uuid()).bind(commit_sha).fetch_one(&state.db_pool).await
-        .map_err(|e| Error::Other(e.to_string()))?;
-    if required_scenarios == 0 || passed != required_scenarios || not_passed != 0 {
+    let scenario_checks = required_scenario_checks(state, repo_id, repository_change_id, Some(commit_sha)).await?;
+    if scenario_checks.iter().any(|check| check.status != "passed") {
         missing.push(AcceptanceItem::ScenarioChecksPassed);
     }
     Ok(AcceptanceVerdict { missing })
@@ -432,6 +503,11 @@ pub async fn evaluate_human_acceptance(
     .map_err(|e| common::Error::Other(e.to_string()))? > 0;
     if unresolved_blocking {
         add_missing(AcceptanceItem::ReviewResolved);
+    }
+
+    let scenario_checks = required_scenario_checks(state, repo_id, repository_change_id, Some(target.commit_sha.trim())).await?;
+    if scenario_checks.iter().any(|check| check.status != "passed") {
+        add_missing(AcceptanceItem::ScenarioChecksPassed);
     }
 
     Ok(verdict)

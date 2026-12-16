@@ -326,7 +326,14 @@
     "accept_conversation": "Беседа",
     "accept_direct": "Беседы нет: change принимается напрямую, решение запишется для выбранного SHA.",
     "accept_button": "Подтвердить приёмку этой версии",
-    "accepting": "Проверяем результат…"
+    "accepting": "Проверяем результат…",
+    "required_scenarios": "Обязательные сценарии",
+    "no_required_scenarios": "Обязательных сценариев нет; этот gate пройден.",
+    "scenario_missing": "нет проверки",
+    "scenario_pending": "проверка выполняется",
+    "scenario_failed": "проверка не прошла",
+    "scenario_stale": "проверка для другого SHA",
+    "scenario_passed": "пройдена"
   },
   "product_processes": {
     "title": "Жизненные циклы продуктов",
