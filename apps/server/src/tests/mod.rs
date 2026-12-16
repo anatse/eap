@@ -63,6 +63,7 @@ mod routes_tests;
 mod stats_api_tests;
 mod spec_task_fields_tests;
 mod spec_target_tests;
+mod merge_target_continuity_tests;
 mod task_binding_adoption_tests;
 mod change_set_from_trace_tests;
 mod spec_trace_tests;
