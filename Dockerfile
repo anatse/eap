@@ -64,6 +64,7 @@ COPY crates/secrets/Cargo.toml crates/secrets/Cargo.toml
 COPY crates/spec/Cargo.toml crates/spec/Cargo.toml
 COPY crates/storage/Cargo.toml crates/storage/Cargo.toml
 COPY crates/test-support/Cargo.toml crates/test-support/Cargo.toml
+COPY crates/verification-results/Cargo.toml crates/verification-results/Cargo.toml
 
 COPY apps/server/src apps/server/src
 COPY apps/agent-controller/src apps/agent-controller/src
@@ -289,6 +290,7 @@ COPY crates/secrets/Cargo.toml crates/secrets/Cargo.toml
 COPY crates/spec/Cargo.toml crates/spec/Cargo.toml
 COPY crates/storage/Cargo.toml crates/storage/Cargo.toml
 COPY crates/test-support/Cargo.toml crates/test-support/Cargo.toml
+COPY crates/verification-results/Cargo.toml crates/verification-results/Cargo.toml
 ENV CARGO_TARGET_DIR=/opt/cargo-target
 RUN for member in apps/*/ crates/*/; do \
       mkdir -p "$member/src" && : > "$member/src/lib.rs" && echo 'fn main() {}' > "$member/src/main.rs"; \
