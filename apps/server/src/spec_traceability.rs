@@ -168,8 +168,9 @@ struct EvidenceLookup<'a> {
     /// runner resolves identity through when it writes evidence.
     allocation: &'a spec::scenario_identity::ScenarioAllocation,
     /// (execution id, check context) of this repository's succeeded validation executions
-    /// for the pinned SHA — the server-internal record a forged check-run cannot fake.
-    trusted_executions: &'a [(Uuid, String)],
+    /// for the pinned SHA — the server-internal record a forged check-run cannot fake —
+    /// with whatever structured verification results were ingested for each.
+    trusted_executions: &'a [TrustedExecution],
 }
 
 /// The one acceptance context only the platform may produce (CAG Stage B, design D4). A
