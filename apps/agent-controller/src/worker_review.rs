@@ -293,6 +293,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_system_prompt_names_supported_category_and_severity_values() {
+        assert!(REVIEW_SYSTEM_PROMPT.contains("category must be one of correctness, security, tests, performance, style, other"));
+        assert!(REVIEW_SYSTEM_PROMPT.contains("severity must be one of critical, major, minor, info"));
+    }
+
+    #[test]
     fn an_ordinary_context_pack_cannot_start_a_review() {
         let just_diff = json!({ "manifest": { "authoritative": {} } });
         let error = review_prompt(&just_diff, "Review this diff").unwrap_err();
