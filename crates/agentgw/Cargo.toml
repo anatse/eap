@@ -86,6 +86,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync", "process", "fs", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["serde", "v4"] }
+verification-results = { path = "../verification-results" }
 
 [dev-dependencies]
 test-support = { workspace = true }

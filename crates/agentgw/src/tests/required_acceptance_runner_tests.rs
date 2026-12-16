@@ -48,6 +48,9 @@
 
         let script = validation_commands_script(&selected);
         assert!(script.contains("TASK_RESULT id=%s type=%s status=started"));
+        // EE-1 task 1.2: the platform-authored expected-test enumeration segment
+        assert!(script.contains("VERIFICATION_LIST_BEGIN"));
+        assert!(script.contains("VERIFICATION_LIST_END"));
         assert!(script.contains("'cargo' 'test' '--locked' '-p' 'spec'"));
         assert!(!script.contains("unrelated-check"));
         assert!(!script.contains("cargo clippy"));

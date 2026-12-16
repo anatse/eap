@@ -304,6 +304,30 @@ impl AgentGateway {
         };
         let logs = format!("{logs}{reason}\n[pod-status]\n{pod_status}");
         let logs = logs.replace(pat_token, "[REDACTED]").replace(clone_url, "[REDACTED]");
+        // EE-1 task 1.2: trusted ingestion — build the verification manifest
+        // from the platform-collected log (before truncation), bind it to the
+        // execution record. Storage failure degrades to a warning: the text
+        // evidence path below is unaffected.
+        if let Some(ingestion) = verification_ingestion::ingest(execution_id, sha, image, &logs) {
+            let row = VerificationManifestRow {
+                execution_id,
+                candidate_sha: sha.to_string(),
+                manifest: ingestion.manifest_json.clone(),
+                manifest_sha256: ingestion.manifest_sha256.clone(),
+                completeness: ingestion.completeness,
+                authenticity: ingestion.authenticity,
+                provenance: ingestion.provenance,
+                independence_residual: ingestion.independence_residual.clone(),
+            };
+            match execution_repository.store_verification_manifest(&row).await {
+                Ok(outcome) => {
+                    tracing::info!(execution = %execution_id, ?outcome, completeness = ingestion.completeness, provenance = ingestion.provenance, authenticity = ingestion.authenticity, "verification manifest ingested")
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, execution = %execution_id, "failed to store the verification manifest")
+                }
+            }
+        }
         let truncated_logs = truncate_validation_logs(logs, Self::LOG_BYTE_LIMIT);
         let terminal_status = match outcome {
             "completed" => "succeeded",

@@ -146,6 +146,33 @@ pub struct ValidationExecutionSummary {
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
+/// Trusted verification evidence bound to one execution record (EE-1 task 1.2,
+/// REQ-UVE-001/002). The manifest is stored verbatim with its sha256 binding;
+/// the four result properties are stored separately, honestly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerificationManifestRow {
+    pub execution_id: Uuid,
+    pub candidate_sha: String,
+    pub manifest: Value,
+    pub manifest_sha256: String,
+    pub completeness: bool,
+    pub authenticity: bool,
+    pub provenance: bool,
+    pub independence_residual: String,
+}
+
+/// Outcome of storing one execution's verification evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationStoreOutcome {
+    /// First store for this execution.
+    Stored,
+    /// The identical binding already exists.
+    AlreadyStored,
+    /// A different manifest or a conflicting attempt outcome exists; nothing
+    /// was overwritten.
+    Conflict,
+}
+
 /// What `request_cancel` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {

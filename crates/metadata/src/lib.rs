@@ -33,8 +33,9 @@ pub mod validation_autostart;
 pub mod validation_execution;
 pub use validation_execution::{
     CancelOutcome, NewValidationExecution, PostgresValidationExecutionRepository,
-    ValidationExecution, ValidationExecutionLease, ValidationExecutionReservation,
-    ValidationExecutionSummary, ValidationExecutionView, validation_job_name,
+    VerificationManifestRow, VerificationStoreOutcome, ValidationExecution,
+    ValidationExecutionLease, ValidationExecutionReservation, ValidationExecutionSummary,
+    ValidationExecutionView, validation_job_name,
 };
 pub mod agent_catalog;
 pub mod agent_run_feedback;
