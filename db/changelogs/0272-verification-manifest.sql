@@ -3,8 +3,8 @@
 -- EE-1 task 1.2 (REQ-UVE-001/002): trusted verification evidence is stored as
 -- first-class rows bound to the validation execution record, independently of
 -- the truncated text log. One manifest per execution (integrity-bound by
--- sha256); one row per (execution, test identity, attempt) — the outcome is a
--- property of the attempt, never part of its key.
+-- sha256); one row per (execution, test identity, attempt). An attempt owns
+-- its outcome, which is never part of the key.
 
 --changeset ai-author:0272-verification-manifest
 CREATE TABLE verification_manifest (
