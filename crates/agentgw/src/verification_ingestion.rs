@@ -154,10 +154,6 @@ pub fn manifest_digest(manifest_json: &Value) -> String {
     verification_results::manifest_digest(manifest_json)
 }
 
-fn hex(digest: &[u8]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// Integrity binding: the stored sha256 matches the manifest bytes exactly.
 pub fn verify_manifest_binding(manifest_json: &Value, manifest_sha256: &str) -> bool {
     manifest_digest(manifest_json) == manifest_sha256
