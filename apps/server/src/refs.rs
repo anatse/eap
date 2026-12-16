@@ -57,15 +57,21 @@ pub async fn mirror_transaction_with_fast_forwards(
     let mut tx = pool.begin().await?;
     for (old, new, name) in updates {
         if name.starts_with("refs/heads/") {
-            let binding: Option<(Uuid, Option<String>, String)> = sqlx::query_as(
+            // Several lines may each hold a current generation for the same
+            // (repo, ref): an unrelated line's BROKEN leftover must not
+            // shadow (and thus silently stale) the CONTINUOUS generation a
+            // spec change snapshot is pinned to. The advance/break logic
+            // applies to every CONTINUOUS generation; BROKEN ones stay as
+            // they are (already broken, nothing to shadow).
+            let bindings: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
                 "SELECT id, observed_sha, continuity FROM system_line_binding_generation \
                  WHERE repo_id = $1 AND ref_name = $2 AND is_current FOR UPDATE",
             )
             .bind(repo_id)
             .bind(name)
-            .fetch_optional(&mut *tx)
+            .fetch_all(&mut *tx)
             .await?;
-            if let Some((id, observed_sha, _)) = binding.filter(|(_, _, state)| state == "CONTINUOUS") {
+            for (id, observed_sha, _) in bindings.into_iter().filter(|(_, _, state)| state == "CONTINUOUS") {
                 if observed_sha.as_deref() == Some(new.as_str()) {
                     // Replaying an already mirrored event leaves the binding continuous.
                 } else if is_deletion(new)
@@ -223,6 +229,55 @@ mod tests {
                 ("refs/tags/v1".to_string(), oid('c')),
             ]
         );
+    }
+
+    /// Two lines may each hold a current generation for the same (repo, ref):
+    /// one BROKEN (another line's stale leftover) and one CONTINUOUS (the one
+    /// a spec change snapshot is pinned to). The mirror must not let the
+    /// BROKEN row shadow the continuous one: an ordinary fast-forward
+    /// advances the continuous generation every time. Found live when EE-1's
+    /// snapshot generation stayed on an old master and then flipped to
+    /// BROKEN by ordinary merge commits (2026-12-16).
+    #[tokio::test]
+    async fn a_broken_generation_on_another_line_does_not_shadow_the_continuous_one() {
+        let pool = test_support::ephemeral_db_pool().await;
+        let repo_id = Uuid::new_v4();
+        let system_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+            .bind(system_id).bind(format!("mirror-{}", system_id.simple())).bind(format!("mirror_sys_{}", &system_id.simple().to_string()[..16]))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO system_line (system_id, line_key) VALUES ($1, 'legacy'), ($1, 'main')")
+            .bind(system_id).execute(&pool).await.unwrap();
+        let legacy_line: Uuid = sqlx::query_scalar("SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy'")
+            .bind(system_id).fetch_one(&pool).await.unwrap();
+        let main_line: Uuid = sqlx::query_scalar("SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'main'")
+            .bind(system_id).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repository (id, path, disk_path) VALUES ($1, $2, $2)")
+            .bind(repo_id).bind(format!("mirror-{}", repo_id.simple())).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO system_line_binding_generation (id, line_id, repo_id, ref_name, observed_sha, is_current, continuity) VALUES ($1, $2, $3, 'refs/heads/master', $4, true, 'BROKEN')")
+            .bind(Uuid::new_v4()).bind(legacy_line).bind(repo_id).bind(oid('9')).execute(&pool).await.unwrap();
+        let continuous = Uuid::new_v4();
+        sqlx::query("INSERT INTO system_line_binding_generation (id, line_id, repo_id, ref_name, observed_sha, is_current, continuity) VALUES ($1, $2, $3, 'refs/heads/master', $4, true, 'CONTINUOUS')")
+            .bind(continuous).bind(main_line).bind(repo_id).bind(oid('a')).execute(&pool).await.unwrap();
+
+        mirror_transaction_with_fast_forwards(
+            &pool,
+            repo_id,
+            &[(oid('a'), oid('b'), "refs/heads/master".into())],
+            &["refs/heads/master".into()],
+        ).await.unwrap();
+
+        let (observed, continuity): (String, String) = sqlx::query_as(
+            "SELECT observed_sha, continuity FROM system_line_binding_generation WHERE id = $1",
+        ).bind(continuous).fetch_one(&pool).await.unwrap();
+        assert_eq!(observed, oid('b'), "the fast-forward must advance the continuous generation");
+        assert_eq!(continuity, "CONTINUOUS");
+        // The unrelated broken generation stays untouched.
+        let (legacy_observed, legacy_continuity): (String, String) = sqlx::query_as(
+            "SELECT observed_sha, continuity FROM system_line_binding_generation WHERE line_id = $1 AND repo_id = $2 AND is_current",
+        ).bind(legacy_line).bind(repo_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(legacy_observed, oid('9'));
+        assert_eq!(legacy_continuity, "BROKEN");
     }
 
     /// The property that makes a lossy mirror acceptable: whatever state the
