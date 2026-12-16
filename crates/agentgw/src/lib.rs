@@ -1487,6 +1487,10 @@ fn validation_command_script(command: &[String]) -> String {
 }
 
 #[cfg(test)]
+#[path = "tests/acceptance_verdict_tests.rs"]
+mod acceptance_verdict_tests;
+
+#[cfg(test)]
 #[path = "tests/required_acceptance_runner_tests.rs"]
 mod required_acceptance_runner_tests;
 
