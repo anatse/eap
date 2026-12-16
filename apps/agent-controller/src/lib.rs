@@ -1850,17 +1850,19 @@ fn execution_pin(skill_tags: &[String]) -> anyhow::Result<Option<ExecutionPin>> 
 /// fixes the deployment and keeps only the runtime that names exactly it, so
 /// an assignment pointing elsewhere is a mismatch, not a different choice.
 fn catalog_for_task(catalog: &agent_controller_core::DispatchCatalog, skill_tags: &[String]) -> anyhow::Result<agent_controller_core::DispatchCatalog> {
-    let Some(pin) = execution_pin(skill_tags)? else {
-        return Ok(catalog.clone());
+    let mut eligible = if let Some(pin) = execution_pin(skill_tags)? {
+        let mut pinned = catalog.for_profile(&pin.profile_id, Some(pin.profile_version));
+        if let Some((deployment_id, deployment_version)) = &pin.deployment {
+            pinned.deployments.retain(|deployment| deployment.id == *deployment_id && deployment.version == *deployment_version);
+            pinned.runtimes.retain(|runtime| runtime.deployment_id == *deployment_id && runtime.deployment_version == *deployment_version);
+        }
+        pinned
+    } else {
+        catalog.clone()
     };
-    let mut eligible = catalog.for_profile(&pin.profile_id, Some(pin.profile_version));
-    if let Some((deployment_id, deployment_version)) = &pin.deployment {
-        eligible
-            .deployments
-            .retain(|deployment| deployment.id == *deployment_id && deployment.version == *deployment_version);
-        eligible.runtimes.retain(|runtime| {
-            runtime.deployment_id == *deployment_id && runtime.deployment_version == *deployment_version
-        });
+    if skill_tags.iter().any(|tag| tag == "ai-review-fix") {
+        eligible.profiles.retain(|profile| profile.allowed_tools.iter().any(|tool| tool == "apply_review_fix"));
+        eligible.runtimes.retain(|runtime| eligible.profiles.iter().any(|profile| profile.id == runtime.profile_id && profile.version == runtime.profile_version));
     }
     Ok(eligible)
 }
@@ -2077,6 +2079,16 @@ mod product_process_profile_tests {
 
         let auto = catalog_for_task(&catalog, &["coding".into()]).unwrap();
         assert_eq!(auto.profiles.len(), 3, "Auto Resolution keeps the whole catalog");
+
+        for candidate in &mut catalog.profiles {
+            if candidate.id == "bench" && candidate.version == 7 {
+                candidate.allowed_tools = vec!["apply_review_fix".into()];
+            } else {
+                candidate.allowed_tools = vec!["*".into()];
+            }
+        }
+        let fix = catalog_for_task(&catalog, &["coding".into(), "ai-review-fix".into()]).unwrap();
+        assert_eq!(fix.profiles.iter().map(|p| (p.id.as_str(), p.version)).collect::<Vec<_>>(), vec![("bench", 7)]);
     }
 
     /// REQ-ECI-001: a malformed, zero-version, duplicate or orphan deployment
@@ -4399,7 +4411,7 @@ async fn escalation_candidate(
     let task = client.task_details(&retry.repo_id, &retry.task_id).await?;
     let organization_id = client.repository_org_id(&retry.repo_id).await?;
     let requirements = task_requirements_from_tags(catalog, organization_id.as_deref(), &task.skill_tags);
-    let mut eligible_catalog = catalog.clone();
+    let mut eligible_catalog = catalog_for_task(catalog, &task.skill_tags)?;
     eligible_catalog.runtimes.retain(|runtime| {
         (runtime.profile_id != retry.root_profile_id || runtime.profile_version != retry.root_profile_version)
             && (runtime.profile_id != retry.profile_id || runtime.profile_version != retry.profile_version)
@@ -5645,6 +5657,17 @@ mod tests {
         };
         let offered = escalation_candidate(&client, &catalog, &retry).await.unwrap();
         assert_eq!(offered.map(|(id, version, _)| (id, version)), Some(("strong".to_owned(), 1)));
+
+        let mut wildcard_catalog = catalog.clone();
+        wildcard_catalog.profiles.iter_mut().find(|profile| profile.id == "strong").unwrap().allowed_tools = vec!["*".into()];
+        let review_fix_task = r#"{"id":"t","status":"in_progress","claimed_by":"somebody","repository_change_id":"c","description":"d","skill_tags":["ai-review-fix"]}"#;
+        let (base, _) = recording_platform(vec![
+            ("GET /repos/r/tasks/t", "200 OK", review_fix_task),
+            ("GET /repos/r", "200 OK", r#"{"id":"r","org_id":null}"#),
+        ]).await;
+        let client = PlatformTaskClient::new(&base, "pat").unwrap();
+        assert_eq!(escalation_candidate(&client, &wildcard_catalog, &retry).await.unwrap(), None,
+            "review-fix escalation must omit a profile whose only permission is wildcard");
     }
 
     /// REQ-MAR-016: an escalation MUST be a profile with a raised budget -- "more strong model and
