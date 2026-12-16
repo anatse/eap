@@ -12,7 +12,6 @@
 //! guarantee beyond the actual harness is claimed.
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use verification_results::{build_manifest, parse_list_output, Manifest, PRODUCER};
 
