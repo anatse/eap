@@ -355,3 +355,42 @@ pub fn build_manifest(
         issues,
     }
 }
+
+#[cfg(test)]
+mod filters {
+    use super::*;
+
+    /// `-p spec` is a package selector, never a test-name filter.
+    #[test]
+    fn a_package_selector_is_not_a_filter() {
+        assert_eq!(declared_test_filters("cargo test --locked -p spec"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn positionals_are_filters_and_flags_keep_their_values() {
+        assert_eq!(
+            declared_test_filters("cargo test --locked -p spec evidence_verdict --nocapture"),
+            vec!["evidence_verdict".to_string()]
+        );
+        assert_eq!(
+            declared_test_filters("cargo test -p spec --test lib filters::a_thing"),
+            vec!["filters::a_thing".to_string()]
+        );
+    }
+
+    #[test]
+    fn everything_after_the_separator_is_a_filter() {
+        assert_eq!(
+            declared_test_filters("cargo test -p spec -- --exact my_test"),
+            vec!["--exact".to_string(), "my_test".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_scope_test_only_names_cargo_test_commands() {
+        assert!(is_cargo_test_command("cargo test --locked -p spec"));
+        assert!(is_cargo_test_command("sh -c 'cargo test a_thing'"));
+        assert!(!is_cargo_test_command("cargo build --locked"));
+        assert!(!is_cargo_test_command("cargo clippy --all-targets"));
+    }
+}
