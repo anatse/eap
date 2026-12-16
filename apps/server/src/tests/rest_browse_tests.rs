@@ -655,6 +655,60 @@ TWO (unrelated to feature)
         assert_eq!(mcp_big["hunks"].as_array().unwrap().len(), 0, "MCP must not materialize over-budget content either: {mcp_diff}");
     }
 
+    #[tokio::test]
+    async fn a_single_file_diff_window_recovers_content_omitted_by_the_page_budget() {
+        let repo_root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
+        let pool = state.db_pool.clone();
+        let (repo_id, bare_repo_path) = create_test_repo(&state, &format!("mrdiffselecttest-{}", Uuid::new_v4().simple())).await;
+
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().to_str().unwrap();
+        run_git(&["init", "--initial-branch=main"], w).await;
+        run_git(&["config", "user.email", "test@example.com"], w).await;
+        run_git(&["config", "user.name", "Test"], w).await;
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "--allow-empty", "-m", "root"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "main"], w).await;
+
+        run_git(&["checkout", "-b", "feature"], w).await;
+        let line = "0123456789abcde\n";
+        std::fs::write(work.path().join("a-prefix.txt"), line.repeat(3 * 1024 * 1024 / line.len())).unwrap();
+        std::fs::write(work.path().join("z-selected.txt"), line.repeat(2 * 1024 * 1024 / line.len())).unwrap();
+        run_git(&["add", "-A"], w).await;
+        run_git(&["commit", "-m", "add files larger than the shared budget"], w).await;
+        run_git(&["push", bare_repo_path.to_str().unwrap(), "feature"], w).await;
+
+        let app = build_app(state);
+        let alice = authenticated_as(&pool, "alice").await;
+        let (status, mr) = post_json_as(
+            &app,
+            Some(&alice),
+            &format!("/repos/{repo_id}/merge-requests"),
+            serde_json::json!({ "source_repo_id": repo_id.as_uuid(), "source_branch": "feature", "target_branch": "main", "title": "add two files" }),
+        ).await;
+        assert_eq!(status, StatusCode::CREATED, "{mr}");
+        let mr_id = mr["id"].as_str().unwrap();
+
+        let (status, page) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["truncated"], true, "the aggregate page must remain bounded: {page}");
+        let selected = page["files"].as_array().unwrap().iter().find(|file| file["path"] == "z-selected.txt").unwrap();
+        assert_eq!(selected["truncated"], true, "the second file was omitted only because the first spent the page budget: {page}");
+
+        let (status, file_window) = get_json_as(&app, Some(&alice), &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff?offset=1&limit=1")).await;
+        assert_eq!(status, StatusCode::OK, "{file_window}");
+        assert_eq!(file_window["files"].as_array().unwrap().len(), 2, "the path list remains complete: {file_window}");
+        let selected = file_window["files"].as_array().unwrap().iter().find(|file| file["path"] == "z-selected.txt").unwrap();
+        assert_eq!(selected["truncated"], false, "a selected file under the per-request cap loads on its own: {file_window}");
+        assert!(!selected["hunks"].as_array().unwrap().is_empty());
+
+        let (unauthorized, _) = get_json_as(&app, None, &format!("/repos/{repo_id}/merge-requests/{mr_id}/diff?offset=1&limit=1")).await;
+        assert_eq!(unauthorized, StatusCode::UNAUTHORIZED, "the point read keeps the same read authorization");
+    }
+
     /// `review-work-items` task 2.2 (REQ-CR-007/008): after the source
     /// branch moves on, `GET .../merge-requests/{id}/comments` places each
     /// diff-anchored comment in the *current* diff. A line that survived

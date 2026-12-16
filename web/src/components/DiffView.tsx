@@ -104,13 +104,9 @@ export function DiffView({
 }) {
   const [comments, setComments] = useState<CommitComment[] | null>(null);
   const [activeCompose, setActiveCompose] = useState<ActiveCompose | null>(null);
-  // The backend sends every changed path but reads content only for a window
-  // of files. A selection outside the loaded window asks for that one page --
-  // one request for 50 files, never one request per file.
-  const PAGE_SIZE = 50;
   const [files, setFiles] = useState<FileChange[]>(diff.files);
-  const loadedPages = useRef<Set<number>>(new Set([0]));
-  const loadingPages = useRef<Set<number>>(new Set());
+  const requestedFiles = useRef<Set<string>>(new Set());
+  const loadingFiles = useRef<Set<string>>(new Set());
   const [selectedPath, setSelectedPath] = useState<string | null>(diff.files[0]?.path ?? null);
   const [reloadTick, setReloadTick] = useState(0);
   // The file tree is resizable and scrolls independently of the selected
@@ -125,8 +121,8 @@ export function DiffView({
 
   useEffect(() => {
     setFiles(diff.files);
-    loadedPages.current = new Set([0]);
-    loadingPages.current = new Set();
+    requestedFiles.current.clear();
+    loadingFiles.current.clear();
   }, [diff]);
 
   useEffect(() => {
@@ -252,22 +248,24 @@ export function DiffView({
     if (!mrId || !selectedFile?.truncated) return;
     const index = files.findIndex((f) => f.path === selectedFile.path);
     if (index < 0) return;
-    const page = Math.floor(index / PAGE_SIZE) * PAGE_SIZE;
-    if (loadedPages.current.has(page) || loadingPages.current.has(page)) return;
-    loadingPages.current.add(page);
-    getMrDiff(repoId, mrId, page, PAGE_SIZE)
+    const requestKey = `${diff.target_oid ?? ""}:${diff.source_oid ?? ""}:${selectedFile.path}`;
+    if (requestedFiles.current.has(requestKey) || loadingFiles.current.has(requestKey)) return;
+    loadingFiles.current.add(requestKey);
+    // A one-file request gets a fresh server budget after the aggregate page omitted this file.
+    getMrDiff(repoId, mrId, index, 1)
       .then((loaded) => {
+        const file = loaded.files.find((candidate) => candidate.path === selectedFile.path);
+        if (!file || loaded.target_oid !== diff.target_oid || loaded.source_oid !== diff.source_oid) return;
+        requestedFiles.current.add(requestKey);
         setFiles((previous) => {
-          const byPath = new Map(loaded.files.map((file) => [file.path, file]));
-          return previous.map((file) => byPath.get(file.path) ?? file);
+          return previous.map((current) => current.path === file.path ? file : current);
         });
-        loadedPages.current.add(page);
       })
       .catch(() => {
         // Leave the file's metadata visible; selecting it again retries.
       })
-      .finally(() => loadingPages.current.delete(page));
-  }, [mrId, repoId, selectedFile?.path, selectedFile?.truncated, files]);
+      .finally(() => loadingFiles.current.delete(requestKey));
+  }, [diff.source_oid, diff.target_oid, files, mrId, repoId, selectedFile?.path, selectedFile?.truncated]);
 
   if (files.length === 0) {
     return <p className="py-6 text-center text-sm text-muted-foreground">No changes.</p>;
@@ -280,8 +278,7 @@ export function DiffView({
         <Alert>
           <AlertTriangle />
           <AlertDescription>
-            This diff is large. Content loads page by page ({PAGE_SIZE} files at a time); select a file
-            to load its page. {truncatedFileCount} of {files.length} changed file
+            This diff is large. Select a file to load its content; files over the size limit stay truncated. {truncatedFileCount} of {files.length} changed file
             {truncatedFileCount === 1 ? "" : "s"} {truncatedFileCount === 1 ? "is" : "are"} not loaded yet.
           </AlertDescription>
         </Alert>
@@ -389,6 +386,7 @@ function FileDiffCard({ repoId, oldRef, newRef, file, commentsFor, annotationsFo
         // before the `hunks.length === 0` check below, or a truncated file
         // (real changes, content just not sent) renders as "No content
         // changes," indistinguishable from a file that truly has none.
+        // shortcut: a single file over the diff cap stays truncated; add bounded patch download if full inspection is required.
         <div className="px-4 py-6 text-center text-sm text-muted-foreground">
           This file's content exceeds the diff size limit and was not included in this view.
         </div>
