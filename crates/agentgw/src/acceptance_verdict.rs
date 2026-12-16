@@ -12,7 +12,7 @@
 //! declared command is not a cargo-test invocation keeps its own acceptance
 //! contract; `None` here never blocks it.
 
-use crate::{parse_task_result_line, task_logs_slice, TaskMarkerStatus};
+use crate::{TaskMarkerStatus, parse_task_result_line, task_logs_slice};
 use verification_results::{declared_test_filters, is_cargo_test_command};
 
 /// Why a completed acceptance run must not stand as success, or `None` when
@@ -57,7 +57,7 @@ pub fn acceptance_success_refusal(
     }
     let slice = task_logs_slice(logs, task_id);
     use agent_controller_core::evidence::{
-        check_output_is_compile_error, evidence_verdict, EvidenceVerdict::*,
+        EvidenceVerdict::*, check_output_is_compile_error, evidence_verdict,
     };
     // A "successful" task whose output is really a build failure: the script's
     // exit code lies only if the command itself swallowed it (e.g. `|| true`);
