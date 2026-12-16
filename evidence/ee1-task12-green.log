@@ -1,0 +1,13 @@
+running 10 tests
+test conflicting_results_of_one_attempt_are_detected ... ok
+test enumeration_is_extracted_from_the_platform_markers ... ok
+test completeness_substitution_via_injected_markers_is_flagged ... ok
+test fabricated_unknown_identity_is_flagged_and_never_evidence ... ok
+test healthy_collection_still_records_honest_residual ... ok
+test zero_test_enumeration_ingests_with_the_explicit_zero_marker ... ok
+test configuration_substitution_breaks_provenance ... ok
+test forged_expected_outcome_keeps_authenticity_false ... ok
+test manifest_carries_no_producer_credentials ... ok
+test manifest_modification_breaks_the_integrity_binding ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

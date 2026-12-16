@@ -148,6 +148,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "verification-results",
 ]
 
 [[package]]

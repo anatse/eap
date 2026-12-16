@@ -146,6 +146,33 @@ pub struct ValidationExecutionSummary {
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
+/// Trusted verification evidence bound to one execution record (EE-1 task 1.2,
+/// REQ-UVE-001/002). The manifest is stored verbatim with its sha256 binding;
+/// the four result properties are stored separately, honestly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerificationManifestRow {
+    pub execution_id: Uuid,
+    pub candidate_sha: String,
+    pub manifest: Value,
+    pub manifest_sha256: String,
+    pub completeness: bool,
+    pub authenticity: bool,
+    pub provenance: bool,
+    pub independence_residual: String,
+}
+
+/// Outcome of storing one execution's verification evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationStoreOutcome {
+    /// First store for this execution.
+    Stored,
+    /// The identical binding already exists.
+    AlreadyStored,
+    /// A different manifest or a conflicting attempt outcome exists; nothing
+    /// was overwritten.
+    Conflict,
+}
+
 /// What `request_cancel` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelOutcome {
@@ -495,6 +522,110 @@ impl PostgresValidationExecutionRepository {
         }
         tx.commit().await.map_err(db_error)?;
         Ok(terminal.is_some())
+    }
+
+    /// Store the trusted verification evidence of one terminal execution
+    /// (EE-1 task 1.2, REQ-UVE-001/002): the integrity-bound manifest and one
+    /// individual row per (identity, attempt). Terminal records are immutable:
+    /// an existing identical binding is `AlreadyStored`, a differing one is
+    /// `Conflict` (manifest modification); a conflicting outcome for an
+    /// already-stored attempt key is never overwritten and is reported too.
+    pub async fn store_verification_manifest(
+        &self,
+        row: &VerificationManifestRow,
+    ) -> Result<VerificationStoreOutcome> {
+        if !row
+            .manifest_sha256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+            || row.manifest_sha256.len() != 64
+        {
+            return Err(Error::InvalidInput("invalid verification manifest hash".into()));
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO verification_manifest (execution_id, candidate_sha, manifest, manifest_sha256, completeness, authenticity, provenance, independence_residual) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (execution_id) DO NOTHING",
+        )
+        .bind(row.execution_id)
+        .bind(&row.candidate_sha)
+        .bind(&row.manifest)
+        .bind(&row.manifest_sha256)
+        .bind(row.completeness)
+        .bind(row.authenticity)
+        .bind(row.provenance)
+        .bind(&row.independence_residual)
+        .execute(&self.pool)
+        .await
+        .map(|result| result.rows_affected())
+        .map_err(db_error)?;
+
+        if inserted == 0 {
+            let existing: Option<(String, String)> = sqlx::query_as(
+                "SELECT manifest_sha256, candidate_sha FROM verification_manifest WHERE execution_id = $1",
+            )
+            .bind(row.execution_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+            return match existing {
+                Some((sha, candidate)) if sha == row.manifest_sha256 && candidate == row.candidate_sha => {
+                    Ok(VerificationStoreOutcome::AlreadyStored)
+                }
+                _ => Ok(VerificationStoreOutcome::Conflict),
+            };
+        }
+
+        let results = row
+            .manifest
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for result in &results {
+            let identity = result.get("identity").and_then(Value::as_str).unwrap_or("");
+            let attempt = result.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+            let package = result.get("package").and_then(Value::as_str).unwrap_or("");
+            let target = result.get("target").and_then(Value::as_str).unwrap_or("");
+            let status = result.get("status").and_then(Value::as_str).unwrap_or("");
+            let duration = result.get("duration_ms").and_then(Value::as_i64);
+            if identity.is_empty() || attempt <= 0 || status.is_empty() {
+                return Err(Error::InvalidInput("invalid verification result row".into()));
+            }
+            let attempt_i32 = i32::try_from(attempt).map_err(|_| Error::InvalidInput("invalid attempt".into()))?;
+            let inserted = sqlx::query(
+                "INSERT INTO verification_result (execution_id, identity, attempt, package, target, status, duration_ms, manifest_sha256) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 ON CONFLICT (execution_id, identity, attempt) DO NOTHING",
+            )
+            .bind(row.execution_id)
+            .bind(identity)
+            .bind(attempt_i32)
+            .bind(package)
+            .bind(target)
+            .bind(status)
+            .bind(duration)
+            .bind(&row.manifest_sha256)
+            .execute(&self.pool)
+            .await
+            .map(|result| result.rows_affected())
+            .map_err(db_error)?;
+            if inserted == 0 {
+                let existing: Option<(String,)> = sqlx::query_as(
+                    "SELECT status FROM verification_result WHERE execution_id = $1 AND identity = $2 AND attempt = $3",
+                )
+                .bind(row.execution_id)
+                .bind(identity)
+                .bind(attempt_i32)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+                if existing.is_some_and(|(stored,)| stored.as_str() != status) {
+                    return Ok(VerificationStoreOutcome::Conflict);
+                }
+            }
+        }
+        Ok(VerificationStoreOutcome::Stored)
     }
 
     /// One execution of `repo_id` with its stored logs. An id that belongs to another repository is `NotFound`, so an id alone

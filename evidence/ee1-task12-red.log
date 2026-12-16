@@ -1,0 +1,12 @@
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test verification_ingestion::completeness_substitution_via_injected_markers_is_flagged ... FAILED
+test verification_ingestion::configuration_substitution_breaks_provenance ... FAILED
+test verification_ingestion::fabricated_unknown_identity_is_flagged_and_never_evidence ... FAILED
+test verification_ingestion::enumeration_is_extracted_from_the_platform_markers ... FAILED
+test verification_ingestion::forged_expected_outcome_keeps_authenticity_false ... FAILED
+test verification_ingestion::healthy_collection_still_records_honest_residual ... FAILED
+test verification_ingestion::conflicting_results_of_one_attempt_are_detected ... FAILED
+test verification_ingestion::manifest_modification_breaks_the_integrity_binding ... FAILED
+test verification_ingestion::manifest_carries_no_producer_credentials ... FAILED
+test verification_ingestion::zero_test_enumeration_ingests_with_the_explicit_zero_marker ... FAILED
+test result: FAILED. 0 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
