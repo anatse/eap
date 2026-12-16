@@ -1,0 +1,45 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.05s
+     Running unittests src/lib.rs (agentgw)
+
+running 11 tests
+test acceptance_verdict_tests::a_non_test_declared_contract_is_out_of_scope ... ok
+test acceptance_verdict_tests::a_failing_test_is_the_ordinary_failure_path_not_a_refusal ... ok
+test acceptance_verdict_tests::no_started_marker_at_all_is_refused ... ok
+test acceptance_verdict_tests::a_task_that_never_finished_is_refused ... ok
+test acceptance_verdict_tests::a_compile_error_before_the_tests_is_refused ... ok
+test acceptance_verdict_tests::exit_zero_with_zero_executed_tests_is_refused ... ok
+test acceptance_verdict_tests::a_package_wide_green_run_without_a_named_filter_is_no_refusal ... ok
+test acceptance_verdict_tests::a_missing_expected_test_identity_is_refused_despite_a_green_suite ... ok
+test acceptance_verdict_tests::an_ignored_expected_test_is_refused ... ok
+test acceptance_verdict_tests::the_expected_identity_running_and_passing_is_no_refusal ... ok
+test acceptance_verdict_tests::a_filtered_out_expected_test_is_refused ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 209 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (server)
+
+running 19 tests
+test spec_traceability::tests::a_rename_with_an_allocated_token_is_modified_not_remove_add ... ok
+test spec_traceability::tests::completed_change_threshold_is_ordered ... ok
+test spec_traceability::tests::coverage_is_explicit_about_the_change_level ... ok
+test spec_traceability::tests::only_successful_scenario_evidence_keeps_traceability_check_passing ... ok
+test spec_traceability::tests::evidence_only_on_another_sha_is_stale ... ok
+test spec_traceability::tests::scenario_evidence_requires_a_successful_named_check ... ok
+test spec_traceability::tests::the_five_classes_follow_identity_fingerprint_and_requiredness ... ok
+test spec_traceability::tests::optional_scenarios_do_not_block_and_manual_success_is_not_runner_evidence ... ok
+test spec_traceability::tests::test_based_evidence_without_a_manifest_is_refused ... ok
+test spec_traceability::tests::runner_success_for_the_exact_scenario_and_sha_passes ... ok
+test spec_traceability::tests::a_specialized_non_test_contract_keeps_its_own_rules ... ok
+test spec_traceability::tests::a_fingerprint_drift_at_the_exact_sha_is_not_evidence ... ok
+test spec_traceability::tests::a_forged_record_without_a_real_execution_is_not_evidence ... ok
+test spec_traceability::tests::evidence_for_an_ancestor_sha_does_not_pass_for_the_head ... ok
+test spec_traceability::tests::a_trusted_execution_without_the_expected_identity_is_not_evidence ... ok
+test spec_traceability::tests::an_incomplete_manifest_is_not_evidence ... ok
+test spec_traceability::tests::a_manifest_with_the_expected_identity_passed_is_evidence ... ok
+test spec_traceability::tests::a_manifest_bound_to_another_sha_is_not_evidence ... ok
+test spec_traceability::tests::a_zero_test_trusted_execution_is_not_evidence ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 983 filtered out; finished in 0.01s
+
+(verification-results: filters 4 passed; collector integration tests 6 passed — полный вывод в сборке MR)
+(cargo clippy -p verification-results -p agentgw --all-targets: 0 warnings; cargo clippy -p server: 0 warnings)
