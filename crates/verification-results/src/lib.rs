@@ -170,9 +170,9 @@ fn parse_counts(rest: &str) -> Option<(u64, u64, u64, u64)> {
 /// The libtest name filters one declared `cargo test` command names: the
 /// positional arguments (after `test`, and after `--` when present). Flags are
 /// skipped, including the value of flags that take one (`-p spec`,
-/// `--manifest-path ...`), so a package selector is never mistaken for a test
+/// `--manifest-path …`), so a package selector is never mistaken for a test
 /// name. An empty result means the command names no specific expected test
-/// identity - the run's own tally is then the only expectation.
+/// identity — the run's own tally is then the only expectation.
 // The iterator is consumed two tokens at a time (flag + value), which the
 // `for`-loop lint cannot express.
 #[allow(clippy::while_let_on_iterator)]
@@ -183,7 +183,7 @@ pub fn declared_test_filters(command: &str) -> Vec<String> {
         "--test", "--bench", "--example", "--bin",
     ];
     let mut tokens = command.split_whitespace().peekable();
-    // Skip the driver (`cargo`, `sh -c '...'` remnants) up to the `test` verb.
+    // Skip the driver (`cargo`, `sh -c '…'` remnants) up to the `test` verb.
     while let Some(token) = tokens.next() {
         if token == "test" {
             break;
