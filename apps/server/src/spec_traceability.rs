@@ -2209,4 +2209,313 @@ mod tests {
                 .map(|(class, id)| (class, id.to_string()))
         );
     }
+
+    // ---- EE-1 task 1.3 (REQ-UVE-009/010): the trusted execution itself must
+    // prove the expected tests ran. Red on the pre-1.3 gate, which accepted
+    // any succeeded execution as backing evidence for a green check run —
+    // exactly how the seven c06907bb false positives stood as "passed".
+
+    /// A zero-test trusted execution (real run-empty fixture) never backs
+    /// success, even under a forged green check run: the gate refuses.
+    #[test]
+    fn a_zero_test_trusted_execution_is_not_evidence() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let context = format!("acceptance/{key}/{verification_context}");
+        let execution_id = Uuid::new_v4();
+        let trusted = vec![trusted_execution_with_manifest(
+            execution_id,
+            &context,
+            sha_text,
+            include_str!("../../../crates/verification-results/tests/fixtures/run-empty.txt"),
+            include_str!("../../../crates/verification-results/tests/fixtures/list.txt"),
+            true,
+            true,
+        )];
+        let check = completed_check(
+            repo_id,
+            &sha,
+            context,
+            runner_details_for_test_based_contract(
+                requirement, requirement_text, scenario_name, scenario_text, sha_text,
+                verification_context, execution_id,
+            ),
+        );
+        let contract = test_based_contract();
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+        );
+        assert_eq!(evidence.state, "failed");
+        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    /// A green suite that never executed the scenario's declared test
+    /// identity (renamed / filtered out): the passed-counter is not evidence.
+    #[test]
+    fn a_trusted_execution_without_the_expected_identity_is_not_evidence() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let context = format!("acceptance/{key}/{verification_context}");
+        let execution_id = Uuid::new_v4();
+        // run.txt + list.txt: a real green run whose identities do not
+        // include the declared `expected_test_identity` filter.
+        let trusted = vec![trusted_execution_with_manifest(
+            execution_id,
+            &context,
+            sha_text,
+            include_str!("../../../crates/verification-results/tests/fixtures/run.txt"),
+            include_str!("../../../crates/verification-results/tests/fixtures/list.txt"),
+            true,
+            true,
+        )];
+        let check = completed_check(
+            repo_id,
+            &sha,
+            context,
+            runner_details_for_test_based_contract(
+                requirement, requirement_text, scenario_name, scenario_text, sha_text,
+                verification_context, execution_id,
+            ),
+        );
+        let contract = test_based_contract();
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+        );
+        assert_eq!(evidence.state, "failed");
+    }
+
+    /// An incomplete manifest (the collector flagged composition problems) is
+    /// refused even when the trusted execution itself succeeded.
+    #[test]
+    fn an_incomplete_manifest_is_not_evidence() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let context = format!("acceptance/{key}/{verification_context}");
+        let execution_id = Uuid::new_v4();
+        let mut trusted = trusted_execution_with_manifest(
+            execution_id,
+            &context,
+            sha_text,
+            include_str!("../../../crates/verification-results/tests/fixtures/run.txt"),
+            include_str!("../../../crates/verification-results/tests/fixtures/list.txt"),
+            true,
+            true,
+        );
+        trusted.manifest.as_mut().expect("manifest").completeness = false;
+        let check = completed_check(
+            repo_id,
+            &sha,
+            context,
+            runner_details_for_test_based_contract(
+                requirement, requirement_text, scenario_name, scenario_text, sha_text,
+                verification_context, execution_id,
+            ),
+        );
+        let contract = test_based_contract();
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: std::slice::from_ref(&trusted) },
+        );
+        assert_eq!(evidence.state, "failed");
+    }
+
+    /// Invalid provenance: a manifest bound to another candidate SHA never
+    /// backs this head's evidence.
+    #[test]
+    fn a_manifest_bound_to_another_sha_is_not_evidence() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let context = format!("acceptance/{key}/{verification_context}");
+        let execution_id = Uuid::new_v4();
+        let trusted = vec![trusted_execution_with_manifest(
+            execution_id,
+            &context,
+            "5555555555555555555555555555555555555555",
+            include_str!("../../../crates/verification-results/tests/fixtures/run.txt"),
+            include_str!("../../../crates/verification-results/tests/fixtures/list.txt"),
+            true,
+            true,
+        )];
+        let check = completed_check(
+            repo_id,
+            &sha,
+            context,
+            runner_details_for_test_based_contract(
+                requirement, requirement_text, scenario_name, scenario_text, sha_text,
+                verification_context, execution_id,
+            ),
+        );
+        let contract = test_based_contract();
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+        );
+        assert_eq!(evidence.state, "failed");
+    }
+
+    /// A test-based scenario with no ingested manifest at all: fail-closed.
+    #[test]
+    fn test_based_evidence_without_a_manifest_is_refused() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let context = format!("acceptance/{key}/{verification_context}");
+        let execution_id = Uuid::new_v4();
+        let trusted = vec![TrustedExecution { id: execution_id, context: context.clone(), manifest: None }];
+        let check = completed_check(
+            repo_id,
+            &sha,
+            context,
+            runner_details_for_test_based_contract(
+                requirement, requirement_text, scenario_name, scenario_text, sha_text,
+                verification_context, execution_id,
+            ),
+        );
+        let contract = test_based_contract();
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+        );
+        assert_eq!(evidence.state, "failed");
+        assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    /// Specialized verification (design.md Р7): a scenario whose declared
+    /// command is not a cargo-test invocation keeps its own contract — the
+    /// manifest requirement does not apply to it.
+    #[test]
+    fn a_specialized_non_test_contract_keeps_its_own_rules() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let context = format!("acceptance/{key}/{verification_context}");
+        let execution_id = Uuid::new_v4();
+        let trusted = vec![TrustedExecution { id: execution_id, context: context.clone(), manifest: None }];
+        let contract = contract_for(verification_context, None);
+        let check = completed_check(
+            repo_id,
+            &sha,
+            context,
+            runner_details(
+                requirement, requirement_text, scenario_name, scenario_text, sha_text,
+                verification_context,
+                serde_json::json!({ "execution_id": execution_id }),
+            ),
+        );
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+        );
+        assert_eq!(evidence.state, "passed");
+        assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    /// The honest full path: a trusted execution whose collected results
+    /// really contain the declared identity as passed is evidence.
+    #[test]
+    fn a_manifest_with_the_expected_identity_passed_is_evidence() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build -->";
+        let verification_context = "ci/build";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let context = format!("acceptance/{key}/{verification_context}");
+        let execution_id = Uuid::new_v4();
+        // The run fixture really contains the declared identity as passed, and
+        // the enumeration lists exactly what ran.
+        let run_fixture = "running 2 tests\ntest expected_test_identity ... ok\ntest spec::other ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let list_fixture = "expected_test_identity: test\nspec::other: test\n";
+        let trusted = vec![trusted_execution_with_manifest(
+            execution_id,
+            &context,
+            sha_text,
+            run_fixture,
+            list_fixture,
+            true,
+            true,
+        )];
+        let check = completed_check(
+            repo_id,
+            &sha,
+            context,
+            runner_details_for_test_based_contract(
+                requirement, requirement_text, scenario_name, scenario_text, sha_text,
+                verification_context, execution_id,
+            ),
+        );
+        let contract = test_based_contract();
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+        );
+        assert_eq!(evidence.state, "passed");
+        assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
 }
