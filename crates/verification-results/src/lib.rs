@@ -1,15 +1,44 @@
 //! Versioned verification result manifest (EE-1 slice A, REQ-UVE-001/002/009).
-//! Schema v1: results collected by the trusted platform-side collector,
-//! cross-checked against a platform-side `cargo test -- --list` enumeration.
-//! Candidate-controlled stdout is never trusted on its own: identities that
-//! the enumeration does not list are reported as issues, never as evidence.
+//! Schema v2: results collected by the trusted platform-side collector,
+//! cross-checked against a workload-scoped expected set derived independently
+//! of outcomes — one enumeration per declared cargo-test invocation, each
+//! preserving the invocation's package/target/features/filters. Completeness
+//! is a multiset comparison: results of one invocation cannot mask missing
+//! expected results of another, and the same test name in different
+//! packages/targets never collides. Candidate-controlled stdout is never
+//! trusted on its own: identities that the enumeration does not list are
+//! reported as issues, never as evidence.
+//!
+//! Historical v1 manifests stay stored as they are; they deserialize with
+//! `invocations` empty and keep their recorded completeness verdicts.
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const PRODUCER: &str = "verification-collect";
+
+/// One declared cargo-test invocation's independent expected set (EE-1
+/// completeness correction): the workload identity the enumeration was
+/// derived from, and the identities it expects — never derived from outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvocationExpectation {
+    /// The declared task the invocation belongs to.
+    pub task_id: String,
+    /// The invocation's index among this task's declared cargo-test
+    /// invocations (a compound `sh -lc 'cargo test … && cargo test …'`
+    /// declares several).
+    pub seq: u32,
+    /// The declared cargo-test invocation as declared.
+    pub command: String,
+    /// The enumeration invocation actually executed for it: the declared one
+    /// with `--no-run` reset (listing needs no `--no-run`) and `-- --list`
+    /// added; package/target/features/filters are preserved unchanged.
+    pub list_command: String,
+    /// The expected identities this invocation's own enumeration lists.
+    pub expected_identities: Vec<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,8 +82,15 @@ pub struct Manifest {
     pub producer: String,
     pub attempt: u32,
     pub results: Vec<TestResult>,
-    /// Platform-side enumeration (`cargo test -- --list`), the expected set.
+    /// Platform-side expected set: the multiset union over every declared
+    /// invocation's enumeration (duplicates kept, so two invocations that
+    /// both expect one identity expect two executions). Per-invocation
+    /// provenance lives in `invocations`.
     pub expected_identities: Vec<String>,
+    /// Per declared cargo-test invocation: its workload identity and its own
+    /// expected set, derived independently of outcomes.
+    #[serde(default)]
+    pub invocations: Vec<InvocationExpectation>,
     pub counts: Counts,
     /// True when every expected identity has an observed result and the
     /// harness summary counts agree with the observed per-test outcomes.
@@ -214,6 +250,69 @@ pub fn is_cargo_test_command(command: &str) -> bool {
     command.split_whitespace().any(|token| token == "test") && command.contains("cargo")
 }
 
+/// The declared cargo-test invocations of one declared task command, in
+/// declaration order, as shell command strings. A direct `cargo test …` argv
+/// is one invocation; an `sh -lc '…'` wrapper contributes every `&&`-joined
+/// part that is itself a cargo-test invocation (this repo's compound-task
+/// convention). Other wrappers contribute none: an invocation that cannot be
+/// named exactly cannot be enumerated, and the ingestion fails closed on the
+/// missing segment instead of guessing an expected set.
+/// shortcut: only `&&` chains are decomposed; a declared script using `;`/`||`
+/// for its cargo tests yields no invocations and fails closed — upgrade when a
+/// real declared workload needs it.
+pub fn enumeration_invocations(command_argv: &[String]) -> Vec<String> {
+    match command_argv.first().map(String::as_str) {
+        Some("cargo") if command_argv.get(1).map(String::as_str) == Some("test") => {
+            // Argv elements are repository-declared selectors; a plain join is
+            // how the same argv reaches the shell elsewhere.
+            vec![command_argv.join(" ")]
+        }
+        Some(shell) if shell == "sh" || shell == "bash" => command_argv
+            .last()
+            .map(String::as_str)
+            .map(split_conjunctions)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn split_conjunctions(script: &str) -> Vec<String> {
+    let parts: Vec<&str> = script.split("&&").map(str::trim).collect();
+    let cargo_parts: Vec<&str> = parts.iter().filter(|part| is_cargo_test_command(part)).copied().collect();
+    if cargo_parts.is_empty() {
+        return Vec::new();
+    }
+    // A chain that mixes cargo-test parts with anything else (a `cd` would be
+    // lost on the extracted invocation) cannot be enumerated exactly, so it
+    // declares nothing and the ingestion fails closed on the missing segment.
+    if cargo_parts.len() != parts.len() {
+        return Vec::new();
+    }
+    cargo_parts.into_iter().map(str::to_string).collect()
+}
+
+/// The enumeration invocation for one declared cargo-test invocation: the
+/// declared one itself, with `--no-run` reset (listing does not need it, and
+/// the declared command still means what it means at run time) and
+/// `-- --list` added. Every other token — package, target, features, filters,
+/// `--locked`, existing post-`--` libtest args — is preserved unchanged, so
+/// the expected set is scoped to exactly the workload that runs.
+pub fn list_invocation(invocation: &str) -> String {
+    let mut tokens: Vec<String> = invocation
+        .split_whitespace()
+        .filter(|token| *token != "--no-run")
+        .map(str::to_string)
+        .collect();
+    match tokens.iter().position(|token| token == "--") {
+        Some(index) => tokens.insert(index + 1, "--list".to_string()),
+        None => {
+            tokens.push("--".to_string());
+            tokens.push("--list".to_string());
+        }
+    }
+    tokens.join(" ")
+}
+
 /// Integrity binding: the stored sha256 matches the manifest bytes exactly.
 pub fn verify_manifest_binding(manifest_json: &serde_json::Value, manifest_sha256: &str) -> bool {
     manifest_digest(manifest_json) == manifest_sha256
@@ -285,6 +384,12 @@ pub fn parse_list_output(output: &str) -> Vec<String> {
 
 /// Build the manifest: cross-check observed results against the expected
 /// enumeration; compute completeness, zero-executed and evidence_ok.
+///
+/// `expected` is the workload-scoped multiset union over the declared
+/// invocations' enumerations (duplicates kept): every observed executed
+/// result covers exactly one expected occurrence, so one invocation's results
+/// cannot mask another invocation's missing expectations, and a name shared
+/// by two packages/targets is two expectations, not one colliding entry.
 #[allow(clippy::too_many_arguments)]
 pub fn build_manifest(
     execution_id: &str,
@@ -296,11 +401,14 @@ pub fn build_manifest(
     package: &str,
     attempt: u32,
     run_output: &str,
-    list_output: &str,
+    expected: &[String],
+    invocations: Vec<InvocationExpectation>,
 ) -> Manifest {
     let sections = parse_run_output(run_output);
-    let expected: Vec<String> = parse_list_output(list_output);
     let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+    // Multiset of expectations still uncovered, consumed one per observed result.
+    let mut uncovered: Vec<&str> = expected.iter().map(String::as_str).collect();
+    uncovered.sort_unstable();
 
     let mut results: Vec<TestResult> = Vec::new();
     let mut issues: Vec<String> = Vec::new();
@@ -319,6 +427,9 @@ pub fn build_manifest(
                     "unverified identity: `{identity}` has an observed outcome but is not in the expected enumeration; treated as fabricated, never as evidence"
                 ));
                 continue;
+            }
+            if let Some(slot) = uncovered.iter().position(|expected| *expected == identity.as_str()) {
+                uncovered.swap_remove(slot);
             }
             results.push(TestResult {
                 identity: identity.clone(),
@@ -347,9 +458,8 @@ pub fn build_manifest(
         }
     }
 
-    // Every expected identity must have an observed result.
-    let observed_set: BTreeSet<&str> = results.iter().map(|r| r.identity.as_str()).collect();
-    for missing in expected.iter().filter(|e| !observed_set.contains(e.as_str())) {
+    // Every expected occurrence must have an observed result covering it.
+    for missing in &uncovered {
         issues.push(format!("missing expected test identity: `{missing}`"));
     }
 
@@ -360,7 +470,6 @@ pub fn build_manifest(
     let counts = Counts { passed, failed, ignored, executed };
 
     let complete = issues.is_empty()
-        && observed_set.len() == expected.len()
         && !expected.is_empty()
         && (summary_passed, summary_failed, summary_ignored) == (passed, failed, ignored);
     if expected.is_empty() {
@@ -389,7 +498,8 @@ pub fn build_manifest(
         producer: PRODUCER.to_string(),
         attempt,
         results,
-        expected_identities: expected,
+        expected_identities: expected.to_vec(),
+        invocations,
         counts,
         complete,
         zero_executed,
@@ -467,5 +577,144 @@ mod filters {
         let mut different = manifest.clone();
         different["counts"]["executed"] = serde_json::json!(3);
         assert_ne!(manifest_digest(&manifest), manifest_digest(&different));
+    }
+}
+
+#[cfg(test)]
+mod workload_scope {
+    use super::*;
+
+    fn manifest(run: &str, expected: &[&str]) -> Manifest {
+        build_manifest(
+            "22222222-2222-2222-2222-222222222222",
+            "7aaa683abcaa2331335c66d6f54ba62f32fda527",
+            "rustc",
+            "",
+            &[],
+            &[],
+            "",
+            1,
+            run,
+            &expected.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            Vec::new(),
+        )
+    }
+
+    /// The declared argv is the workload; a direct cargo-test argv is one
+    /// invocation, a compound `sh -lc` script is one per `&&`-joined cargo
+    /// test part, and anything else declares nothing (the ingestion then
+    /// fails closed rather than guessing).
+    #[test]
+    fn the_declared_invocations_come_from_the_command_itself() {
+        assert_eq!(
+            enumeration_invocations(&["cargo".into(), "test".into(), "--locked".into(), "-p".into(), "spec".into()]),
+            vec!["cargo test --locked -p spec".to_string()]
+        );
+        assert_eq!(
+            enumeration_invocations(&[
+                "sh".into(), "-lc".into(),
+                "cargo test --locked -p spec a && cargo test --locked -p spec b".into(),
+            ]),
+            vec![
+                "cargo test --locked -p spec a".to_string(),
+                "cargo test --locked -p spec b".to_string(),
+            ]
+        );
+        assert!(enumeration_invocations(&["sh".into(), "scripts/verify.sh".into()]).is_empty());
+        assert!(enumeration_invocations(&["npm".into(), "test".into()]).is_empty());
+    }
+
+    /// The enumeration invocation preserves every selector and resets only
+    /// `--no-run`; `--list` lands inside the libtest argument section.
+    #[test]
+    fn the_list_invocation_preserves_the_declared_configuration() {
+        assert_eq!(
+            list_invocation("cargo test --locked -p spec --lib filters::a_thing -- --exact x"),
+            "cargo test --locked -p spec --lib filters::a_thing -- --list --exact x"
+        );
+        assert_eq!(
+            list_invocation("cargo test --locked -p metadata --no-run"),
+            "cargo test --locked -p metadata -- --list"
+        );
+        assert_eq!(
+            list_invocation("cargo test -p server spec_export -- --nocapture"),
+            "cargo test -p server spec_export -- --list --nocapture"
+        );
+    }
+
+    /// The completeness correction's own defect shape: a filtered workload
+    /// (one declared test) that passes while other workspace tests exist must
+    /// be complete — the expected set is the invocation's own, not the whole
+    /// workspace.
+    #[test]
+    fn a_filtered_workload_is_complete_over_its_own_expected_set() {
+        let run = "test tests::the_one ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s\n";
+        let m = manifest(run, &["tests::the_one"]);
+        assert!(m.complete, "{:?}", m.issues);
+        assert!(m.evidence_ok);
+    }
+
+    /// The same test name in two packages is two expectations: one observed
+    /// result covers one occurrence, the second stays missing (multiset, no
+    /// name collision), and the observed duplicate of an unexecuted identity
+    /// cannot fabricate the missing coverage.
+    #[test]
+    fn a_shared_name_is_two_expectations_and_one_result_covers_only_one() {
+        let run = "test pkg_a::shared ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let m = manifest(run, &["pkg_a::shared", "pkg_b::shared"]);
+        assert!(!m.complete);
+        assert!(m.issues.iter().any(|i| i.contains("pkg_b::shared") && i.contains("missing")), "{:?}", m.issues);
+        // Two genuine executions cover both occurrences.
+        let m = manifest("test pkg_a::shared ... ok\ntest pkg_b::shared ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n", &["pkg_a::shared", "pkg_b::shared"]);
+        assert!(m.complete, "{:?}", m.issues);
+    }
+
+    /// One invocation's results never mask another invocation's missing
+    /// expectations: the union is a multiset, not a set.
+    #[test]
+    fn one_invocations_results_do_not_mask_another_invocations_missing_tests() {
+        let run = "test shared ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let m = manifest(run, &["shared", "shared"]);
+        assert!(!m.complete, "one execution cannot cover two expectations: {:?}", m.issues);
+    }
+
+    /// A build-only declared invocation (`--no-run`) keeps its meaning: the
+    /// enumeration may drop `--no-run` for listing, but the run produces no
+    /// observed outcomes for it, so its expectations stay uncovered and no
+    /// successful evidence exists.
+    #[test]
+    fn a_build_only_invocation_is_not_successful_test_evidence() {
+        let m = manifest("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n", &["metadata::some_test"]);
+        assert!(!m.complete);
+        assert!(m.zero_executed);
+        assert!(!m.evidence_ok);
+        assert!(m.issues.iter().any(|i| i.contains("missing expected test identity")));
+    }
+
+    /// A historical v1 manifest (no `invocations` field) still deserializes:
+    /// stored records are never rewritten by the schema change.
+    #[test]
+    fn a_historical_v1_manifest_still_deserializes() {
+        let v1: Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "execution_id": "e",
+            "candidate_sha": "s",
+            "toolchain": "t",
+            "target": "",
+            "features": [],
+            "test_filters": [],
+            "package": "",
+            "producer": "verification-collect",
+            "attempt": 1,
+            "results": [],
+            "expected_identities": ["x"],
+            "counts": { "passed": 0, "failed": 0, "ignored": 0, "executed": 0 },
+            "complete": false,
+            "zero_executed": true,
+            "evidence_ok": false,
+            "issues": ["missing expected test identity: `x`"]
+        })).expect("v1 manifest");
+        assert!(v1.invocations.is_empty());
+        assert!(v1.zero_executed);
     }
 }

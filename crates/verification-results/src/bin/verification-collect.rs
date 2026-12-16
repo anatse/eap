@@ -6,7 +6,7 @@
 //! fabricated identities. The candidate has no access to this step.
 
 use std::path::PathBuf;
-use verification_results::{build_manifest, SCHEMA_VERSION};
+use verification_results::{build_manifest, parse_list_output, SCHEMA_VERSION};
 
 fn arg(name: &str) -> String {
     std::env::args()
@@ -26,7 +26,7 @@ fn main() {
         return;
     }
     let run_output = read_file("--run-output");
-    let list_output = read_file("--expected-list");
+    let expected_list = read_file("--expected-list");
     let features = arg("--features").split(',').filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
     let filters = arg("--test-filters").split(',').filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
     let attempt: u32 = arg("--attempt").parse().expect("--attempt must be a number");
@@ -41,7 +41,8 @@ fn main() {
         &arg("--package"),
         attempt,
         &run_output,
-        &list_output,
+        &parse_list_output(&expected_list),
+        Vec::new(),
     );
     let json = serde_json::to_string_pretty(&manifest).expect("manifest serialization");
     let output = arg("--output");
