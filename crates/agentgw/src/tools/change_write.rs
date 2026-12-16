@@ -793,7 +793,26 @@ impl AgentGateway {
         // "the real action already happened" reasoning `record_provenance`
         // itself follows -- a write failure here doesn't undo a real
         // validation Job that already ran.
-        let (check_status, check_conclusion) = validation_outcome_to_check(&outcome);
+        // EE-1 task 1.3 (REQ-UVE-009/010, c06907bb correction): a completed
+        // acceptance run is only a success when its declared test task
+        // actually executed the expected tests. The platform refuses the
+        // success itself — the Check Run turns into a failure with the
+        // reason recorded; the execution record stays honest about what ran.
+        let acceptance_refusal = match (&acceptance, &result) {
+            (Some(evidence), Ok(output)) if outcome == "completed" => {
+                crate::acceptance_verdict::acceptance_success_refusal(
+                    &output.logs,
+                    &evidence.task_id,
+                    evidence.command.as_deref(),
+                )
+            }
+            _ => None,
+        };
+        let (check_status, check_conclusion) = if acceptance_refusal.is_some() {
+            (CheckStatus::Completed, CheckConclusion::Failure)
+        } else {
+            validation_outcome_to_check(&outcome)
+        };
         let details = match &result {
             Ok(output) => {
                 let mut details = serde_json::json!({
@@ -815,6 +834,9 @@ impl AgentGateway {
                 // check-run writer; the execution id is what the gate verifies against the
                 // server-internal validation_execution record.
                 details["execution_id"] = serde_json::json!(execution_id);
+                if let Some(reason) = &acceptance_refusal {
+                    details["acceptance_refusal"] = serde_json::json!(reason);
+                }
                 details
             }
             Err(_) => serde_json::json!({

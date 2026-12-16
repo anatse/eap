@@ -176,6 +176,7 @@ pub mod evidence_command;
 pub mod context_select;
 pub mod validation_services;
 pub mod verification_ingestion;
+pub mod acceptance_verdict;
 pub mod review_evidence;
 mod validation_build_profiles;
 pub mod model_catalog_service;
@@ -1484,6 +1485,10 @@ fn validation_shell_command(command: &[String]) -> String {
 fn validation_command_script(command: &[String]) -> String {
     validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new() }])
 }
+
+#[cfg(test)]
+#[path = "tests/acceptance_verdict_tests.rs"]
+mod acceptance_verdict_tests;
 
 #[cfg(test)]
 #[path = "tests/required_acceptance_runner_tests.rs"]

@@ -12,7 +12,6 @@
 //! guarantee beyond the actual harness is claimed.
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use verification_results::{build_manifest, parse_list_output, Manifest, PRODUCER};
 
@@ -149,16 +148,10 @@ pub fn ingest(
     })
 }
 
-/// Canonical sha256 of the manifest as stored.
+/// Canonical sha256 of the manifest as stored — the shared schema-level
+/// binding (`verification_results::manifest_digest`), never a second copy.
 pub fn manifest_digest(manifest_json: &Value) -> String {
-    let bytes = serde_json::to_vec(manifest_json).expect("manifest serialization");
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    hex(&hasher.finalize())
-}
-
-fn hex(digest: &[u8]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    verification_results::manifest_digest(manifest_json)
 }
 
 /// Integrity binding: the stored sha256 matches the manifest bytes exactly.

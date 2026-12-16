@@ -2165,6 +2165,36 @@ mod consolidation_archive_tests {
                         .bind(Sha256::digest(manifest.to_string()).iter().map(|b| format!("{b:02x}")).collect::<String>())
                         .bind(format!("test-{}", Uuid::new_v4().simple()))
                         .execute(&fx.pool).await.unwrap();
+                    // EE-1 task 1.3 (REQ-UVE-009): a succeeded execution backs
+                    // test-based evidence only with collected structured
+                    // results — build a real manifest whose collected results
+                    // contain the declared test identity as passed.
+                    let filter = verification
+                        .command
+                        .as_deref()
+                        .and_then(|c| c.split_whitespace().next_back())
+                        .unwrap_or("consolidation_fixture_test")
+                        .to_string();
+                    let run_output = format!(
+                        "running 1 test\ntest {filter} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+                    );
+                    let built = verification_results::build_manifest(
+                        &execution_id.to_string(),
+                        sha.as_str(),
+                        "test",
+                        "",
+                        &[],
+                        &[],
+                        "",
+                        1,
+                        &run_output,
+                        &format!("{filter}: test\n"),
+                    );
+                    let manifest_json = serde_json::to_value(&built).unwrap();
+                    let manifest_sha256 = verification_results::manifest_digest(&manifest_json);
+                    sqlx::query("INSERT INTO verification_manifest (execution_id, candidate_sha, manifest, manifest_sha256, completeness, authenticity, provenance, independence_residual) VALUES ($1, $2, $3, $4, true, false, true, 'in-process harness (fixture residual)')")
+                        .bind(execution_id).bind(sha.as_str()).bind(&manifest_json).bind(&manifest_sha256)
+                        .execute(&fx.pool).await.unwrap();
                     fx.state.check_runs.upsert_check_run(
                         fx.repo_id,
                         sha,

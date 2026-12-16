@@ -167,6 +167,109 @@ fn parse_counts(rest: &str) -> Option<(u64, u64, u64, u64)> {
     Some((passed?, failed?, ignored?, filtered?))
 }
 
+/// The libtest name filters one declared `cargo test` command names: the
+/// positional arguments (after `test`, and after `--` when present). Flags are
+/// skipped, including the value of flags that take one (`-p spec`,
+/// `--manifest-path …`), so a package selector is never mistaken for a test
+/// name. An empty result means the command names no specific expected test
+/// identity — the run's own tally is then the only expectation.
+// The iterator is consumed two tokens at a time (flag + value), which the
+// `for`-loop lint cannot express.
+#[allow(clippy::while_let_on_iterator)]
+pub fn declared_test_filters(command: &str) -> Vec<String> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-p", "--package", "--manifest-path", "--target", "--features",
+        "--jobs", "-j", "--profile", "--target-dir", "--config", "--exclude",
+        "--test", "--bench", "--example", "--bin",
+    ];
+    let mut tokens = command.split_whitespace().peekable();
+    // Skip the driver (`cargo`, `sh -c '…'` remnants) up to the `test` verb.
+    while let Some(token) = tokens.next() {
+        if token == "test" {
+            break;
+        }
+    }
+    let mut filters: Vec<String> = Vec::new();
+    let mut after_separator = false;
+    while let Some(token) = tokens.next() {
+        if token == "--" {
+            after_separator = true;
+            continue;
+        }
+        if !after_separator && token.starts_with('-') {
+            if VALUE_FLAGS.contains(&token) {
+                tokens.next(); // its value
+            }
+            continue;
+        }
+        filters.push(token.to_string());
+    }
+    filters
+}
+
+/// True when the declared command is a `cargo test` invocation - the
+/// test-based verification scope REQ-UVE-009 applies to. A scenario bound to
+/// a build/lint/other task keeps its own acceptance contract.
+pub fn is_cargo_test_command(command: &str) -> bool {
+    command.split_whitespace().any(|token| token == "test") && command.contains("cargo")
+}
+
+/// Integrity binding: the stored sha256 matches the manifest bytes exactly.
+pub fn verify_manifest_binding(manifest_json: &serde_json::Value, manifest_sha256: &str) -> bool {
+    manifest_digest(manifest_json) == manifest_sha256
+}
+
+/// Canonical sha256 of the manifest as stored (the integrity binding).
+/// Postgres `jsonb` does not preserve key order — it reorders object keys by
+/// length, then bytewise — so the digest is computed over that canonical
+/// form: a manifest's sha256 is the same before storage and after a jsonb
+/// round-trip.
+pub fn manifest_digest(manifest_json: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut canonical = String::new();
+    write_canonical_json(manifest_json, &mut canonical);
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// jsonb-shaped canonical serialization: no whitespace, object keys sorted by
+/// (length, bytes). Numbers in a verification manifest are integers, whose
+/// jsonb text form equals their serde form.
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => out.push_str(&serde_json::to_string(s).expect("string serialization")),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then(a.as_bytes().cmp(b.as_bytes())));
+            out.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).expect("key serialization"));
+                out.push(':');
+                write_canonical_json(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
 /// Parse `cargo test -- --list` output: `NAME: test` lines are identities.
 pub fn parse_list_output(output: &str) -> Vec<String> {
     let mut ids = BTreeSet::new();
@@ -292,5 +395,77 @@ pub fn build_manifest(
         zero_executed,
         evidence_ok,
         issues,
+    }
+}
+
+#[cfg(test)]
+mod filters {
+    use super::*;
+
+    /// `-p spec` is a package selector, never a test-name filter.
+    #[test]
+    fn a_package_selector_is_not_a_filter() {
+        assert_eq!(declared_test_filters("cargo test --locked -p spec"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn positionals_are_filters_and_flags_keep_their_values() {
+        assert_eq!(
+            declared_test_filters("cargo test --locked -p spec evidence_verdict --nocapture"),
+            vec!["evidence_verdict".to_string()]
+        );
+        assert_eq!(
+            declared_test_filters("cargo test -p spec --test lib filters::a_thing"),
+            vec!["filters::a_thing".to_string()]
+        );
+    }
+
+    #[test]
+    fn everything_after_the_separator_is_a_filter() {
+        assert_eq!(
+            declared_test_filters("cargo test -p spec -- --exact my_test"),
+            vec!["--exact".to_string(), "my_test".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_scope_test_only_names_cargo_test_commands() {
+        assert!(is_cargo_test_command("cargo test --locked -p spec"));
+        assert!(is_cargo_test_command("sh -c 'cargo test a_thing'"));
+        assert!(!is_cargo_test_command("cargo build --locked"));
+        assert!(!is_cargo_test_command("cargo clippy --all-targets"));
+    }
+
+    /// Postgres `jsonb` reorders object keys (shorter first, then bytewise):
+    /// the digest must not depend on the key order a serialization happens to
+    /// have. Found live: a manifest stored through jsonb failed its own
+    /// integrity binding when the gate read it back.
+    #[test]
+    fn the_digest_survives_a_jsonb_key_reorder() {
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "zero_executed": false,
+            "evidence_ok": true,
+            "counts": { "executed": 2, "failed": 0, "passed": 2, "ignored": 0 },
+            "results": [
+                { "identity": "b", "status": "passed", "attempt": 1 },
+                { "identity": "aaa", "status": "passed", "attempt": 1 }
+            ],
+        });
+        let reordered = serde_json::json!({
+            "results": [
+                { "attempt": 1, "status": "passed", "identity": "b" },
+                { "attempt": 1, "status": "passed", "identity": "aaa" }
+            ],
+            "counts": { "ignored": 0, "failed": 0, "passed": 2, "executed": 2 },
+            "evidence_ok": true,
+            "schema_version": 1,
+            "zero_executed": false,
+        });
+        assert_eq!(manifest_digest(&manifest), manifest_digest(&reordered));
+        // And a genuinely different manifest still digests differently.
+        let mut different = manifest.clone();
+        different["counts"]["executed"] = serde_json::json!(3);
+        assert_ne!(manifest_digest(&manifest), manifest_digest(&different));
     }
 }
