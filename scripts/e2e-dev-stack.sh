@@ -94,8 +94,8 @@ export APP_REPO_ROOT=/tmp/e2e-repos
 export APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080
 export APP_TLS_ENABLED=true
 # No embedding model bundle in the sandbox: the intelligence layer is off,
-# exactly like the dev stand's own default (news off does not touch the
-# tested product-process paths).
+# exactly like the dev stand's own default (this does not touch the tested
+# product-process paths; the server's startup model warm-up is gated on it).
 export APP_INTELLIGENCE_ENABLED=false
 # The profile's CARGO_BUILD_TARGET may add a target triple directory
 # (x86_64-unknown-linux-gnu) in front of debug/: resolve the built binary.
@@ -105,7 +105,9 @@ SERVER_BIN=target/debug/server
 "$SERVER_BIN" >"$LOGDIR/server.log" 2>&1 &
 SERVER_PID=$!
 deadline=$(($(date +%s) + 180))
-until wget --no-check-certificate -q -O /dev/null --server-response https://127.0.0.1:8080/ 2>/dev/null; do
+# The readiness check asks the real health endpoint: GNU Wget2 (in the
+# -gnu image) exits 8 on a 4xx/5xx, and the bare root path answers 404.
+until wget --no-check-certificate -q -O /dev/null https://127.0.0.1:8080/healthz 2>/dev/null; do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "INFRA_FAILURE component=server reason=server_exited_before_serving log_tail_follows" >&2
         tail -6 "$LOGDIR/server.log" >&2 || true
