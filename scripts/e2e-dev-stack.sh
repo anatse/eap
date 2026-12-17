@@ -122,4 +122,8 @@ echo "E2E_STACK component=server status=ready"
 cd web
 npm ci --no-audit --no-fund >"$LOGDIR/npm-ci.log" 2>&1 || { echo "INFRA_FAILURE component=npm-ci reason=npm_ci_failed log_tail_follows" >&2; tail -40 "$LOGDIR/npm-ci.log" >&2 || true; exit 73; }
 npx playwright install chromium >>"$LOGDIR/playwright-install.log" 2>&1 || { echo "INFRA_FAILURE component=playwright-install reason=install_failed log_tail_follows" >&2; tail -40 "$LOGDIR/playwright-install.log" >&2 || true; exit 73; }
-npx playwright test e2e/product_process_executions.spec.ts --project=chromium >"$LOGDIR/playwright-test.log" 2>&1
+if ! npx playwright test e2e/product_process_executions.spec.ts --project=chromium >"$LOGDIR/playwright-test.log" 2>&1; then
+    echo "E2E_TEST_FAILURE log_tail_follows" >&2
+    tail -40 "$LOGDIR/playwright-test.log" >&2 || true
+    exit 1
+fi
