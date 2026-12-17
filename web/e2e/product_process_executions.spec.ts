@@ -36,7 +36,7 @@ test("starts a product process from a change and shows its pinned execution", as
         checks: [],
         dev_evidence: [],
       } });
-    } else if (url.pathname === `/repos/${repoId}/product-processes`) {
+    } else if (url.pathname.endsWith(`/repos/${repoId}/product-processes`)) {
       await route.fulfill({ json: [{
         slug: "ai-product-lifecycle",
         schema_version: 1,
