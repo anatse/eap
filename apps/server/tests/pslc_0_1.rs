@@ -5,12 +5,6 @@ use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-fn database_url() -> String {
-    std::env::var("PSLC_DATABASE_URL").or_else(|_| std::env::var("APP_DATABASE_URL"))
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:5432/platform".into())
-}
-
 async fn request(app: axum::Router, method: &str, uri: String, body: Option<Command>) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     let body = match body {
@@ -25,7 +19,7 @@ async fn request(app: axum::Router, method: &str, uri: String, body: Option<Comm
 
 #[tokio::test]
 async fn target_api_cas_idempotency_and_receipt_survive_restart() {
-    let url = database_url();
+    let url = test_support::ephemeral_db_url().await;
     let pool = PgPoolOptions::new().max_connections(8).connect(&url).await.expect("real PostgreSQL is required");
     let object = Uuid::new_v4();
     let app = router(pool.clone()).await.unwrap();
