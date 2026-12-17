@@ -34,6 +34,7 @@ test("starts a product process from a change and shows its pinned execution", as
         blockers: [],
         usage: { attempts: 0, input_tokens: null, output_tokens: null, reported_cost_micros: null, input_tokens_reported: false, output_tokens_reported: false, cost_reported: false },
         checks: [],
+        required_scenario_checks: [],
         dev_evidence: [],
       } });
     } else if (url.pathname.endsWith(`/repos/${repoId}/product-processes`)) {
