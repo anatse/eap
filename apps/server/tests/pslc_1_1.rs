@@ -88,6 +88,31 @@ async fn intake_is_authenticated_idempotent_and_durable() {
         1,
         "a repeated event must not create a second queue item"
     );
+    let denied_source = Uuid::new_v4();
+    let denied_token = Uuid::new_v4().to_string();
+    register_source(
+        &pool,
+        denied_source,
+        Uuid::new_v4(),
+        "not-allowed",
+        &denied_token,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            format!("/sources/{denied_source}/events"),
+            &denied_token,
+            Some(request()),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "valid credentials do not bypass the stand allowlist"
+    );
     let id = first.1["id"].as_str().unwrap();
     assert_eq!(
         send(

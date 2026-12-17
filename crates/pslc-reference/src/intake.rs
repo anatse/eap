@@ -24,10 +24,17 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
         .execute(&pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS pslc_intake_item (id uuid PRIMARY KEY, organization_id uuid NOT NULL, source_id uuid NOT NULL REFERENCES pslc_source(id), external_event_id text NOT NULL, body_hash bytea NOT NULL, body jsonb NOT NULL, status text NOT NULL DEFAULT 'queued', created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(organization_id, source_id, external_event_id))")
         .execute(&pool).await?;
-    Ok(Router::new()
+    Ok(intake_routes(pool))
+}
+
+pub fn intake_routes<S>(pool: PgPool) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
         .route("/sources/{source_id}/events", post(accept))
         .route("/sources/{source_id}/work-items/{id}", get(show))
-        .with_state(IntakeApp(pool)))
+        .with_state(IntakeApp(pool))
 }
 
 pub async fn register_source(

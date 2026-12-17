@@ -25,4 +25,5 @@ pub(crate) fn api_routes(state: &AppState) -> Router<AppState> {
         .merge(access::routes())
         .merge(spec::routes())
         .merge(gateways::routes(state))
+        .merge(pslc_reference::intake_routes(state.db_pool.clone()))
 }

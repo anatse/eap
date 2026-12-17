@@ -6758,6 +6758,50 @@ paths:
         "401": { description: Missing or invalid credentials. }
         "403": { description: Organization Admin permission required, as for catalog reads. }
         "404": { description: Repository, organization or run not found, or run belongs to another repository. }
+  /sources/{source_id}/events:
+    post:
+      operationId: acceptPslcEvent
+      summary: Принять событие от зарегистрированного источника.
+      description: >
+        Источник аутентифицируется отдельным bearer-токеном. Организация определяется
+        регистрацией источника; приём закрыт, если источник не допущен на стенд.
+        Повтор организации, источника и внешнего события с тем же нормализованным
+        телом возвращает прежнее поручение.
+      security:
+        - bearerAuth: []
+      parameters:
+        - { name: source_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [external_event_id, body]
+              properties:
+                external_event_id: { type: string, minLength: 1, maxLength: 200 }
+                body: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Прежнее поручение для повторно доставленного события. }
+        "201": { description: Событие принято и поставлено в очередь ровно один раз. }
+        "400": { description: Неверный внешний идентификатор события. }
+        "401": { description: Токен источника отсутствует или неверен. }
+        "403": { description: Источник не допущен на этот стенд. }
+        "409": { description: Внешний идентификатор уже связан с другим телом. }
+  /sources/{source_id}/work-items/{id}:
+    get:
+      operationId: getPslcWorkItem
+      summary: Показать принятое поручение с его источником.
+      security:
+        - bearerAuth: []
+      parameters:
+        - { name: source_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Поручение и зарегистрированный источник. }
+        "401": { description: Токен источника отсутствует или неверен. }
+        "403": { description: Источник не допущен на этот стенд. }
+        "404": { description: Поручение не найдено для указанного источника. }
 components:
   securitySchemes:
     bearerAuth:

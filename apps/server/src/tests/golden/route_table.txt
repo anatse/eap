@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 9274)
+Total output lines: 342
+
 DELETE /model-catalog/{id} -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
 DELETE /orgs/{id} -> 404 [text/plain; charset=utf-8] organization <uuid>
 DELETE /orgs/{id}/agent-autonomy-policy -> 404 [text/plain; charset=utf-8] organization <uuid>
@@ -175,6 +178,7 @@ GET /repos/{id}/webhooks/{webhook_id}/deliveries -> 404 [text/plain; charset=utf
 GET /repos/{id}/working-agreement -> 404 [text/plain; charset=utf-8] repository <uuid>
 GET /search/code -> 400 [text/plain; charset=utf-8] q must not be empty
 GET /search/commits -> 400 [text/plain; charset=utf-8] q must not be empty
+GET /sources/{source_id}/work-items/{id} -> 401 [application/json] {"error":"source credentials are invalid"}
 GET /ssh-keys -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /stats -> 400 [text/plain; charset=utf-8] `from` is required
 GET /stats/compare -> 400 [text/plain; charset=utf-8] `org_id` is required
@@ -195,17 +199,7 @@ PATCH /repos/{id}/conversations/{session_id} -> 404 [text/plain; charset=utf-8] 
 PATCH /repos/{id}/merge-requests/{mr_id} -> 404 [text/plain; charset=utf-8] repository <uuid>
 PATCH /repos/{id}/releases/{release_id} -> 404 [text/plain; charset=utf-8] repository <uuid>
 PATCH /repos/{id}/tasks/{task_id} -> 404 [text/plain; charset=utf-8] repository <uuid>
-PATCH /repos/{id}/webhooks/{webhook_id} -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
-POST /mcp -> 400 [text/plain; charset=utf-8] Bad Request: missing Host header
-POST /mcp-connections/{id}/probe -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
-POST /model-catalog/{id}/verify -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
-POST /model-catalog/{id}/verify-coding -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
-POST /model-catalog/{id}/verify-image -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
-POST /model-catalog/{id}/verify-propose -> 404 [text/plain; charset=utf-8] catalog entity <uuid>
-POST /orgs -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
-POST /orgs/{id}/agent-images/register -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
-POST /orgs/{id}/ai-review-processes/predefined-profiles -> 404 [text/plain; charset=utf-8] organization <uuid>
-POST /orgs/{id}/branch-protection-defaults -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
+PATCH /repos/{id}/webhooks/{webhook_id} -> 422 [text/plain; charset=utf-8] Failed to d…274 tokens truncated…the target type: missing fiel
 POST /orgs/{id}/mcp-connections -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /orgs/{id}/mirror-credentials -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /orgs/{id}/model-catalog -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
@@ -309,6 +303,7 @@ POST /repos/{id}/verification-leases/{lease_id}/release -> 404 [text/plain; char
 POST /repos/{id}/webhooks -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /repos/{id}/webhooks/{webhook_id}/deliveries/{delivery_id}/redeliver -> 404 [text/plain; charset=utf-8] repository <uuid>
 POST /repos/{id}/webhooks/{webhook_id}/rotate-secret -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
+POST /sources/{source_id}/events -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /ssh-keys -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 POST /systems/{id}/spec/changes/{slug}/repositories/{repo_id}/adopt -> 404 [text/plain; charset=utf-8] organization <uuid>
 POST /systems/{id}/spec/changes/{slug}/set/merge -> 404 [text/plain; charset=utf-8] organization <uuid>
