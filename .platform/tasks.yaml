@@ -34,6 +34,7 @@ tasks:
     # self-contained: scripts/e2e-dev-stack.sh brings up the stack the
     # suite's contract assumes (see the script's own doc).
     image: localhost:5000/agents/e2e-validation:2026-12-17
+    services: [postgres-vector]
     command: ["sh", "scripts/e2e-dev-stack.sh"]
   - id: metadata-test-build
     type: test
