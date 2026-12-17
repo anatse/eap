@@ -93,7 +93,12 @@ export APP_BLOB_STORE_FS_ROOT=/tmp/e2e-blobs
 export APP_REPO_ROOT=/tmp/e2e-repos
 export APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080
 export APP_TLS_ENABLED=true
-./target/debug/server >"$LOGDIR/server.log" 2>&1 &
+# The profile's CARGO_BUILD_TARGET may add a target triple directory
+# (x86_64-unknown-linux-gnu) in front of debug/: resolve the built binary.
+SERVER_BIN=target/debug/server
+[ -x "$SERVER_BIN" ] || SERVER_BIN=$(ls target/*/debug/server 2>/dev/null | head -1)
+[ -n "$SERVER_BIN" ] && [ -x "$SERVER_BIN" ] || { echo "INFRA_FAILURE component=server reason=server_binary_not_found log_tail_follows" >&2; exit 72; }
+"$SERVER_BIN" >"$LOGDIR/server.log" 2>&1 &
 SERVER_PID=$!
 deadline=$(($(date +%s) + 180))
 until wget --no-check-certificate -q -O /dev/null --server-response https://127.0.0.1:8080/ 2>/dev/null; do
