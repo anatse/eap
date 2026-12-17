@@ -26,7 +26,16 @@ tasks:
   - id: web-product-process-phase-result
     type: test
     contexts: [ci/product-process-phase-result]
-    command: ["sh", "-lc", "cd web && npm ci && npx playwright install chromium && npx playwright test e2e/product_process_executions.spec.ts --project=chromium"]
+    # REQ-RBT-003: the task declares its own execution environment -- the
+    # browser-e2e dev-stack image (Keycloak with the baked platform realm,
+    # Liquibase + JRE for the schema, Playwright/Chromium). The platform
+    # honors the declaration only within its operator image allowlist, so
+    # this routes the Job without widening trust. The command is
+    # self-contained: scripts/e2e-dev-stack.sh brings up the stack the
+    # suite's contract assumes (see the script's own doc).
+    image: localhost:5000/agents/e2e-validation:2026-12-17
+    services: [postgres-vector]
+    command: ["sh", "scripts/e2e-dev-stack.sh"]
   - id: metadata-test-build
     type: test
     contexts: [ci/review-follow-up]

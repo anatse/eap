@@ -27,6 +27,7 @@ import {
   claimTask,
   closeMergeRequest,
   completeTask,
+  confirmAiReviewFinding,
   createTask,
   getCurrentUser,
   getMergeRequest,
@@ -881,6 +882,14 @@ function ActivityRow({
           <Markdown className="text-xs text-muted-foreground">{event.comment.body}</Markdown>
           {event.comment.category === "issue" && event.comment.review_state && (
             <div className="mt-1 flex flex-wrap gap-1">
+              {event.comment.ai_review_finding && event.comment.ai_review_confirmed && (
+                <Badge variant="outline">{t("mr_detail_page.ai_review_finding_confirmed")}</Badge>
+              )}
+              {event.comment.ai_review_finding && event.comment.ai_review_fix_eligible && !event.comment.ai_review_confirmed && event.comment.review_state === "open" && (
+                <Button variant="outline" size="sm" disabled={transitionBusy} onClick={async () => { setTransitionBusy(true); setTransitionError(null); try { await confirmAiReviewFinding(repoId, mrId, event.comment.id); onReplied(); } catch (e) { setTransitionError(String(e)); } finally { setTransitionBusy(false); } }}>
+                  {t("mr_detail_page.ai_review_confirm_for_auto_fix")}
+                </Button>
+              )}
               {event.comment.review_state === "open" && (
                 <Button variant="outline" size="sm" disabled={transitionBusy} onClick={async () => { setTransitionBusy(true); setTransitionError(null); try { await transitionReviewTaskApi(repoId, event.comment.id, "addressed"); onReplied(); } catch (e) { setTransitionError(String(e)); } finally { setTransitionBusy(false); } }}>
                   {t("mr_detail_page.review_transition_address")}

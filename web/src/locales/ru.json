@@ -1037,6 +1037,8 @@
     "review_state_addressed": "Замечание учтено",
     "review_state_resolved": "Замечание устранено",
     "review_state_dismissed": "Замечание отклонено",
+    "ai_review_confirm_for_auto_fix": "Подтвердить находку для автоисправления",
+    "ai_review_finding_confirmed": "Подтверждено для автоисправления",
     "review_transition_address": "Отметить учтённым",
     "review_transition_resolve": "Принять исправление",
     "review_transition_dismiss": "Отклонить замечание",

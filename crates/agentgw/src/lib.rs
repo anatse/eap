@@ -1111,6 +1111,12 @@ pub struct ValidationCommand {
     pub runner: Option<String>,
     /// Named operator-owned fixtures, preserved through acceptance/task selection.
     pub services: Vec<String>,
+    /// repository-native-build-tasks REQ-RBT-003: the executor image the
+    /// task declares for itself. Honored only within the same operator
+    /// allowlist as the caller-passed image, so the declaration routes the
+    /// Job to its declared environment (e.g. the e2e dev-stack image)
+    /// without widening trust. `None` = the caller-passed Job image.
+    pub image: Option<String>,
 }
 
 /// Runs a validation Job's commands on one exact commit (sha, image, commands) and returns its
@@ -1216,6 +1222,7 @@ fn repository_validation_command(task: spec::RepositoryTask) -> ValidationComman
         contexts: task.contexts,
         runner: task.runner,
         services: task.services,
+        image: task.image,
     }
 }
 
@@ -1496,7 +1503,7 @@ fn validation_shell_command(command: &[String]) -> String {
 
 #[cfg(test)]
 fn validation_command_script(command: &[String]) -> String {
-    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new() }])
+    validation_commands_script(&[ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new(), image: None }])
 }
 
 #[cfg(test)]
@@ -2437,6 +2444,86 @@ fn default_task_priority() -> String {
 /// database or Kubernetes needed.
 fn image_is_allowed(image: &str, allowlist: &[String]) -> bool {
     allowlist.is_empty() || allowlist.iter().any(|allowed| allowed == image)
+}
+
+/// The validation Job's image for one execution: the caller-passed image,
+/// overridden by the environment a selected task declares for itself
+/// (REQ-RBT-003 — the declarative assignment of an execution environment to
+/// a check, e.g. the browser-e2e dev-stack image). The declared image rides
+/// the same operator allowlist as the caller's, so a repository cannot
+/// widen trust by declaring; conflicting declarations are refused (one Job
+/// runs one environment).
+fn declared_environment_image<'a>(
+    commands: &'a [ValidationCommand],
+    caller_image: &'a str,
+    allowlist: &[String],
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    let mut declared = commands.iter().filter_map(|command| command.image.as_deref());
+    match (declared.next(), declared.next()) {
+        (None, _) => Ok(std::borrow::Cow::Borrowed(caller_image)),
+        (Some(image), None) => {
+            if !image_is_allowed(image, allowlist) {
+                return Err(format!("the task-declared image {image:?} is not on the configured validation image allowlist"));
+            }
+            Ok(std::borrow::Cow::Borrowed(image))
+        }
+        (Some(_), Some(_)) => {
+            Err("the selected tasks declare conflicting validation images; one Job runs one environment".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod environment_images {
+    use super::*;
+
+    fn command(image: Option<&str>) -> ValidationCommand {
+        ValidationCommand {
+            id: "t".into(),
+            task_type: "test".into(),
+            command: vec!["true".into()],
+            contexts: Vec::new(),
+            runner: None,
+            services: Vec::new(),
+            image: image.map(str::to_string),
+        }
+    }
+
+    fn allowlist(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| entry.to_string()).collect()
+    }
+
+    /// No declaration: the caller's image stays (every existing Rust
+    /// validation Job is unaffected by the environment route).
+    #[test]
+    fn no_declaration_keeps_the_caller_image() {
+        let commands = vec![command(None)];
+        assert!(matches!(
+            declared_environment_image(&commands, "caller-image", &allowlist(&[])),
+            Ok(image) if image == "caller-image"
+        ));
+    }
+
+    /// The declaration routes the Job, within the same operator allowlist.
+    #[test]
+    fn a_declared_image_routes_the_job_within_the_allowlist() {
+        let commands = vec![command(Some("e2e-image"))];
+        assert!(matches!(
+            declared_environment_image(&commands, "caller-image", &allowlist(&["e2e-image"])),
+            Ok(image) if image == "e2e-image"
+        ));
+        // A declaration outside the operator allowlist is refused, exactly
+        // like an out-of-allowlist caller image.
+        assert!(declared_environment_image(&commands, "caller-image", &allowlist(&["other-image"])).is_err());
+    }
+
+    /// One Job runs one environment: two selected tasks declaring different
+    /// images is a loud refusal, not a silent pick.
+    #[test]
+    fn conflicting_declarations_are_refused() {
+        let commands = vec![command(Some("a")), command(Some("b"))];
+        assert!(declared_environment_image(&commands, "caller-image", &allowlist(&["a", "b"])).is_err());
+    }
 }
 
 /// Builds the ordered, most-specific-first layer stack
