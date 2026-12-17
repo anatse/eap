@@ -119,6 +119,9 @@ done
 echo "E2E_STACK component=server status=ready"
 
 # --- 4. The browser E2E check itself (the declared command's own contract) -
+# The image's musl OpenSSL has no /musl/ssl/openssl.cnf; Vite's dev-server
+# certificate generation (`openssl req ...`) only needs a readable config.
+export OPENSSL_CONF=/dev/null
 cd web
 npm ci --no-audit --no-fund >"$LOGDIR/npm-ci.log" 2>&1 || { echo "INFRA_FAILURE component=npm-ci reason=npm_ci_failed log_tail_follows" >&2; tail -40 "$LOGDIR/npm-ci.log" >&2 || true; exit 73; }
 npx playwright install chromium >>"$LOGDIR/playwright-install.log" 2>&1 || { echo "INFRA_FAILURE component=playwright-install reason=install_failed log_tail_follows" >&2; tail -40 "$LOGDIR/playwright-install.log" >&2 || true; exit 73; }
