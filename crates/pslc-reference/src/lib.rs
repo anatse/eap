@@ -4,6 +4,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+mod intake;
+pub use intake::{IntakeRequest, register_source};
+
 #[derive(Clone)]
 struct App(PgPool);
 
@@ -31,7 +34,7 @@ pub struct Receipt {
 pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
     sqlx::query("CREATE TABLE IF NOT EXISTS pslc_reference_objects (id uuid PRIMARY KEY, version bigint NOT NULL, value text NOT NULL)").execute(&pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS pslc_reference_receipts (key text PRIMARY KEY, body_hash bytea NOT NULL, receipt jsonb NOT NULL)").execute(&pool).await?;
-    Ok(Router::new().route("/objects", post(create)).route("/objects/{id}/commands", post(apply)).route("/operations/{key}", get(find)).with_state(App(pool)))
+    Ok(Router::new().route("/objects", post(create)).route("/objects/{id}/commands", post(apply)).route("/operations/{key}", get(find)).with_state(App(pool.clone())).merge(intake::router(pool).await?))
 }
 
 async fn create(State(App(pool)): State<App>, Json(object): Json<NewObject>) -> (StatusCode, Json<serde_json::Value>) {
