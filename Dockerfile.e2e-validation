@@ -1,0 +1,54 @@
+# The browser-e2e validation environment (`environment` of a declared task,
+# REQ-RBT-003): the platform's Rust validation image plus the pieces the
+# e2e dev stack needs that the sandbox Job cannot download at run time --
+# a JRE (Liquibase + Keycloak run on it), Liquibase with the PostgreSQL
+# driver, the Keycloak distribution with the platform realm baked in, and
+# `unzip`. Chromium and the Playwright browsers are already in the base
+# image; npm packages still come from the registry at run time.
+#
+# Build and publish (operator):
+#   podman build --tls-verify=false \
+#     -f Dockerfile.e2e-validation \
+#     -t localhost:5000/agents/e2e-validation:2026-12-16 .
+#   podman push --tls-verify=false localhost:5000/agents/e2e-validation:2026-12-16
+# then pin the same reference in APP_VALIDATION_IMAGE_ALLOWLIST (server env)
+# and declare it as the task's `image:` in .platform/tasks.yaml.
+FROM localhost:5000/agents/rust-validation:1.98.1-cargo-cache
+
+USER root
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      openjdk-21-jre-headless \
+      unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Liquibase applies the repository's own db/changelogs against the Job's
+# postgres-vector service; the PostgreSQL JDBC driver rides Liquibase's lib.
+ARG LIQUIBASE_VERSION=4.29.2
+RUN wget -q https://github.com/liquibase/liquibase/releases/download/v${LIQUIBASE_VERSION}/liquibase-${LIQUIBASE_VERSION}.tar.gz -O /tmp/liquibase.tgz && \
+    mkdir -p /opt/liquibase && tar xzf /tmp/liquibase.tgz -C /opt/liquibase && rm /tmp/liquibase.tgz && \
+    wget -q https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar -O /opt/liquibase/lib/postgresql.jar
+
+# Keycloak 26 with the platform realm baked in: the e2e suite logs the demo
+# user in through a real Keycloak (`web/e2e/fixtures.ts`), and the server
+# verifies tokens against the same realm's JWKS.
+ARG KEYCLOAK_VERSION=26.0.0
+RUN wget -q https://github.com/keycloak/keycloak/releases/download/${KEYCLOAK_VERSION}/keycloak-${KEYCLOAK_VERSION}.zip -O /tmp/keycloak.zip && \
+    unzip -q /tmp/keycloak.zip -d /opt && \
+    mv /opt/keycloak-${KEYCLOAK_VERSION} /opt/keycloak && \
+    rm /tmp/keycloak.zip
+
+COPY --chown=1000:1000 keycloak/realm-export.json /opt/keycloak/data/import/platform-realm.json
+
+# Adoptium Temurin 21 (Debian bookworm ships only 17; Keycloak 26 needs 21).
+RUN wget -q "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse" -O /tmp/java.tar.gz && \
+    mkdir -p /opt/java && tar xzf /tmp/java.tar.gz -C /opt/java --strip-components=1 && rm /tmp/java.tar.gz
+
+ENV JAVA_HOME=/opt/java
+ENV PATH="/opt/liquibase:/opt/keycloak/bin:${JAVA_HOME}/bin:${PATH}"
+
+# The realm data directory must be writable by the Job's non-root user.
+RUN mkdir -p /opt/keycloak/data && chown -R 1000:1000 /opt/keycloak/data
+
+USER 1000
