@@ -135,6 +135,7 @@ uuid = { version = "1", features = ["serde", "v4"] }
 serde_yaml = "0.9"
 
 [dev-dependencies]
+pslc-reference = { path = "../../crates/pslc-reference" }
 # The parity test of the server and the Model Gateway (model-gateway REQ-MGW-004) calls the gateway's admission. A dev edge, not a dependency.
 model-gateway = { path = "../model-gateway" }
 figment = { version = "0.10", features = ["test"] }
