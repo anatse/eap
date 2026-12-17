@@ -104,10 +104,10 @@ deadline=$(($(date +%s) + 180))
 until wget --no-check-certificate -q -O /dev/null --server-response https://127.0.0.1:8080/ 2>/dev/null; do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "INFRA_FAILURE component=server reason=server_exited_before_serving log_tail_follows" >&2
-        tail -40 "$LOGDIR/server.log" >&2 || true
+        tail -6 "$LOGDIR/server.log" >&2 || true
         exit 72
     fi
-    [ "$(date +%s)" -lt "$deadline" ] || { echo "INFRA_FAILURE component=server reason=not_ready_within_180s log_tail_follows" >&2; tail -40 "$LOGDIR/server.log" >&2 || true; exit 72; }
+    [ "$(date +%s)" -lt "$deadline" ] || { echo "INFRA_FAILURE component=server reason=not_ready_within_180s log_tail_follows" >&2; tail -6 "$LOGDIR/server.log" >&2 || true; exit 72; }
     sleep 2
 done
 echo "E2E_STACK component=server status=ready"
