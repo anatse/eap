@@ -57,19 +57,33 @@ async fn intake_is_authenticated_idempotent_and_durable() {
     };
     let path = format!("/sources/{source_id}/events");
 
-    let first = send(app.clone(), "POST", path.clone(), &token, Some(request())).await;
-    assert_eq!(first.0, StatusCode::CREATED);
     let (a, b) = tokio::join!(
         send(app.clone(), "POST", path.clone(), &token, Some(request())),
         send(app.clone(), "POST", path.clone(), &token, Some(request())),
     );
-    assert_eq!(a.0, StatusCode::OK);
-    assert_eq!(b.0, StatusCode::OK);
-    assert_eq!(a.1["id"], first.1["id"]);
-    assert_eq!(b.1["id"], first.1["id"]);
+    assert_eq!(
+        [a.0, b.0]
+            .iter()
+            .filter(|status| **status == StatusCode::CREATED)
+            .count(),
+        1,
+        "a simultaneous duplicate delivery creates one queued work item"
+    );
+    assert_eq!(
+        [a.0, b.0]
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1
+    );
+    assert_eq!(a.1["id"], b.1["id"]);
+    let id = a.1["id"].as_str().unwrap();
+    let replay = send(app.clone(), "POST", path.clone(), &token, Some(request())).await;
+    assert_eq!(replay.0, StatusCode::OK);
+    assert_eq!(replay.1["id"], id);
 
     let changed = serde_json::to_value(IntakeRequest {
-        external_event_id: event,
+        external_event_id: event.clone(),
         body: json!({"service":"checkout","severity":"low"}),
     })
     .unwrap();
@@ -113,7 +127,6 @@ async fn intake_is_authenticated_idempotent_and_durable() {
         StatusCode::FORBIDDEN,
         "valid credentials do not bypass the stand allowlist"
     );
-    let id = first.1["id"].as_str().unwrap();
     assert_eq!(
         send(
             app.clone(),
