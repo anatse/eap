@@ -301,7 +301,7 @@ mod tests {
     use super::*;
 
     fn command(id: &str, runner: Option<&str>) -> ValidationCommand {
-        ValidationCommand { id: id.into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: runner.map(str::to_owned), services: Vec::new() }
+        ValidationCommand { id: id.into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: runner.map(str::to_owned), services: Vec::new(), image: None }
     }
 
     #[test]
@@ -451,7 +451,7 @@ pipeline {
         provision_job(&base_url, &job).await;
         let config = JenkinsRunnerConfig { base_url, job: job.clone() };
         let secret_token = "super-secret-clone-token-value";
-        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: Some("jenkins".into()), services: Vec::new() }];
+        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: Vec::new(), runner: Some("jenkins".into()), services: Vec::new(), image: None }];
 
         let output = run_validation_job_jenkins(&config, &Client::new(), "https://example.test/repo.git", secret_token, &"a".repeat(40), "irrelevant-image", &commands)
             .await
@@ -473,7 +473,7 @@ pipeline {
         let job = format!("agentgw-jenkins-runner-failure-{}", uuid::Uuid::new_v4().simple());
         provision_job(&base_url, &job).await;
         let config = JenkinsRunnerConfig { base_url, job: job.clone() };
-        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["false".into()], contexts: Vec::new(), runner: Some("jenkins".into()), services: Vec::new() }];
+        let commands = vec![ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["false".into()], contexts: Vec::new(), runner: Some("jenkins".into()), services: Vec::new(), image: None }];
 
         let output = run_validation_job_jenkins(&config, &Client::new(), "https://example.test/repo.git", "irrelevant-token", &"a".repeat(40), "irrelevant-image", &commands)
             .await
