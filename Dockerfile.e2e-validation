@@ -48,7 +48,9 @@ RUN wget -q "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotsp
 ENV JAVA_HOME=/opt/java
 ENV PATH="/opt/liquibase:/opt/keycloak/bin:${JAVA_HOME}/bin:${PATH}"
 
-# The realm data directory must be writable by the Job's non-root user.
-RUN mkdir -p /opt/keycloak/data && chown -R 1000:1000 /opt/keycloak/data
+# The whole Keycloak home must be writable by the Job's non-root user:
+# start-dev builds its Quarkus runner cache inside the install dir, not only
+# in data/.
+RUN mkdir -p /opt/keycloak/data && chown -R 1000:1000 /opt/keycloak
 
 USER 1000
