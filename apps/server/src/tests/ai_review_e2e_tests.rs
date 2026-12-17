@@ -228,6 +228,8 @@ async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_t
 
     let f = fixture(10_000_000).await;
     let owner = "review-fix-test-owner";
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true, auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
     bind_and_invalidate(&f.state, f.org_id, owner, metadata::Role::Maintainer, metadata::Effect::Allow).await;
     PostgresAgentRunPathPolicyRepository::new(f.pool.clone())
         .set_repo(f.repo, &["a.rs".into()], Some(owner)).await.unwrap();
@@ -239,15 +241,34 @@ async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_t
     assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { .. }));
     let comment: Uuid = sqlx::query_scalar("SELECT comment_id FROM ai_review_finding WHERE review_run_id = $1")
         .bind(review).fetch_one(&f.pool).await.unwrap();
-    crate::ai_review_admin::record_ai_review_confirmation(&f.state, f.repo, f.mr, comment, owner).await.unwrap();
     let human = auth::pat::create(&f.pool, owner, "fixture operator", None).await.unwrap();
-    let human = format!("Bearer {}", human.token);
-    let run = mcp_call_tool(&app, &session, Some(&human), "create_agent_run", serde_json::json!({
+    let bearer = format!("Bearer {}", human.token);
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", human.token)));
+    let comments_uri = format!("/repos/{}/merge-requests/{}/comments", f.repo, f.mr);
+    let (status, comments) = get_json_as(&app, Some(&basic), &comments_uri).await;
+    assert_eq!(status, StatusCode::OK, "{comments}");
+    let finding = comments.as_array().unwrap().iter().find(|row| row["id"] == comment.to_string()).unwrap();
+    assert_eq!(finding["ai_review_finding"], true);
+    assert_eq!(finding["ai_review_confirmed"], false);
+    assert_eq!(finding["ai_review_fix_eligible"], true);
+    let confirm_uri = format!("/repos/{}/merge-requests/{}/ai-review-findings/{comment}/confirm", f.repo, f.mr);
+    let (status, body) = post_json_as(&app, Some(&basic), &confirm_uri, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, comments) = get_json_as(&app, Some(&basic), &comments_uri).await;
+    assert_eq!(status, StatusCode::OK, "{comments}");
+    let finding = comments.as_array().unwrap().iter().find(|row| row["id"] == comment.to_string()).unwrap();
+    assert_eq!(finding["ai_review_confirmed"], true);
+    let fix_task: Option<Uuid> = sqlx::query_scalar("SELECT fix_task_id FROM ai_review_follow_up WHERE repo_id = $1 AND mr_id = $2")
+        .bind(f.repo.as_uuid()).bind(f.mr).fetch_one(&f.pool).await.unwrap();
+    assert!(fix_task.is_some(), "the human fallback should dispatch when policy opts in");
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = false WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+    let run = mcp_call_tool(&app, &session, Some(&bearer), "create_agent_run", serde_json::json!({
         "repo_id": f.repo.as_uuid(), "harness": "codex"
     })).await;
     let run_id: Uuid = serde_json::from_value(run["result"]["structuredContent"]["id"].clone())
         .unwrap_or_else(|_| panic!("could not create test run: {}", run["error"]));
-    let started = mcp_call_tool(&app, &session, Some(&human), "transition_agent_run", serde_json::json!({
+    let started = mcp_call_tool(&app, &session, Some(&bearer), "transition_agent_run", serde_json::json!({
         "repo_id": f.repo.as_uuid(), "run_id": run_id, "status": "running"
     })).await;
     assert_eq!(started["result"]["structuredContent"]["status"], "running", "{started}");
