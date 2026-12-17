@@ -23,6 +23,7 @@ fn command(id: &str, argv: &[&str]) -> ValidationCommand {
         contexts: Vec::new(),
         runner: None,
         services: Vec::new(),
+        image: None,
     }
 }
 
