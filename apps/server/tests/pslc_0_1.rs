@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 fn database_url() -> String {
     std::env::var("PSLC_DATABASE_URL").or_else(|_| std::env::var("APP_DATABASE_URL"))
+        .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://platform:platform@127.0.0.1:5432/platform".into())
 }
 
