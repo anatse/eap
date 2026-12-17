@@ -90,6 +90,7 @@ export APP_BIND_ADDR=127.0.0.1:8080
 export APP_SSH_BIND_ADDR=127.0.0.1:2233
 export APP_DATABASE_URL=postgres://validation@127.0.0.1:5432/postgres
 export APP_KAFKA_BROKERS=127.0.0.1:9092
+export APP_INTELLIGENCE_ENABLED=false
 export APP_KEYCLOAK_JWKS_URL=http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs
 export APP_KEYCLOAK_BASE_URL=http://127.0.0.1:8081
 export APP_KEYCLOAK_REALM=platform
