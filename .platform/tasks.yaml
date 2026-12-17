@@ -1,4 +1,59 @@
 tasks:
+  - id: pslc-0-1
+    type: test
+    contexts: [ci/pslc/0_1]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_0_1"]
+  - id: pslc-1-1
+    type: test
+    contexts: [ci/pslc/1_1]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_1"]
+  - id: pslc-1-2
+    type: test
+    contexts: [ci/pslc/1_2]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_2"]
+  - id: pslc-2-1
+    type: test
+    contexts: [ci/pslc/2_1]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_2_1"]
+  - id: pslc-2-2
+    type: test
+    contexts: [ci/pslc/2_2]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_2_2"]
+  - id: pslc-2-3
+    type: test
+    contexts: [ci/pslc/2_3]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_2_3"]
+  - id: pslc-3-1
+    type: test
+    contexts: [ci/pslc/3_1]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_3_1"]
+  - id: pslc-3-2
+    type: test
+    contexts: [ci/pslc/3_2]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_3_2"]
+  - id: pslc-3-3
+    type: test
+    contexts: [ci/pslc/3_3]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_3_3"]
+  - id: pslc-4-1
+    type: test
+    contexts: [ci/pslc/4_1]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_4_1"]
+  - id: pslc-4-2
+    type: test
+    contexts: [ci/pslc/4_2]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_4_2"]
   - id: acceptance-link
     type: test
     contexts: [ci/ase/identity]
