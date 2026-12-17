@@ -57,7 +57,7 @@ impl AgentGateway {
             let commands: Vec<ValidationCommand> = execution
                 .tasks
                 .into_iter()
-                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts, runner: task.runner, services: task.services })
+                .map(|task| ValidationCommand { id: task.id, task_type: task.task_type, command: task.command, contexts: task.contexts, runner: task.runner, services: task.services, image: task.image })
                 .collect();
             // CAG task 3.1 (REQ-CAG-005, design D6): record the scenario's identity,
             // fingerprint and declared command, so the gate can bind this evidence to

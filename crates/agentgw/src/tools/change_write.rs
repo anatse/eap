@@ -385,7 +385,7 @@ impl AgentGateway {
             Some(bytes) => parse_validation_task_graph(&bytes)
                 .map_err(|e| McpError::invalid_request(format!("invalid {tasks_path}: {e}"), None)),
             None if legacy_command.is_empty() => Err(McpError::invalid_request("command must not be empty", None)),
-            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new() }]),
+            None => Ok(vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: legacy_command.to_vec(), contexts: Vec::new(), runner: None, services: Vec::new(), image: None }]),
         }
     }
 
@@ -479,6 +479,7 @@ impl AgentGateway {
                 contexts: task.contexts,
                 runner: task.runner,
                 services: task.services,
+                image: task.image,
             })
             .collect();
         Ok((
@@ -586,6 +587,13 @@ impl AgentGateway {
             Some(commands) => commands,
             None => self.resolve_validation_commands(repo_id, sha, command).await?,
         };
+        // REQ-RBT-003: the repository declares each task's executor image.
+        // When the selected tasks carry one, it routes the Job to its
+        // declared environment (e.g. the e2e dev-stack image); the same
+        // operator allowlist applies, so the declaration cannot widen
+        // trust. One Job runs one environment: mixed declarations refuse.
+        let image = declared_environment_image(&commands, image, &self.image_allowlist)
+            .map_err(|reason| McpError::invalid_request(reason, None))?;
 
         // Resolve runner and service policy before any external side effect,
         // including minting an ephemeral clone credential (REQ-VAL-003/005).
