@@ -15,6 +15,8 @@ redeploy_env() {
         server)
             export APP_VALIDATION_POSTGRES_VECTOR_IMAGE
             APP_VALIDATION_POSTGRES_VECTOR_IMAGE=$(podman image inspect --format '{{index .RepoDigests 0}}' docker.io/pgvector/pgvector:pg17)
+            export APP_VALIDATION_IMAGE_ALLOWLIST
+            APP_VALIDATION_IMAGE_ALLOWLIST="docker.io/alpine/git:latest,docker.io/library/rust:1.98.1-slim-trixie,docker.io/library/node:22-bookworm-slim,localhost/enterprise-git-platform/rust-validation:1.98.1-cargo-cache,localhost:5000/eap/showcase-validator@sha256:b07d31a0b55ed55a2e3fe57995a0d81ab1d954edf463ef73eb9fe2f0bac1085c,localhost:5000/agents/e2e-validation:2026-12-17-gnu"
             export APP_JENKINS_BASE_URL=http://127.0.0.1:8090
             export APP_MODEL_GATEWAY_URL=http://10.105.166.203:8081
             ;;
