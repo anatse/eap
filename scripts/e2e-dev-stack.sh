@@ -50,7 +50,6 @@ run_step() {
         tail -40 "$logfile" >&2 || true
         exit $status
     fi
-    fi
 }
 
 echo "E2E_STACK status=started"
