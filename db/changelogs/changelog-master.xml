@@ -302,4 +302,5 @@
     <include file="0270-ai-review-fix-evidence.sql" relativeToChangelogFile="true"/>
     <include file="0271-ai-review-fix-task.sql" relativeToChangelogFile="true"/>
     <include file="0272-verification-manifest.sql" relativeToChangelogFile="true"/>
+    <include file="0273-verification-workload-intent.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
