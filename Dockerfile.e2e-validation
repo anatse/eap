@@ -9,8 +9,8 @@
 # Build and publish (operator):
 #   podman build --tls-verify=false \
 #     -f Dockerfile.e2e-validation \
-#     -t localhost:5000/agents/e2e-validation:2026-12-17-gnu .
-#   podman push --tls-verify=false localhost:5000/agents/e2e-validation:2026-12-17-gnu
+#     -t localhost:5000/agents/e2e-validation:2026-12-17 .
+#   podman push --tls-verify=false localhost:5000/agents/e2e-validation:2026-12-17
 # then pin the same reference in APP_VALIDATION_IMAGE_ALLOWLIST (server env)
 # and declare it as the task's `image:` in .platform/tasks.yaml.
 FROM localhost:5000/agents/rust-validation:1.98.1-cargo-cache
