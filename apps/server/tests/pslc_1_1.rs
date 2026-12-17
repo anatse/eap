@@ -42,6 +42,14 @@ async fn intake_is_authenticated_idempotent_and_durable() {
         .expect("real PostgreSQL is required");
     let source_id = Uuid::new_v4();
     let org_id = Uuid::new_v4();
+    let org_slug = format!("pslc_sys_{}", &org_id.simple().to_string()[..16]);
+    sqlx::query("INSERT INTO organization (id, name, slug, path, kind) VALUES ($1, $2, $3, $3::ltree, 'SYSTEM')")
+        .bind(org_id)
+        .bind(format!("pslc-system-{org_id}"))
+        .bind(org_slug)
+        .execute(&pool)
+        .await
+        .unwrap();
     let token = Uuid::new_v4().to_string();
     let app = router(pool.clone()).await.unwrap();
     register_source(&pool, source_id, org_id, "pager", &token, true)
