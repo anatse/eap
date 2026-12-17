@@ -21,6 +21,11 @@
 set -eu
 export PATH=/opt/liquibase:/opt/keycloak/bin:/usr/local/cargo/bin:/usr/local/bin:$PATH
 export JAVA_HOME=${JAVA_HOME:-/opt/java}
+unset OPENSSL_DIR OPENSSL_STATIC BZIP2_LIB_DIR BZIP2_INCLUDE_DIR BZIP2_STATIC
+export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu
+export RUSTFLAGS=
+export ORT_LIB_PATH=/opt/onnxruntime
+export ORT_SKIP_DOWNLOAD=1
 cd /tmp/workspace
 
 LOGDIR=/tmp/e2e-logs
