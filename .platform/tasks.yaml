@@ -184,6 +184,7 @@ tasks:
   - id: ai-review-pipeline
     type: test
     contexts: [ci/managed-mr-ai-review-pipeline]
+    image: localhost:5000/agents/e2e-validation:2026-12-17
     command: ["cargo", "test", "--locked", "-p", "server", "ai_review_pipeline::", "--", "--nocapture"]
   - id: reviewer-role
     type: test
