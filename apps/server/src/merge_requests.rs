@@ -2961,6 +2961,23 @@ pub async fn get_mr_comments(
         None => true,
     });
 
+    let ai_finding_ids: Vec<Uuid> = comments.iter().map(|comment| comment.id).collect();
+    let ai_finding_status: std::collections::HashMap<Uuid, (bool, bool)> = match sqlx::query_as::<_, (Uuid, bool, bool)>(
+        "SELECT finding.comment_id, finding.confirmed_at IS NOT NULL,
+                COALESCE(rule.enabled AND rule.follow_up_tasks AND finding.category = ANY(rule.auto_fix_categories), false)
+         FROM ai_review_finding finding
+         JOIN ai_review_run review ON review.id = finding.review_run_id
+         LEFT JOIN ai_review_rule rule ON rule.repo_id = review.repo_id
+         WHERE finding.comment_id = ANY($1)",
+    )
+    .bind(&ai_finding_ids)
+    .fetch_all(&state.db_pool)
+    .await
+    {
+        Ok(rows) => rows.into_iter().map(|(id, confirmed, eligible)| (id, (confirmed, eligible))).collect(),
+        Err(error) => return error_response(Error::Other(format!("failed to read AI review finding status: {error}"))),
+    };
+
     // `review-work-items` task 2.2: place each diff-anchored comment in the
     // current diff. One diff per distinct (recorded, current) pair.
     let mut diffs: std::collections::HashMap<(String, String), Option<Vec<git::FileChange>>> =
@@ -3016,6 +3033,11 @@ pub async fn get_mr_comments(
         let mut response = crate::commit_comments::CommitCommentResponse::from(comment);
         response.position = position;
         response.reply_count = reply_totals.get(&comment_id).copied();
+        if let Some((confirmed, eligible)) = ai_finding_status.get(&comment_id) {
+            response.ai_review_finding = true;
+            response.ai_review_confirmed = *confirmed;
+            response.ai_review_fix_eligible = *eligible;
+        }
         out.push(response);
     }
     Json(out).into_response()

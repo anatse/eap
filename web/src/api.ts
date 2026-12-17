@@ -493,6 +493,9 @@ export interface CommitComment {
   severity?: string;
   /// Current state of the review remark, independent from the linked task's state.
   review_state?: "open" | "addressed" | "resolved" | "dismissed";
+  ai_review_finding: boolean;
+  ai_review_confirmed: boolean;
+  ai_review_fix_eligible: boolean;
   /// `review-work-items` task 2.1: the diff version this comment was
   /// composed against -- only ever set together, and only on an
   /// `mr_id`-anchored row (a bare commit comment has no second side to
@@ -2590,6 +2593,15 @@ export async function createMrComment(
 /// from the previous page; omitted for the first page.
 
 export type ReviewTaskTransitionState = "addressed" | "resolved" | "dismissed" | "open";
+
+/// Human confirmation that one current AI Review finding may be auto-fixed.
+export async function confirmAiReviewFinding(repoId: string, mrId: string, commentId: string): Promise<void> {
+  await expectOk(await apiMutate(
+    `/repos/${repoId}/merge-requests/${mrId}/ai-review-findings/${commentId}/confirm`,
+    "POST",
+    {},
+  ), "POST AI review finding confirmation");
+}
 
 /// Server-authorized lifecycle transition for an issue-backed review task.
 export async function transitionReviewTask(repoId: string, commentId: string, state: ReviewTaskTransitionState, reason?: string): Promise<CommitComment> {

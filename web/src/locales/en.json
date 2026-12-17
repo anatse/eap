@@ -1017,6 +1017,8 @@
     "review_state_addressed": "Remark addressed",
     "review_state_resolved": "Remark resolved",
     "review_state_dismissed": "Remark dismissed",
+    "ai_review_confirm_for_auto_fix": "Confirm finding for auto-fix",
+    "ai_review_finding_confirmed": "Confirmed for auto-fix",
     "review_transition_address": "Mark addressed",
     "review_transition_resolve": "Resolve remark",
     "review_transition_dismiss": "Dismiss remark",
