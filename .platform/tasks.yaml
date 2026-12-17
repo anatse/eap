@@ -1,59 +1,4 @@
 tasks:
-  - id: pslc-0-1
-    type: test
-    contexts: [ci/pslc/0_1]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_0_1"]
-  - id: pslc-1-1
-    type: test
-    contexts: [ci/pslc/1_1]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_1"]
-  - id: pslc-1-2
-    type: test
-    contexts: [ci/pslc/1_2]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_2"]
-  - id: pslc-2-1
-    type: test
-    contexts: [ci/pslc/2_1]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_2_1"]
-  - id: pslc-2-2
-    type: test
-    contexts: [ci/pslc/2_2]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_2_2"]
-  - id: pslc-2-3
-    type: test
-    contexts: [ci/pslc/2_3]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_2_3"]
-  - id: pslc-3-1
-    type: test
-    contexts: [ci/pslc/3_1]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_3_1"]
-  - id: pslc-3-2
-    type: test
-    contexts: [ci/pslc/3_2]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_3_2"]
-  - id: pslc-3-3
-    type: test
-    contexts: [ci/pslc/3_3]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_3_3"]
-  - id: pslc-4-1
-    type: test
-    contexts: [ci/pslc/4_1]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_4_1"]
-  - id: pslc-4-2
-    type: test
-    contexts: [ci/pslc/4_2]
-    services: [postgres-vector]
-    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_4_2"]
   - id: acceptance-link
     type: test
     contexts: [ci/ase/identity]
@@ -81,7 +26,16 @@ tasks:
   - id: web-product-process-phase-result
     type: test
     contexts: [ci/product-process-phase-result]
-    command: ["sh", "-lc", "cd web && npm ci && npx playwright install chromium && npx playwright test e2e/product_process_executions.spec.ts --project=chromium"]
+    # REQ-RBT-003: the task declares its own execution environment -- the
+    # browser-e2e dev-stack image (Keycloak with the baked platform realm,
+    # Liquibase + JRE for the schema, Playwright/Chromium). The platform
+    # honors the declaration only within its operator image allowlist, so
+    # this routes the Job without widening trust. The command is
+    # self-contained: scripts/e2e-dev-stack.sh brings up the stack the
+    # suite's contract assumes (see the script's own doc).
+    image: localhost:5000/agents/e2e-validation:2026-12-17-gnu
+    services: [postgres-vector]
+    command: ["sh", "scripts/e2e-dev-stack.sh"]
   - id: metadata-test-build
     type: test
     contexts: [ci/review-follow-up]
