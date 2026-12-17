@@ -34,6 +34,10 @@ test("starts a product process from a change and shows its pinned execution", as
         usage: { attempts: 0, input_tokens: null, output_tokens: null, reported_cost_micros: null, input_tokens_reported: false, output_tokens_reported: false, cost_reported: false },
         checks: [],
         dev_evidence: [],
+        // The change view's acceptance block (CAG) reads these required
+        // fields; an older mock omitting them crashed the whole page.
+        required_scenario_checks: [],
+        required_scenarios: [],
       } });
     } else if (url.pathname === `/repos/${repoId}/product-processes`) {
       await route.fulfill({ json: [{

@@ -308,7 +308,7 @@ impl AgentGateway {
         // from the platform-collected log (before truncation), bind it to the
         // execution record. Storage failure degrades to a warning: the text
         // evidence path below is unaffected.
-        if let Some(ingestion) = verification_ingestion::ingest(execution_id, sha, image, &logs) {
+        if let Some(ingestion) = verification_ingestion::ingest(execution_id, sha, image, &logs, commands) {
             let row = VerificationManifestRow {
                 execution_id,
                 candidate_sha: sha.to_string(),

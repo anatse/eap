@@ -2188,7 +2188,8 @@ mod consolidation_archive_tests {
                         "",
                         1,
                         &run_output,
-                        &format!("{filter}: test\n"),
+                        &[filter.clone()],
+                        Vec::new(),
                     );
                     let manifest_json = serde_json::to_value(&built).unwrap();
                     let manifest_sha256 = verification_results::manifest_digest(&manifest_json);

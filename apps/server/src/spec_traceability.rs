@@ -1683,7 +1683,8 @@ mod tests {
             "spec",
             1,
             run_fixture,
-            list_fixture,
+            &verification_results::parse_list_output(list_fixture),
+            Vec::new(),
         );
         let manifest_json = serde_json::to_value(&manifest).expect("manifest serialization");
         let manifest_sha256 = verification_results::manifest_digest(&manifest_json);

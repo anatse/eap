@@ -93,22 +93,40 @@ export APP_BLOB_STORE_FS_ROOT=/tmp/e2e-blobs
 export APP_REPO_ROOT=/tmp/e2e-repos
 export APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080
 export APP_TLS_ENABLED=true
-./target/debug/server >"$LOGDIR/server.log" 2>&1 &
+# No embedding model bundle in the sandbox: the intelligence layer is off,
+# exactly like the dev stand's own default (this does not touch the tested
+# product-process paths; the server's startup model warm-up is gated on it).
+export APP_INTELLIGENCE_ENABLED=false
+# The profile's CARGO_BUILD_TARGET may add a target triple directory
+# (x86_64-unknown-linux-gnu) in front of debug/: resolve the built binary.
+SERVER_BIN=target/debug/server
+[ -x "$SERVER_BIN" ] || SERVER_BIN=$(ls target/*/debug/server 2>/dev/null | head -1)
+[ -n "$SERVER_BIN" ] && [ -x "$SERVER_BIN" ] || { echo "INFRA_FAILURE component=server reason=server_binary_not_found log_tail_follows" >&2; exit 72; }
+"$SERVER_BIN" >"$LOGDIR/server.log" 2>&1 &
 SERVER_PID=$!
 deadline=$(($(date +%s) + 180))
-until wget --no-check-certificate -q -O /dev/null --server-response https://127.0.0.1:8080/ 2>/dev/null; do
+# The readiness check asks the real health endpoint: GNU Wget2 (in the
+# -gnu image) exits 8 on a 4xx/5xx, and the bare root path answers 404.
+until wget --no-check-certificate -q -O /dev/null https://127.0.0.1:8080/healthz 2>/dev/null; do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "INFRA_FAILURE component=server reason=server_exited_before_serving log_tail_follows" >&2
-        tail -40 "$LOGDIR/server.log" >&2 || true
+        tail -6 "$LOGDIR/server.log" >&2 || true
         exit 72
     fi
-    [ "$(date +%s)" -lt "$deadline" ] || { echo "INFRA_FAILURE component=server reason=not_ready_within_180s log_tail_follows" >&2; tail -40 "$LOGDIR/server.log" >&2 || true; exit 72; }
+    [ "$(date +%s)" -lt "$deadline" ] || { echo "INFRA_FAILURE component=server reason=not_ready_within_180s log_tail_follows" >&2; tail -6 "$LOGDIR/server.log" >&2 || true; exit 72; }
     sleep 2
 done
 echo "E2E_STACK component=server status=ready"
 
 # --- 4. The browser E2E check itself (the declared command's own contract) -
+# The image's musl OpenSSL has no /musl/ssl/openssl.cnf; Vite's dev-server
+# certificate generation (`openssl req ...`) only needs a readable config.
+export OPENSSL_CONF=/dev/null
 cd web
 npm ci --no-audit --no-fund >"$LOGDIR/npm-ci.log" 2>&1 || { echo "INFRA_FAILURE component=npm-ci reason=npm_ci_failed log_tail_follows" >&2; tail -40 "$LOGDIR/npm-ci.log" >&2 || true; exit 73; }
 npx playwright install chromium >>"$LOGDIR/playwright-install.log" 2>&1 || { echo "INFRA_FAILURE component=playwright-install reason=install_failed log_tail_follows" >&2; tail -40 "$LOGDIR/playwright-install.log" >&2 || true; exit 73; }
-npx playwright test e2e/product_process_executions.spec.ts --project=chromium >"$LOGDIR/playwright-test.log" 2>&1
+if ! npx playwright test e2e/product_process_executions.spec.ts --project=chromium >"$LOGDIR/playwright-test.log" 2>&1; then
+    echo "E2E_TEST_FAILURE log_tail_follows" >&2
+    tail -40 "$LOGDIR/playwright-test.log" >&2 || true
+    exit 1
+fi
