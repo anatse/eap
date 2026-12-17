@@ -115,7 +115,7 @@ async fn intake_is_authenticated_idempotent_and_durable() {
     register_source(
         &pool,
         denied_source,
-        Uuid::new_v4(),
+        org_id,
         "not-allowed",
         &denied_token,
         false,
