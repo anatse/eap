@@ -93,6 +93,10 @@ export APP_BLOB_STORE_FS_ROOT=/tmp/e2e-blobs
 export APP_REPO_ROOT=/tmp/e2e-repos
 export APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080
 export APP_TLS_ENABLED=true
+# No embedding model bundle in the sandbox: the intelligence layer is off,
+# exactly like the dev stand's own default (news off does not touch the
+# tested product-process paths).
+export APP_INTELLIGENCE_ENABLED=false
 # The profile's CARGO_BUILD_TARGET may add a target triple directory
 # (x86_64-unknown-linux-gnu) in front of debug/: resolve the built binary.
 SERVER_BIN=target/debug/server
