@@ -47,6 +47,11 @@ RUN wget -q "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotsp
 
 ENV JAVA_HOME=/opt/java
 ENV PATH="/opt/liquibase:/opt/keycloak/bin:${JAVA_HOME}/bin:${PATH}"
+ENV CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu \
+    RUSTFLAGS="" \
+    ORT_LIB_PATH=/opt/onnxruntime \
+    ORT_SKIP_DOWNLOAD=1 \
+    CARGO_BUILD_JOBS=4
 
 # The whole Keycloak home must be writable by the Job's non-root user:
 # start-dev builds its Quarkus runner cache inside the install dir, not only

@@ -42,13 +42,15 @@ trap cleanup EXIT INT TERM
 run_step() {
     name=$1; logfile=$2; shift 2
     echo "E2E_STACK component=$name status=started"
-    if ! "$@" >"$logfile" 2>&1; then
+    if "$@" >"$logfile" 2>&1; then
+        echo "E2E_STACK component=$name status=done"
+    else
         status=$?
         echo "INFRA_FAILURE component=$name reason=step_failed_exit_$status log_tail_follows" >&2
         tail -40 "$logfile" >&2 || true
         exit $status
     fi
-    echo "E2E_STACK component=$name status=done"
+    fi
 }
 
 echo "E2E_STACK status=started"
@@ -93,7 +95,8 @@ export APP_BLOB_STORE_FS_ROOT=/tmp/e2e-blobs
 export APP_REPO_ROOT=/tmp/e2e-repos
 export APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080
 export APP_TLS_ENABLED=true
-./target/debug/server >"$LOGDIR/server.log" 2>&1 &
+SERVER_BIN="${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:-x86_64-unknown-linux-gnu}/debug/server"
+"$SERVER_BIN" >"$LOGDIR/server.log" 2>&1 &
 SERVER_PID=$!
 deadline=$(($(date +%s) + 180))
 until wget --no-check-certificate -q -O /dev/null --server-response https://127.0.0.1:8080/ 2>/dev/null; do
