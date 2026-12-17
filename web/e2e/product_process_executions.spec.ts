@@ -7,6 +7,7 @@ const contentSha = "8f".repeat(32);
 
 test("starts a product process from a change and shows its pinned execution", async ({ page }) => {
   await page.addInitScript(() => {
+    localStorage.setItem("platform.language", "en");
     sessionStorage.setItem("access_token", "ui-test-token");
     sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
   });
