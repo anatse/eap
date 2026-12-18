@@ -51,6 +51,7 @@ model-core = { workspace = true, features = ["admission"] }
 # trait/host object, never construct their own" shape every other
 # `AppState` field already follows.
 plugin = { workspace = true }
+pslc-reference = { path = "../../crates/pslc-reference" }
 # P3-4: real distributed tracing + structured logs, exported over
 # OTLP/gRPC to OpenObserve (`docker-compose.yml`'s `openobserve` service)
 # -- metrics deliberately deferred, user's call 2026-08-13. Versions

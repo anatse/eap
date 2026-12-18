@@ -6457,6 +6457,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pslc-reference"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pulley-interpreter"
 version = "48.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8016,6 +8029,7 @@ dependencies = [
  "opentelemetry_sdk",
  "plugin",
  "protobuf",
+ "pslc-reference",
  "rand 0.10.2",
  "rcgen",
  "rdkafka",
