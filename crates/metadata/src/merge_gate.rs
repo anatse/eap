@@ -170,12 +170,90 @@ pub fn blocking_check_contexts(checks: &[CheckRun], required_contexts: &[String]
     required_contexts.iter().filter(|context| context_has(context, is_pending)).cloned().collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GateDecision {
     pub allowed: bool,
     /// Empty iff `allowed` — one entry per real reason a caller should
     /// see, not collapsed into a single opaque message.
     pub reasons: Vec<String>,
+    /// REQ-UVE-011: the per-obligation explanation (one entry per required
+    /// check context, scenario obligation, and every other gate layer that
+    /// assembles one). Empty for the pure [`evaluate`] table itself —
+    /// callers with the richer facts (the authoritative server evaluation)
+    /// attach their own, so MCP and server explain the same decision from
+    /// the same evaluator instead of two mirrors drifting apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obligations: Vec<Obligation>,
+}
+
+/// REQ-UVE-011's own taxonomy for one gate obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationState {
+    /// A complete, current, successful result exists.
+    Satisfied,
+    /// The obligation is known but not yet covered (e.g. a scenario whose
+    /// check has not run).
+    Pending,
+    /// A run is in flight right now — coverage is on its way.
+    RunningCoverage,
+    /// Nothing has reported at all.
+    Missing,
+    /// A real, current failure exists (preserved, not hidden).
+    Failed,
+    /// A run is stuck pending past the staleness window.
+    Stale,
+    /// Results exist but not for this merge request's exact source SHA or
+    /// configuration — incompatible with this evaluation, never silently
+    /// reused.
+    Incompatible,
+}
+
+/// One explainable gate obligation: what is required, in which state it
+/// is, and a human-readable detail naming the concrete fact.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Obligation {
+    /// The gate layer that owns the obligation: `required_check`,
+    /// `ai_review`, `scenario`, `approvals`, `linked_task`, `review_task`.
+    pub kind: &'static str,
+    pub name: String,
+    pub state: ObligationState,
+    pub detail: String,
+}
+
+/// REQ-UVE-011: the per-required-check-context explanation, derived from
+/// the same facts as [`aggregate_required_check_state`] and
+/// [`blocking_check_contexts`] — never a second opinion about them. The
+/// mapping is CheckState's own: Passing → Satisfied, Pending (fresh) →
+/// RunningCoverage, Stale → Stale, Failing → Failed, Missing → Missing.
+pub fn required_check_obligations(checks: &[CheckRun], required_contexts: &[String], now: DateTime<Utc>) -> Vec<Obligation> {
+    let is_failing = |check: &&CheckRun| check.status == CheckStatus::Completed && check.conclusion != Some(CheckConclusion::Success);
+    let is_stale = |check: &&CheckRun| matches!(check.status, CheckStatus::Queued | CheckStatus::InProgress) && now - check.updated_at > STALENESS_WINDOW;
+    let is_pending = |check: &&CheckRun| matches!(check.status, CheckStatus::Queued | CheckStatus::InProgress) && now - check.updated_at <= STALENESS_WINDOW;
+
+    required_contexts
+        .iter()
+        .map(|context| {
+            let reported: Vec<&CheckRun> = checks.iter().filter(|check| check.context == *context).collect();
+            let (state, detail) = if reported.is_empty() {
+                (ObligationState::Missing, "no run has reported for this context".to_string())
+            } else if reported.iter().any(&is_failing) {
+                (ObligationState::Failed, "a completed run reports a non-success conclusion".to_string())
+            } else if reported.iter().any(&is_stale) {
+                (ObligationState::Stale, "a run is stuck pending past the staleness window".to_string())
+            } else if reported.iter().any(&is_pending) {
+                (ObligationState::RunningCoverage, "a run is in flight".to_string())
+            } else {
+                (ObligationState::Satisfied, "the latest completed run is successful".to_string())
+            };
+            Obligation {
+                kind: "required_check",
+                name: context.clone(),
+                state,
+                detail,
+            }
+        })
+        .collect()
 }
 
 /// The whole decision table. See the module's own doc for the real
@@ -223,7 +301,7 @@ pub fn evaluate(check_state: CheckState, approvals_satisfied: bool, human_approv
         CheckState::Missing => reasons.push(format!("required check(s) have not reported a result: {}", names())),
     }
 
-    GateDecision { allowed: reasons.is_empty(), reasons }
+    GateDecision { allowed: reasons.is_empty(), reasons, obligations: Vec::new() }
 }
 
 #[cfg(test)]

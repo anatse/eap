@@ -1155,6 +1155,75 @@ rules:
         reply["error"].is_object() || reply["result"]["isError"] == serde_json::json!(true)
     }
 
+    /// REQ-UVE-011 (EE-1 task 3.2, defect `21dcc54c`): the MCP mergeability
+    /// read and the REST mergeability read answer from the *one* server
+    /// evaluator — the same gate reasons and the same per-obligation
+    /// explanation for the same merge request, on a real blocked MR and
+    /// again once the required check reports success.
+    #[tokio::test]
+    async fn mcp_and_rest_report_the_same_merge_gate_state() {
+        let fx = MergeFixture::new("gateparity").await;
+        let (_, mr_id) = fx.branch_with_mr("parity", serde_json::json!([{ "path": "parity.txt", "content": "parity\n" }])).await;
+        fx.state
+            .branch_protection
+            .create_rule(Uuid::new_v4(), fx.repo_id, "main", false, false, 0, 0, &["architecture/conformance".to_string()], &[])
+            .await
+            .unwrap();
+
+        async fn rest_of(fx: &MergeFixture, mr_id: &str) -> serde_json::Value {
+            // REST reads accept a human PAT over Basic auth (the agent PAT
+            // of the fixture is MCP-only), same as the tag-rename test.
+            let user = format!("parity-reader-{}", Uuid::new_v4().simple());
+            bind_and_invalidate(&fx.state, fx.org_id, &user, metadata::Role::Developer, metadata::Effect::Allow).await;
+            let pat = auth::pat::create(&fx.state.db_pool, &user, "parity reader", None).await.unwrap();
+            let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", pat.token)));
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/repos/{}/merge-requests/{mr_id}", fx.repo_id))
+                .header("Authorization", basic)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = fx.app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .unwrap_or_else(|error| panic!("REST GET merge-requests returned {status}: {} ({error})", String::from_utf8_lossy(&body)))["mergeability"].clone()
+        }
+
+        async fn mcp_of(fx: &MergeFixture, mr_id: &str) -> serde_json::Value {
+            let feedback = fx
+                .call("get_merge_request_feedback", serde_json::json!({ "repo_id": fx.repo_id.as_uuid(), "mr_id": mr_id }))
+                .await;
+            feedback["result"]["structuredContent"]["mr"]["mergeability"].clone()
+        }
+
+        // Blocked: identical status, identical reasons, and the obligation
+        // explanation names the missing required check with its state.
+        let (rest_blocked, mcp_blocked) = (rest_of(&fx, &mr_id).await, mcp_of(&fx, &mr_id).await);
+        assert_eq!(rest_blocked["status"], serde_json::json!("GATE_BLOCKED"));
+        assert_eq!(rest_blocked, mcp_blocked, "MCP and REST must report the same blocked gate");
+        let obligations = &mcp_blocked["obligations"];
+        assert_eq!(
+            obligations[0]["name"], serde_json::json!("architecture/conformance"),
+            "the explanation names the concrete missing context, got {mcp_blocked}"
+        );
+        assert_eq!(obligations[0]["state"], serde_json::json!("missing"));
+        assert_eq!(obligations[0]["kind"], serde_json::json!("required_check"));
+
+        // The required check reports success: both surfaces flip to
+        // MERGEABLE together, still from the one evaluator.
+        let tip = fx.tip("parity").await;
+        fx.state
+            .check_runs
+            .upsert_check_run(fx.repo_id, &common::Oid::new(tip.clone()).unwrap(), "architecture/conformance", metadata::CheckStatus::Completed, Some(metadata::CheckConclusion::Success), serde_json::json!({}), None, &[])
+            .await
+            .unwrap();
+        let (rest_ok, mcp_ok) = (rest_of(&fx, &mr_id).await, mcp_of(&fx, &mr_id).await);
+        assert_eq!(rest_ok["status"], serde_json::json!("MERGEABLE"), "{rest_ok}");
+        assert_eq!(rest_ok, mcp_ok, "MCP and REST must report the same mergeable state");
+    }
+
+
     fn written(path: &str, content: &[u8]) -> git::FileOp {
         git::FileOp::Write { path: path.into(), mode: git::FileMode::Regular, content: content.to_vec() }
     }

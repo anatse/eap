@@ -196,6 +196,7 @@ pub use run_secrets::RunSecretMasker;
 mod types;
 pub use types::*;
 mod gateway;
+pub use gateway::AuthoritativeMergeGate;
 mod tools;
 pub use tools::validation_cancel::{cancel_validation_execution, CancelledValidation};
 pub use tools::change_write::{AutomaticValidationStart, AUTOMATIC_VALIDATION_MAX_ACTIVE, validation_concurrency_limit};
@@ -714,6 +715,13 @@ pub struct AgentGateway {
     git_backend: Arc<dyn GitBackend>,
     search_index: Arc<search::CommitSearchIndex>,
     merge_requests: Arc<dyn MergeRequestRepository>,
+    /// REQ-UVE-011 (EE-1 task 3.2, defect `21dcc54c`): the server's own
+    /// authoritative gate evaluation, injected at the composition root so
+    /// MCP answers mergeability from the same evaluator as REST instead of
+    /// an input-gathering mirror that silently misses gate layers.
+    /// `None` keeps the historical mirror fallback (tests, background
+    /// tasks that never answer mergeability reads).
+    authoritative_gate: Option<Arc<dyn AuthoritativeMergeGate>>,
     /// Branch protection is part of the same Merge Gate facts exposed by
     /// `apps/server`; the feedback read uses its effective rules so an agent
     /// sees the same approval requirements as a human merge attempt.
@@ -1319,11 +1327,20 @@ fn parse_task_result_markers(logs: &str) -> Vec<TaskResultMarker> {
     logs.lines().filter_map(parse_task_result_line).collect()
 }
 
-/// A failed Job proves a declared check failure only if its selected task actually ran and exited unsuccessfully.
+/// A failed Job proves a scenario failure only if its selected task actually ran and failed.
+/// shortcut: uses the existing libtest evidence parser, extend it when another runner supplies structured test results.
 pub fn validation_task_failed(logs: &str, task_id: &str) -> bool {
     let mut markers = logs.lines().filter_map(parse_task_result_line).filter(|marker| marker.id == task_id);
     let started = markers.any(|marker| marker.status == TaskMarkerStatus::Started);
-    started && markers.next().is_some_and(|marker| marker.status == TaskMarkerStatus::Failure && marker.exit_code.is_some_and(|code| code != 0))
+    started && markers.next().is_some_and(|marker| {
+        marker.status == TaskMarkerStatus::Failure
+            && marker.exit_code.is_some_and(|code| {
+                matches!(
+                    agent_controller_core::evidence::evidence_verdict(code, &task_logs_slice(logs, task_id)),
+                    agent_controller_core::evidence::EvidenceVerdict::Red(_)
+                )
+            })
+    })
 }
 
 /// How long an execution may run before the platform ends it as `timed_out` (durable-validation-runtime REQ-VAL-004). The operator
