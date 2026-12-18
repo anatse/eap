@@ -107,9 +107,9 @@ tasks:
         let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
         let sha = common::Oid::new("a".repeat(40)).unwrap();
         let commands = vec![
-            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()], runner: None, services: Vec::new() },
-            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new(), runner: None, services: Vec::new() },
-            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new() },
+            ValidationCommand { id: "build".into(), task_type: "build".into(), command: vec!["true".into()], contexts: vec!["ci/scenario/build".into()], runner: None, services: Vec::new(), image: None },
+            ValidationCommand { id: "test".into(), task_type: "test".into(), command: vec!["false".into()], contexts: Vec::new(), runner: None, services: Vec::new(), image: None },
+            ValidationCommand { id: "package".into(), task_type: "package".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new(), image: None },
         ];
         // The script (`validation_commands_script`) exits after the first failing task, so
         // `package` is declared but never actually runs -- no marker for it at all.
@@ -153,7 +153,7 @@ tasks:
             .unwrap();
         let check_runs: Arc<dyn CheckRunRepository> = Arc::new(metadata::PostgresCheckRunRepository::new(pool));
         let sha = common::Oid::new("a".repeat(40)).unwrap();
-        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new() }];
+        let commands = vec![ValidationCommand { id: "legacy-verify".into(), task_type: "legacy".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: Vec::new(), image: None }];
         let logs = "TASK_RESULT id=legacy-verify type=legacy status=started ts=1000\nverify output\nTASK_RESULT id=legacy-verify type=legacy status=success ts=1001\n";
         let job_started_at = chrono::DateTime::from_timestamp(1000, 0).unwrap();
         let job_finished_at = chrono::DateTime::from_timestamp(1001, 0).unwrap();

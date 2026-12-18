@@ -15,6 +15,7 @@ members = [
     "crates/intelligence",
     "crates/metadata",
     "crates/verification-results",
+    "crates/pslc-reference",
     "crates/rig-runtime",
     "crates/model-core",
     "crates/plugin",

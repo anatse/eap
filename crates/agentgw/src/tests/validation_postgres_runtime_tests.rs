@@ -8,7 +8,7 @@
         services: &[validation_services::ResolvedValidationService],
         build_profile: Option<validation_build_profiles::ValidationBuildProfile>,
     ) -> serde_json::Value {
-        let commands = vec![ValidationCommand { id: "probe".into(), task_type: "test".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: vec!["postgres-vector".into()] }];
+        let commands = vec![ValidationCommand { id: "probe".into(), task_type: "test".into(), command: vec!["true".into()], contexts: Vec::new(), runner: None, services: vec!["postgres-vector".into()], image: None }];
         serde_json::to_value(build_validation_job(ValidationJobSpec {
             job_name: "validation-postgres-probe",
             repo_id: Uuid::from_u128(1),
@@ -98,7 +98,7 @@
                 "healthy" => vec!["sh".into(), "-c".into(), "deadline=$(($(date +%s) + 120)); while [ ! -f /tmp/workspace/.validation-ready ]; do test $(date +%s) -lt $deadline || exit 72; sleep 1; done; cargo test --locked -p test-support --lib isolated_validation_postgres_applies_real_migrations -- --ignored --nocapture".into()],
                 _ => vec!["sh".into(), "-c".into(), "echo VALIDATION_MAIN_REACHED; exit 23".into()],
             };
-            let commands = vec![ValidationCommand { id: format!("postgres-{case}"), task_type: "test".into(), command, contexts: Vec::new(), runner: None, services: vec!["postgres-vector".into()] }];
+            let commands = vec![ValidationCommand { id: format!("postgres-{case}"), task_type: "test".into(), command, contexts: Vec::new(), runner: None, services: vec!["postgres-vector".into()], image: None }];
             let services = vec![validation_services::ResolvedValidationService { name: "postgres-vector".into(), image: image.clone() }];
             let name = format!("validation-pg-{case}-{}", Uuid::new_v4().simple());
             let mut job = serde_json::to_value(build_validation_job(ValidationJobSpec {

@@ -26,6 +26,7 @@ const ROUTE_FILES: &[(&str, &str)] = &[
     ("repositories.rs", include_str!("../routes/repositories.rs")),
     ("review.rs", include_str!("../routes/review.rs")),
     ("spec.rs", include_str!("../routes/spec.rs")),
+    ("pslc-intake.rs", include_str!("../../../../crates/pslc-reference/src/intake.rs")),
 ];
 
 const GOLDEN: &str = include_str!("golden/route_table.txt");

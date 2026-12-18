@@ -43,6 +43,7 @@
                 contexts: task.contexts,
                 runner: task.runner,
                 services: task.services,
+                image: task.image,
             })
             .collect();
 

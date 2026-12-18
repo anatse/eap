@@ -7,6 +7,7 @@ const contentSha = "8f".repeat(32);
 
 test("starts a product process from a change and shows its pinned execution", async ({ page }) => {
   await page.addInitScript(() => {
+    localStorage.setItem("platform.language", "en");
     sessionStorage.setItem("access_token", "ui-test-token");
     sessionStorage.setItem("access_token_expires_at", String(Date.now() + 60_000));
   });
@@ -33,9 +34,14 @@ test("starts a product process from a change and shows its pinned execution", as
         blockers: [],
         usage: { attempts: 0, input_tokens: null, output_tokens: null, reported_cost_micros: null, input_tokens_reported: false, output_tokens_reported: false, cost_reported: false },
         checks: [],
+        required_scenario_checks: [],
         dev_evidence: [],
+        // The change view's acceptance block (CAG) reads these required
+        // fields; an older mock omitting them crashed the whole page.
+        required_scenario_checks: [],
+        required_scenarios: [],
       } });
-    } else if (url.pathname === `/repos/${repoId}/product-processes`) {
+    } else if (url.pathname.endsWith(`/repos/${repoId}/product-processes`)) {
       await route.fulfill({ json: [{
         slug: "ai-product-lifecycle",
         schema_version: 1,
