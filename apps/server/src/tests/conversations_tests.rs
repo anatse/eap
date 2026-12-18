@@ -55,6 +55,137 @@ use super::*;
         assert!(status.is_success(), "an exploration asks its explorer: {status} {body}");
     }
 
+    /// system-development-context 2.3: starting from an inherited catalog pins its source and target
+    /// on a fresh intent session without copying approvals or queued proposal work.
+    #[tokio::test]
+    async fn an_inherited_change_starts_a_pinned_intent_without_copying_workflow_state() {
+        let fixture = proposal_fixture(false).await;
+        let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+        let repo = fixture.repo_id;
+        let bare = fixture.state.storage.repo_dir(repo);
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let temp_path = temp.path().to_str().unwrap();
+        run_git(
+            &["clone", bare.to_str().unwrap(), checkout.to_str().unwrap()],
+            temp_path,
+        )
+        .await;
+        let checkout_path = checkout.to_str().unwrap();
+        run_git(&["config", "user.email", "test@example.com"], checkout_path).await;
+        run_git(&["config", "user.name", "Test"], checkout_path).await;
+        let change_dir = checkout.join("openspec/changes/inherited-demo");
+        std::fs::create_dir_all(&change_dir).unwrap();
+        std::fs::write(
+            change_dir.join("proposal.md"),
+            "# Inherited demo\n\nA legacy proposal.\n",
+        )
+        .unwrap();
+        run_git(
+            &["add", "openspec/changes/inherited-demo/proposal.md"],
+            checkout_path,
+        )
+        .await;
+        run_git(
+            &["commit", "-m", "seed inherited OpenSpec proposal"],
+            checkout_path,
+        )
+        .await;
+        let source_sha = rev_parse(checkout_path, "HEAD").await;
+        run_git(&["push", "origin", "HEAD:refs/heads/main"], checkout_path).await;
+        run_git(
+            &["push", "origin", "HEAD:refs/heads/release/2.4"],
+            checkout_path,
+        )
+        .await;
+
+        let source_ref = "refs/heads/release/2.4";
+        let target_ref = "refs/heads/main";
+        let (status, session) = post_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{repo}/conversations"),
+            serde_json::json!({
+                "title": "Continue inherited demo",
+                "mode": "intent",
+                "client_key": "inherited-demo:release-2.4",
+                "spec_sha": source_sha,
+                "inherited_source": {
+                    "target_ref": target_ref,
+                    "source_ref": source_ref,
+                    "source_sha": source_sha,
+                    "source_path": "openspec/changes/inherited-demo/"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the inherited catalog entry starts: {session}"
+        );
+        assert_eq!(session["mode"], "intent");
+        assert_eq!(session["spec_sha"], source_sha);
+
+        let session_id = session["id"].as_str().unwrap();
+        let (status, events) = get_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/repos/{repo}/conversations/{session_id}/events"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{events}");
+        let events = events.as_array().unwrap();
+        let provenance = events
+            .iter()
+            .find(|event| event["kind"] == "provenance")
+            .expect("the source pin is durable");
+        assert_eq!(provenance["payload"]["action"], "inherited_source_pinned");
+        assert_eq!(
+            provenance["payload"]["source_repo_id"],
+            repo.as_uuid().to_string()
+        );
+        assert_eq!(provenance["payload"]["source_ref"], source_ref);
+        assert_eq!(provenance["payload"]["source_sha"], source_sha);
+        assert_eq!(
+            provenance["payload"]["source_path"],
+            "openspec/changes/inherited-demo/"
+        );
+        assert_eq!(provenance["payload"]["target_ref"], target_ref);
+        assert_eq!(provenance["payload"]["target_sha_at_start"], source_sha);
+        let context = events
+            .iter()
+            .find(|event| event["kind"] == "message")
+            .expect("the inherited documents enter the intent");
+        assert!(
+            context["payload"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("не переноси задачи, approvals, evidence, workspace или статусы")
+        );
+
+        let session_id: Uuid = session_id.parse().unwrap();
+        let approvals: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM conversation_version_approval WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        let requests: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM conversation_proposal_request WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (approvals, requests),
+            (0, 0),
+            "the inherited source adds no old approval or queued proposal request"
+        );
+    }
+
     /// public-dialogs 1.2 (REQ-DLG-017): the answer about a conversation says whether it is private or public -- in the answer to its creation, to
     /// reading it, and in the list -- for a conversation made now and for one that existed before the column. The word is the table's, not a
     /// constant of the answer: a conversation made public in the table is public in all three.
