@@ -3547,4 +3547,14 @@ pub struct ReviewFixCheckout {
     pub merge_request_id: String,
     pub source_branch: String,
     pub head_sha: String,
+    #[serde(default)]
+    pub evidence_execution_id: Option<String>,
+    #[serde(default)]
+    pub evidence_commands: Vec<Vec<String>>,
+}
+
+impl ReviewFixCheckout {
+    pub fn has_server_evidence(&self) -> bool {
+        self.evidence_execution_id.is_some() && !self.evidence_commands.is_empty()
+    }
 }

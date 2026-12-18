@@ -12,6 +12,8 @@ pub(crate) struct ReviewFixCheckout {
     merge_request_id: Uuid,
     source_branch: String,
     head_sha: String,
+    evidence_execution_id: Option<Uuid>,
+    evidence_commands: sqlx::types::Json<Vec<Vec<String>>>,
 }
 
 pub(crate) async fn checkout_for_run(
@@ -19,11 +21,19 @@ pub(crate) async fn checkout_for_run(
     run_id: Uuid,
 ) -> Result<Option<ReviewFixCheckout>, Error> {
     sqlx::query_as(
-        "SELECT mr.id AS merge_request_id, mr.source_branch, review.head_sha
+        "SELECT mr.id AS merge_request_id, mr.source_branch, review.head_sha,
+                attempt.evidence_execution_id,
+                COALESCE((
+                    SELECT jsonb_agg(item.value->'command' ORDER BY item.ordinality)
+                    FROM jsonb_array_elements(COALESCE(evidence.manifest->'commands', '[]'::jsonb))
+                         WITH ORDINALITY AS item(value, ordinality)
+                    WHERE jsonb_typeof(item.value->'command') = 'array'
+                ), '[]'::jsonb) AS evidence_commands
          FROM ai_review_fix_attempt attempt
          JOIN ai_review_finding finding ON finding.comment_id = attempt.finding_comment_id
          JOIN ai_review_run review ON review.id = finding.review_run_id
          JOIN merge_request mr ON mr.id = review.mr_id
+         LEFT JOIN validation_execution evidence ON evidence.id = attempt.evidence_execution_id
          WHERE attempt.agent_run_id = $1",
     )
     .bind(run_id)
@@ -42,13 +52,14 @@ struct FixCandidate {
     head_sha: String,
     base_sha: String,
     requirement_id: Option<String>,
+    file_path: Option<String>,
     human_confirmed: bool,
     follow_up_task_id: Uuid,
 }
 
 const CURRENT_FINDINGS: &str = "
     SELECT finding.comment_id, mr.id AS mr_id, finding.fingerprint, mr.source_branch,
-           mr.target_branch, review.head_sha, review.base_sha, finding.requirement_id,
+           mr.target_branch, review.head_sha, review.base_sha, finding.requirement_id, comment.file_path,
            finding.confirmed_at IS NOT NULL AS human_confirmed,
            follow_up.task_id AS follow_up_task_id
     FROM ai_review_run review
@@ -116,19 +127,31 @@ async fn admission_evidence(
     if candidate.human_confirmed {
         return Ok(None);
     }
-    let proof = agentgw::review_evidence::scenario_failures(tx, repo, &candidate.head_sha)
+    let proof = agentgw::review_evidence::scenario_failures(&mut *tx, repo, &candidate.head_sha)
         .await?
         .into_iter()
         .find(|failure| {
             candidate.requirement_id.as_deref() == Some(failure.requirement_id.as_str())
         });
-    proof
-        .map(|failure| Some(failure.execution_id))
-        .ok_or_else(|| {
-            Error::Conflict(
-                "the finding lacks confirmation or a failed scenario on its head".into(),
-            )
-        })
+    if let Some(failure) = proof {
+        return Ok(Some(failure.execution_id));
+    }
+    let graph = if let Some(path) = candidate.file_path.as_deref() {
+        let sha = common::Oid::new(candidate.head_sha.clone())
+            .map_err(|error| Error::Other(format!("invalid review head SHA: {error}")))?;
+        state.git_backend.read_blob_at_path(repo, sha, ".platform/tasks.yaml").await?
+            .map(|bytes| (path.to_owned(), bytes))
+    } else {
+        None
+    };
+    if let Some((path, graph)) = graph
+        && let Some(execution_id) = agentgw::review_evidence::declared_check_failures(
+            &mut *tx, repo, &candidate.head_sha, &graph, &path,
+        ).await?.into_iter().next()
+    {
+        return Ok(Some(execution_id));
+    }
+    Err(Error::Conflict("the finding lacks confirmation or a failed declared check on its head".into()))
 }
 
 async fn cycle_allows_attempt(

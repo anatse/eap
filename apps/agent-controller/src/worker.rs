@@ -2408,7 +2408,7 @@ fn tail(text: &str, limit: usize) -> &str {
     &text[start..]
 }
 
-use agent_controller_core::evidence::{check_output_is_compile_error, evidence_verdict, EvidenceVerdict};
+use agent_controller_core::evidence::{check_output_is_compile_error, evidence_verdict, EvidenceVerdict, TestTally};
 
 /// REQ-ACI-011: the class of an attempt whose check failed, from what the attempt did. Nothing edited
 /// says why (refused calls, an exhausted budget, or simply no call); something edited is judged by
@@ -2452,6 +2452,17 @@ pub const DEFAULT_EVIDENCE_TEST_COMMAND: &str = "cargo test -p {package} {name}"
 struct EvidenceTest {
     package: String,
     name: String,
+}
+
+fn declared_check_verdict(exit_code: i32, output: &str, declared: bool) -> EvidenceVerdict {
+    if !declared {
+        return evidence_verdict(exit_code, output);
+    }
+    if exit_code == 0 {
+        EvidenceVerdict::Green(TestTally { passed: 1, failed: 0 })
+    } else {
+        EvidenceVerdict::Red(TestTally { passed: 0, failed: 1 })
+    }
 }
 
 /// One declared check of the task as the platform ran it on the attempt's base (ACI28 path B).
@@ -3539,7 +3550,7 @@ impl Worker {
     /// non-zero exit code, even when the runner itself exited 0 on a filter that matched nothing.
     /// Each evidence entry is one test with the commands it needs (a declared check's repository
     /// task and its dependencies), run in order; every entry must be green.
-    async fn run_check(&self, evidence: &[Vec<Vec<String>>]) -> Result<(i32, String, Option<EvidenceVerdict>)> {
+    async fn run_check(&self, evidence: &[Vec<Vec<String>>], declared_check: bool) -> Result<(i32, String, Option<EvidenceVerdict>)> {
         use std::sync::atomic::Ordering::SeqCst;
         // The rungs, lowest first: each proof stage, the evidence tests together, the full check.
         self.check_tiers.store(self.config.proof_stages.len() + usize::from(!evidence.is_empty()) + 1, SeqCst);
@@ -3561,7 +3572,7 @@ impl Worker {
                     break;
                 }
             }
-            let verdict = evidence_verdict(exit_code, &output);
+            let verdict = declared_check_verdict(exit_code, &output, declared_check);
             if !matches!(verdict, EvidenceVerdict::Green(_)) {
                 self.check_rank.fetch_max(passed, SeqCst);
                 return Ok((if exit_code == 0 { 1 } else { exit_code }, output, Some(verdict)));
@@ -4126,6 +4137,10 @@ impl CodingStages<'_> {
     /// ACI28 path A: the model writes the task's evidence test and names it. Its edits are the test,
     /// not the task's change, and the name it gives is what `prove_red` and `verify` run.
     async fn write_test_stage(&mut self) -> Result<StageFlow> {
+        if self.worker.config.review_fix.as_ref().is_some_and(agent_controller_core::ReviewFixCheckout::has_server_evidence) {
+            self.worker.emit(HarnessEvent::StageSkipped { stage: "write_test".into(), reason: "the server bound a failed declared check on the exact review head".into() });
+            return Ok(StageFlow::Continue);
+        }
         if !self.ensure_declared().await?.is_empty() {
             self.worker.emit(HarnessEvent::StageSkipped { stage: "write_test".into(), reason: "the task declares its evidence check".into() });
             return Ok(StageFlow::Continue);
@@ -4458,6 +4473,14 @@ impl CodingStages<'_> {
     }
 
     async fn prove_red_once(&mut self) -> Result<StageFlow> {
+        if let Some(fix) = self.worker.config.review_fix.as_ref().filter(|fix| fix.has_server_evidence()) {
+            self.red_seen = true;
+            self.messages.push(json!({ "role": "user", "content": format!(
+                "The platform verified that declared check execution {} failed on this exact review head. Fix the reported issue; the same declared checks will run again after your edit.",
+                fix.evidence_execution_id.as_deref().unwrap_or_default(),
+            ) }));
+            return Ok(StageFlow::Continue);
+        }
         if !self.evidence_tests.is_empty() {
             return self.prove_listed_red().await;
         }
@@ -4839,13 +4862,15 @@ impl agent_controller_core::stages::StageHost for CodingStages<'_> {
                     });
                 }
                 let listed_tests: Vec<Vec<Vec<String>>> = self.evidence_tests.iter().filter_map(|test| self.command_of_new_test(test).ok()).map(|command| vec![command]).collect();
+                let server_declared_check = self.worker.config.review_fix.as_ref().is_some_and(agent_controller_core::ReviewFixCheckout::has_server_evidence);
                 let evidence: Vec<Vec<Vec<String>>> = match (self.declared.as_deref(), self.evidence.as_ref()) {
                     (Some(declared), _) if !declared.is_empty() => declared.iter().map(|check| check.commands.clone()).collect(),
+                    _ if server_declared_check => self.worker.config.review_fix.as_ref().map(|fix| vec![fix.evidence_commands.clone()]).unwrap_or_default(),
                     _ if !listed_tests.is_empty() => listed_tests,
                     (_, Some(test)) => vec![vec![evidence_command(&self.worker.config.evidence_test_command, test)]],
                     _ => Vec::new(),
                 };
-                let (check_exit, check_output, verdict) = self.worker.run_check(&evidence).await?;
+                let (check_exit, check_output, verdict) = self.worker.run_check(&evidence, server_declared_check).await?;
                 // The state this check judged, with the rung it reached: what the next attempt of the chain may
                 // start from (REQ-ACI-014). Losing it only costs the rollback, never the attempt.
                 if let Err(error) = self.checkpoint("verification").await {
@@ -5683,7 +5708,7 @@ mod tests {
             vec!["sh".into(), "-c".into(), "echo SHOULD_NOT_RUN".into()],
         );
 
-        let (exit_code, output, _) = worker.run_check(&[]).await.unwrap();
+        let (exit_code, output, _) = worker.run_check(&[], false).await.unwrap();
 
         assert_eq!(exit_code, 1);
         assert!(output.contains("BUILD_ERROR"), "{output}");
@@ -5784,7 +5809,7 @@ mod tests {
             vec!["sh".into(), "-c".into(), "echo ALL_GOOD".into()],
         );
 
-        let (exit_code, output, _) = worker.run_check(&[]).await.unwrap();
+        let (exit_code, output, _) = worker.run_check(&[], false).await.unwrap();
 
         assert_eq!(exit_code, 0);
         assert!(output.contains("ALL_GOOD"), "{output}");
@@ -7287,6 +7312,8 @@ mod tests {
             merge_request_id: "existing-review-mr".into(),
             source_branch: "feature".into(),
             head_sha: worker.head_sha().await.unwrap(),
+            evidence_execution_id: None,
+            evidence_commands: Vec::new(),
         });
         worker.mcp = super::McpBridge::new(&worker.config).unwrap();
         fs::write(workspace.join("src/lib.rs"), "pub const VALUE: u8 = 2;\n").unwrap();
@@ -7684,14 +7711,14 @@ mod tests {
         worker.config.platform_url = platform;
         worker.mcp = super::McpBridge::new(&worker.config).unwrap();
         worker.config.allowed_commands = vec!["sh".into(), "git".into()];
-        assert_eq!(worker.run_check(&[]).await.unwrap().0, 1);
+        assert_eq!(worker.run_check(&[], false).await.unwrap().0, 1);
         assert_eq!(worker.check_rank.load(std::sync::atomic::Ordering::SeqCst), 1);
         // A later attempt that breaks the build does not lower what the workspace reached.
         worker.config.proof_stages = vec![bad(), ok()];
-        assert_eq!(worker.run_check(&[]).await.unwrap().0, 1);
+        assert_eq!(worker.run_check(&[], false).await.unwrap().0, 1);
         assert_eq!(worker.check_rank.load(std::sync::atomic::Ordering::SeqCst), 1, "a worse check never lowers the rung");
         worker.config.proof_stages = vec![ok(), ok()];
-        assert_eq!(worker.run_check(&[]).await.unwrap().0, 0);
+        assert_eq!(worker.run_check(&[], false).await.unwrap().0, 0);
         assert_eq!(worker.check_rank.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         worker.checkpoint_workspace("verification").await.unwrap();
@@ -7825,6 +7852,27 @@ mod tests {
         assert_eq!(evidence_verdict(101, "error[E0425]: cannot find function `ghost`\nerror: could not compile `fixture`"), EvidenceVerdict::CompileError);
         assert_eq!(evidence_verdict(1, "segmentation fault"), EvidenceVerdict::Unproven);
         assert_eq!(evidence_verdict(0, "all good, trust me"), EvidenceVerdict::Unproven);
+        assert_eq!(super::declared_check_verdict(0, "TASK_RESULT id=status-messages status=success exit_code=0", true), EvidenceVerdict::Green(TestTally { passed: 1, failed: 0 }));
+        assert_eq!(super::declared_check_verdict(1, "TASK_RESULT id=status-messages status=failure exit_code=1", true), EvidenceVerdict::Red(TestTally { passed: 0, failed: 1 }));
+        assert_eq!(super::declared_check_verdict(0, "all good, trust me", false), EvidenceVerdict::Unproven);
+    }
+
+    #[tokio::test]
+    async fn a_server_declared_shell_check_uses_its_exit_status_after_the_edit() {
+        use agent_controller_core::evidence::{EvidenceVerdict, TestTally};
+        let workspace = unique_workspace("review-fix-declared-check");
+        fs::create_dir_all(&workspace).unwrap();
+        let worker = worker_with_check_stages(workspace.clone(), Vec::new(), vec!["sh".into(), "-c".into(), "exit 0".into()]);
+        let command = vec!["sh".into(), "-c".into(), "exit 0".into()];
+        let (exit_code, _, verdict) = worker.run_check(&[vec![command]], true).await.unwrap();
+        assert_eq!(exit_code, 0);
+        assert_eq!(verdict, None);
+
+        let failing = vec!["sh".into(), "-c".into(), "exit 1".into()];
+        let (exit_code, _, verdict) = worker.run_check(&[vec![failing]], true).await.unwrap();
+        assert_eq!(exit_code, 1);
+        assert_eq!(verdict, Some(EvidenceVerdict::Red(TestTally { passed: 0, failed: 1 })));
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     /// Only a plain name and an explicit, reasoned `test: null` are read; everything else names nothing.
@@ -8375,6 +8423,31 @@ mod tests {
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{reply}: the edit stage must not run");
             fs::remove_dir_all(workspace).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_bound_review_check_replaces_the_worker_authored_red_test() {
+        use agent_controller_core::{stages::run_stages, ProcessStageKind::{Model, Platform}};
+        let workspace = cargo_fixture("review-fix-server-evidence", FIXTURE_LIB);
+        let (url, hits) = mock_model(Vec::new()).await;
+        let mut worker = evidence_worker_with_platform(workspace.clone(), &url).await;
+        worker.config.review_fix = Some(super::ReviewFixCheckout {
+            merge_request_id: "mr".into(),
+            source_branch: "feature".into(),
+            head_sha: "head".into(),
+            evidence_execution_id: Some("execution".into()),
+            evidence_commands: vec![vec!["sh".into(), "-c".into(), "test -f src/lib.rs".into()]],
+        });
+        let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
+        let process = process_of(vec![stage_of("write_test", Model, &["write_test"]), stage_of("prove_red", Platform, &[])]);
+
+        let trace = run_stages(&process, &mut host).await.unwrap();
+
+        assert_eq!(trace.ran, ["write_test", "prove_red"]);
+        assert!(host.red_seen);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "server proof means the worker must not invent a test");
+        assert!(host.messages.iter().any(|message| message["content"].as_str().is_some_and(|text| text.contains("execution"))));
+        fs::remove_dir_all(workspace).unwrap();
     }
 
     /// A write_test stage that explores until its rounds are gone must not look like a model that named nothing: the class is
