@@ -1260,6 +1260,20 @@ impl AgentGateway {
             }
         }
 
+        let inherited_ref = events
+            .iter()
+            .find(|event| {
+                event.kind == "provenance"
+                    && event.client_event_id == "inherited-source:v1"
+                    && action_of(event).as_deref() == Some("inherited_source_pinned")
+            })
+            .map(|event| {
+                event.payload.get("target_ref").and_then(serde_json::Value::as_str)
+                    .filter(|reference| reference.starts_with("refs/heads/"))
+                    .ok_or_else(|| McpError::invalid_request("invalid pinned inherited proposal target", None))
+            })
+            .transpose()?;
+        let inherited_branch = inherited_ref.and_then(|reference| reference.strip_prefix("refs/heads/"));
         let (parent, existing_merge_request_id) = match &existing_tip {
             None if followed.is_some() && !amendment => {
                 return Err(McpError::invalid_request(
@@ -1267,7 +1281,7 @@ impl AgentGateway {
                     None,
                 ));
             }
-            None => (self.resolve_ref(repo_id, "").await?, None),
+            None => (self.resolve_ref(repo_id, inherited_ref.unwrap_or_default()).await?, None),
             Some(tip) => {
                 // The deterministic branch ties every revision to the one merge request its
                 // first successful submission opened -- found in this same conversation's own
@@ -1308,6 +1322,12 @@ impl AgentGateway {
                                 "the existing proposal's merge request is {:?}, not open; a revision cannot land on it",
                                 mr.status
                             ),
+                            None,
+                        ));
+                    }
+                    if inherited_branch.is_some_and(|target| mr.target_branch != target) {
+                        return Err(McpError::invalid_request(
+                            "the existing proposal merge request does not target the pinned inherited line",
                             None,
                         ));
                     }
@@ -1393,7 +1413,7 @@ impl AgentGateway {
                         OpenMergeRequestSpec {
                             repo_id,
                             source_branch: &branch,
-                            target_branch: None,
+                            target_branch: inherited_branch,
                             stacked_on_mr_id: None,
                             title: &title,
                             description: &description,

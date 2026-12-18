@@ -141,6 +141,13 @@ pub struct MergeabilityInfo {
     pub conflicting_paths: Vec<String>,
     /// Non-empty only when `status == "GATE_BLOCKED"`.
     pub gate_reasons: Vec<String>,
+    /// REQ-UVE-011 (EE-1 task 3.2): the per-obligation explanation of the
+    /// same gate decision, mirrored from REST's `MergeabilityDecision` —
+    /// the injected server evaluator produces both sides. Typed as JSON
+    /// values here because the schema layer (`schemars`) lives on this
+    /// crate's side while the canonical type lives in `metadata`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obligations: Vec<serde_json::Value>,
     pub blocked_by_base: Option<BlockedByBaseInfo>,
 }
 

@@ -452,4 +452,7 @@ pub(crate) fn plain_agent_gateway(state: &AppState) -> agentgw::AgentGateway {
     .with_agent_run_budget_config(state.agent_run_budget_config)
     .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
     .with_agent_run_grant_ttl_seconds(state.agent_run_grant_ttl_seconds)
+    // REQ-UVE-011 (EE-1 task 3.2): the background gateway answers the gate
+    // from the same server evaluator as REST and the mounted MCP route.
+    .with_authoritative_merge_gate(Arc::new(crate::merge_requests::ServerAuthoritativeMergeGate(state.clone())))
 }

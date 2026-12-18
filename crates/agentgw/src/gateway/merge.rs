@@ -2,6 +2,22 @@
 
 use crate::*;
 
+/// REQ-UVE-011 (EE-1 task 3.2, defect `21dcc54c`): the authoritative
+/// server-side merge gate evaluation, injected by the composition root.
+/// This crate's own mirror of the gate input-gathering cannot call
+/// `apps/server::merge_requests::evaluate_merge_gate_for` (wrong
+/// dependency direction), so it silently missed whole gate layers (the
+/// managed AI-review check, the required OpenSpec acceptance blockers) and
+/// an agent's mergeability read disagreed with the server's answer for the
+/// same merge request. With the injection both sides answer from the *one*
+/// evaluator — there is no second evaluator to drift (the task's own
+/// trap); the mirror below stays only as the fallback for composition
+/// roots that inject nothing.
+#[async_trait::async_trait]
+pub trait AuthoritativeMergeGate: Send + Sync {
+    async fn evaluate(&self, mr: &metadata::MergeRequest) -> Result<metadata::merge_gate::GateDecision, String>;
+}
+
 impl AgentGateway {
     /// Mirrors `apps/server::merge_requests::evaluate_merge_gate_for`
     /// exactly (same field names on the same shared repository traits) --
@@ -10,6 +26,13 @@ impl AgentGateway {
     /// user-reported: this crate's own `mergeability` read was silently
     /// missing the gate dimension too), only this input-gathering glue.
     pub(crate) async fn evaluate_merge_gate(&self, mr: &MergeRequest) -> Result<metadata::merge_gate::GateDecision, McpError> {
+        // REQ-UVE-011: the injected server evaluation is the one answer;
+        // the mirror below is the fallback, not a second opinion.
+        if let Some(gate) = &self.authoritative_gate {
+            return gate.evaluate(mr).await.map_err(|e| {
+                McpError::internal_error(format!("failed to evaluate the merge gate: {e}"), None)
+            });
+        }
         let source_tip_for_gate = self
             .resolve_branch_tip(mr.source_repo_id, &mr.source_branch)
             .await
@@ -86,7 +109,7 @@ impl AgentGateway {
     /// nothing cached — REQ-CR-001's own rule, not a second one.
     pub(crate) async fn evaluate_mergeability(&self, mr: &MergeRequest) -> Result<MergeabilityInfo, McpError> {
         if mr.status != MergeRequestStatus::Open || mr.is_draft {
-            return Ok(MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None });
+            return Ok(MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), obligations: Vec::new(), blocked_by_base: None });
         }
         if let Some(base_mr_id) = mr.stacked_on_mr_id
             && let Ok(base_mr) = self.merge_requests.get(base_mr_id).await
@@ -96,6 +119,7 @@ impl AgentGateway {
                 status: "UNKNOWN",
                 conflicting_paths: Vec::new(),
                 gate_reasons: Vec::new(),
+                obligations: Vec::new(),
                 blocked_by_base: Some(BlockedByBaseInfo { merge_request_id: base_mr_id, status: base_mr.status.as_str() }),
             });
         }
@@ -104,9 +128,9 @@ impl AgentGateway {
         // the gate would refuse, whether the tree also conflicts is moot.
         let gate_decision = self.evaluate_merge_gate(mr).await?;
         if !gate_decision.allowed {
-            return Ok(MergeabilityInfo { status: "GATE_BLOCKED", conflicting_paths: Vec::new(), gate_reasons: gate_decision.reasons, blocked_by_base: None });
+            return Ok(MergeabilityInfo { status: "GATE_BLOCKED", conflicting_paths: Vec::new(), gate_reasons: gate_decision.reasons, obligations: serde_json::to_value(&gate_decision.obligations).unwrap_or_default().as_array().cloned().unwrap_or_default(), blocked_by_base: None });
         }
-        let unknown = || MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None };
+        let unknown = || MergeabilityInfo { status: "UNKNOWN", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), obligations: Vec::new(), blocked_by_base: None };
         let target_tip = match self.resolve_branch_tip(mr.target_repo_id, &mr.target_branch).await {
             Ok(tip) => tip,
             Err(_) => return Ok(unknown()),
@@ -134,9 +158,9 @@ impl AgentGateway {
             .await
             .map_err(|e| McpError::internal_error(format!("failed to evaluate mergeability: {e}"), None))?;
         if merge_result.conflicts.is_empty() {
-            Ok(MergeabilityInfo { status: "MERGEABLE", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), blocked_by_base: None })
+            Ok(MergeabilityInfo { status: "MERGEABLE", conflicting_paths: Vec::new(), gate_reasons: Vec::new(), obligations: Vec::new(), blocked_by_base: None })
         } else {
-            Ok(MergeabilityInfo { status: "CONFLICT", conflicting_paths: merge_result.conflicts, gate_reasons: Vec::new(), blocked_by_base: None })
+            Ok(MergeabilityInfo { status: "CONFLICT", conflicting_paths: merge_result.conflicts, gate_reasons: Vec::new(), obligations: Vec::new(), blocked_by_base: None })
         }
     }
 }

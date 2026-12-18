@@ -296,7 +296,10 @@ pub async fn create_session(
                 .map_err(|response| *response)?;
         let source_change = selected_changes.iter().find(|change| change.slug == slug);
         let inherited_change = default_changes.iter().find(|change| change.slug == slug);
-        if source_change.is_none() || source_change != inherited_change {
+        if !source_change
+            .zip(inherited_change)
+            .is_some_and(|(source, inherited)| source.same_catalog_entry(inherited))
+        {
             return Err((
                 StatusCode::CONFLICT,
                 "selected change is not identical to a change in the default catalog",

@@ -57,6 +57,10 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
             .with_agent_run_budget_config(state.agent_run_budget_config)
             .with_agent_run_path_policy_config(state.agent_run_path_policy_config.clone())
             .with_agent_run_grant_ttl_seconds(state.agent_run_grant_ttl_seconds)
+            // REQ-UVE-011 (EE-1 task 3.2, defect `21dcc54c`): the mounted
+            // gateway answers mergeability from the server's own gate
+            // evaluator, not from an input-gathering mirror.
+            .with_authoritative_merge_gate(Arc::new(crate::merge_requests::ServerAuthoritativeMergeGate(state.clone())))
             .with_validation_job_runner_if(state.validation_job_runner.clone())
             .with_external_mcp_secret_resolver(Arc::new(crate::external_mcp::GatewaySecretResolver::new(
                 state.db_pool.clone(), state.secret_store.clone(),

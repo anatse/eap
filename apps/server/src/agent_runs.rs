@@ -1169,7 +1169,10 @@ pub async fn get_compiled_context(
         std::sync::Arc::new(crate::agent_run_journal::ServerRunSecretMasker::new(state.clone())),
         std::sync::Arc::new(crate::mcp_audit::KafkaMcpAuditPublisher::new(state.db_pool.clone())),
         state.mcp_gateway_enabled.clone(),
-    );
+    )
+    // REQ-UVE-011 (EE-1 task 3.2): the run-scoped gateway answers the gate
+    // from the same server evaluator as REST and the mounted MCP route.
+    .with_authoritative_merge_gate(std::sync::Arc::new(crate::merge_requests::ServerAuthoritativeMergeGate(state.clone())));
     match gateway.compile_context_for_task(&claims, repo_id, task_id, query.budget_tokens, query.hits_per_kind).await {
         Ok(compiled) => Json(compiled).into_response(),
         // -32600 invalid request and -32602 invalid params: the caller's input, not a fault of the platform.
