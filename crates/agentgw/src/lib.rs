@@ -1248,11 +1248,24 @@ fn validation_commands_script(commands: &[ValidationCommand]) -> String {
         let rendered = validation_shell_command(&task.command);
         script.push_str(&format!("printf 'TASK_RESULT id=%s type=%s status=started ts=%s\\n' {task_id} {task_type} \"$(date +%s)\"; if {rendered}; then printf 'TASK_RESULT id=%s type=%s status=success ts=%s\\n' {task_id} {task_type} \"$(date +%s)\"; else status=$?; printf 'TASK_RESULT id=%s type=%s status=failure exit_code=%s ts=%s\\n' {task_id} {task_type} $status \"$(date +%s)\"; exit $status; fi; "));
     }
-    // EE-1 task 1.2 (REQ-UVE-001/002): platform-authored enumeration of the
-    // expected tests, wrapped in markers the trusted ingestion reads. Failure
-    // here never changes the execution's own outcome; the ingestion records
-    // the absence of an enumeration as no trusted evidence.
-    script.push_str("printf 'VERIFICATION_LIST_BEGIN\\n'; cargo test -- --list 2>/dev/null || true; printf 'VERIFICATION_LIST_END\\n'; ");
+    // EE-1 completeness correction (REQ-UVE-001/002): platform-authored
+    // enumeration per declared cargo-test invocation, each derived from the
+    // declared workload itself (package/target/features/filters preserved,
+    // `--no-run` reset for listing only) and wrapped in markers the trusted
+    // ingestion binds to that invocation. Failure here never changes the
+    // execution's own outcome; the ingestion records a missing segment as no
+    // trusted evidence (fail-closed).
+    for task in commands {
+        // Task ids are validated (`[A-Za-z0-9._-]`, task_graph parsing), so
+        // they are safe inside the single-quoted printf format unquoted.
+        for (seq, invocation) in verification_results::enumeration_invocations(&task.command).into_iter().enumerate() {
+            let list = verification_results::list_invocation(&invocation);
+            script.push_str(&format!(
+                "printf 'VERIFICATION_LIST_BEGIN task={} seq={}\\n'; {list} 2>/dev/null || true; printf 'VERIFICATION_LIST_END task={} seq={}\\n'; ",
+                task.id, seq, task.id, seq
+            ));
+        }
+    }
     script
 }
 

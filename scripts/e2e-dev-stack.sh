@@ -21,13 +21,6 @@
 set -eu
 export PATH=/opt/liquibase:/opt/keycloak/bin:/usr/local/cargo/bin:/usr/local/bin:$PATH
 export JAVA_HOME=${JAVA_HOME:-/opt/java}
-unset OPENSSL_DIR OPENSSL_STATIC BZIP2_LIB_DIR BZIP2_INCLUDE_DIR BZIP2_STATIC
-export CC=gcc
-export CXX=g++
-export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu
-export RUSTFLAGS=
-export ORT_LIB_PATH=/opt/onnxruntime
-export ORT_SKIP_DOWNLOAD=1
 cd /tmp/workspace
 
 LOGDIR=/tmp/e2e-logs
@@ -49,14 +42,13 @@ trap cleanup EXIT INT TERM
 run_step() {
     name=$1; logfile=$2; shift 2
     echo "E2E_STACK component=$name status=started"
-    if "$@" >"$logfile" 2>&1; then
-        echo "E2E_STACK component=$name status=done"
-    else
+    if ! "$@" >"$logfile" 2>&1; then
         status=$?
         echo "INFRA_FAILURE component=$name reason=step_failed_exit_$status log_tail_follows" >&2
         tail -40 "$logfile" >&2 || true
         exit $status
     fi
+    echo "E2E_STACK component=$name status=done"
 }
 
 echo "E2E_STACK status=started"
@@ -90,7 +82,6 @@ export APP_BIND_ADDR=127.0.0.1:8080
 export APP_SSH_BIND_ADDR=127.0.0.1:2233
 export APP_DATABASE_URL=postgres://validation@127.0.0.1:5432/postgres
 export APP_KAFKA_BROKERS=127.0.0.1:9092
-export APP_INTELLIGENCE_ENABLED=false
 export APP_KEYCLOAK_JWKS_URL=http://127.0.0.1:8081/realms/platform/protocol/openid-connect/certs
 export APP_KEYCLOAK_BASE_URL=http://127.0.0.1:8081
 export APP_KEYCLOAK_REALM=platform
@@ -102,23 +93,40 @@ export APP_BLOB_STORE_FS_ROOT=/tmp/e2e-blobs
 export APP_REPO_ROOT=/tmp/e2e-repos
 export APP_GIT_CLONE_BASE_URL=http://127.0.0.1:8080
 export APP_TLS_ENABLED=true
-SERVER_BIN="${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:-x86_64-unknown-linux-gnu}/debug/server"
+# No embedding model bundle in the sandbox: the intelligence layer is off,
+# exactly like the dev stand's own default (this does not touch the tested
+# product-process paths; the server's startup model warm-up is gated on it).
+export APP_INTELLIGENCE_ENABLED=false
+# The profile's CARGO_BUILD_TARGET may add a target triple directory
+# (x86_64-unknown-linux-gnu) in front of debug/: resolve the built binary.
+SERVER_BIN=target/debug/server
+[ -x "$SERVER_BIN" ] || SERVER_BIN=$(ls target/*/debug/server 2>/dev/null | head -1)
+[ -n "$SERVER_BIN" ] && [ -x "$SERVER_BIN" ] || { echo "INFRA_FAILURE component=server reason=server_binary_not_found log_tail_follows" >&2; exit 72; }
 "$SERVER_BIN" >"$LOGDIR/server.log" 2>&1 &
 SERVER_PID=$!
 deadline=$(($(date +%s) + 180))
-until wget --no-check-certificate -q -O /dev/null --server-response https://127.0.0.1:8080/ 2>/dev/null; do
+# The readiness check asks the real health endpoint: GNU Wget2 (in the
+# -gnu image) exits 8 on a 4xx/5xx, and the bare root path answers 404.
+until wget --no-check-certificate -q -O /dev/null https://127.0.0.1:8080/healthz 2>/dev/null; do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
         echo "INFRA_FAILURE component=server reason=server_exited_before_serving log_tail_follows" >&2
-        tail -40 "$LOGDIR/server.log" >&2 || true
+        tail -6 "$LOGDIR/server.log" >&2 || true
         exit 72
     fi
-    [ "$(date +%s)" -lt "$deadline" ] || { echo "INFRA_FAILURE component=server reason=not_ready_within_180s log_tail_follows" >&2; tail -40 "$LOGDIR/server.log" >&2 || true; exit 72; }
+    [ "$(date +%s)" -lt "$deadline" ] || { echo "INFRA_FAILURE component=server reason=not_ready_within_180s log_tail_follows" >&2; tail -6 "$LOGDIR/server.log" >&2 || true; exit 72; }
     sleep 2
 done
 echo "E2E_STACK component=server status=ready"
 
 # --- 4. The browser E2E check itself (the declared command's own contract) -
+# The image's musl OpenSSL has no /musl/ssl/openssl.cnf; Vite's dev-server
+# certificate generation (`openssl req ...`) only needs a readable config.
+export OPENSSL_CONF=/dev/null
 cd web
 npm ci --no-audit --no-fund >"$LOGDIR/npm-ci.log" 2>&1 || { echo "INFRA_FAILURE component=npm-ci reason=npm_ci_failed log_tail_follows" >&2; tail -40 "$LOGDIR/npm-ci.log" >&2 || true; exit 73; }
 npx playwright install chromium >>"$LOGDIR/playwright-install.log" 2>&1 || { echo "INFRA_FAILURE component=playwright-install reason=install_failed log_tail_follows" >&2; tail -40 "$LOGDIR/playwright-install.log" >&2 || true; exit 73; }
-npx playwright test e2e/product_process_executions.spec.ts --project=chromium >"$LOGDIR/playwright-test.log" 2>&1
+if ! npx playwright test e2e/product_process_executions.spec.ts --project=chromium >"$LOGDIR/playwright-test.log" 2>&1; then
+    echo "E2E_TEST_FAILURE log_tail_follows" >&2
+    tail -40 "$LOGDIR/playwright-test.log" >&2 || true
+    exit 1
+fi

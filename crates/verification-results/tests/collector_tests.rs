@@ -16,7 +16,8 @@ fn args(run: &str, list: &str) -> verification_results::Manifest {
         "sample-lib",
         1,
         run,
-        list,
+        &verification_results::parse_list_output(list),
+        Vec::new(),
     )
 }
 

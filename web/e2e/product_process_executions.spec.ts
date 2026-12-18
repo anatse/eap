@@ -36,6 +36,10 @@ test("starts a product process from a change and shows its pinned execution", as
         checks: [],
         required_scenario_checks: [],
         dev_evidence: [],
+        // The change view's acceptance block (CAG) reads these required
+        // fields; an older mock omitting them crashed the whole page.
+        required_scenario_checks: [],
+        required_scenarios: [],
       } });
     } else if (url.pathname.endsWith(`/repos/${repoId}/product-processes`)) {
       await route.fulfill({ json: [{
