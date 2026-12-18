@@ -677,6 +677,13 @@ pub fn refuse_reserved_shapes_on_plain_append(kind: &str, payload: &Value) -> Re
             "a typed conversation action (clarification/approval/risk_approval/acceptance) must be submitted through the action endpoint, not appended as a plain event".to_string(),
         ));
     }
+    if kind == "provenance"
+        && payload.get("action").and_then(Value::as_str) == Some("inherited_source_pinned")
+    {
+        return Err(Error::InvalidInput(
+            "only the platform can pin an inherited conversation source".to_string(),
+        ));
+    }
     if payload.get("agent_run_id").is_some() {
         return Err(Error::InvalidInput(
             "agent_run_id marks an event written by an Agent Run and is set only by the platform when a run publishes; it cannot be part of a plain event".to_string(),
