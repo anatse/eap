@@ -31,6 +31,14 @@ pub const INTENT_STATES: &[&str] = &[
 /// creating a new execution (REQ-UVE-004).
 pub const ACTIVE_OR_TRUSTED_STATES: &[&str] = &["planned", "queued", "running", "succeeded"];
 
+/// REQ-UVE-010: a retry of a failed/cancelled/timed_out workload is allowed
+/// only within an explicit policy. `max_attempts` bounds the fencing attempt
+/// counter; the first execution is attempt 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RetryPolicy {
+    pub max_attempts: i32,
+}
+
 /// Deterministic JSON: object keys sorted recursively, no whitespace.
 /// (Serde's default map order is insertion order, which would make the same
 /// logical configuration hash differently depending on how it was built.)
@@ -254,9 +262,11 @@ impl VerificationIntentRepository {
     /// Open the durable intent for one workload identity. Idempotent: an
     /// existing planned/queued/running/succeeded intent is reused as-is
     /// (REQ-UVE-004, no second execution); a terminal intent is reopened
-    /// with an incremented fencing attempt (a policy-allowed retry); a
+    /// with an incremented fencing attempt only within `retry_policy`
+    /// (REQ-UVE-010: no arbitrary retry creates evidence); a
     /// `lost`/`unknown` intent is refused until reconciled (REQ-UVE-007).
-    pub async fn open_intent(&self, repo_id: &str, workload_hash: &str, candidate_sha: &str, test_identities: &[String], execution_config: &Value, build_identity_hash: &str) -> Result<WorkloadIntent, sqlx::Error> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_intent(&self, repo_id: &str, workload_hash: &str, candidate_sha: &str, test_identities: &[String], execution_config: &Value, build_identity_hash: &str, retry_policy: RetryPolicy) -> Result<WorkloadIntent, sqlx::Error> {
         let config_hash = execution_config_hash(execution_config);
         let identities = serde_json::to_value(sorted_identities(test_identities)).expect("identities serialization");
         let repo = uuid::Uuid::parse_str(repo_id).map_err(|error| sqlx::Error::Configuration(error.into()))?;
@@ -290,13 +300,19 @@ impl VerificationIntentRepository {
         }
         if !ACTIVE_OR_TRUSTED_STATES.contains(&state.as_str()) {
             // Terminal failed/cancelled/timed_out: reopen as planned with a
-            // new fencing attempt (a policy-allowed retry rebinds ownership).
+            // new fencing attempt — but only within the declared retry
+            // policy (REQ-UVE-010: an arbitrary retry never creates
+            // evidence and previous failures are not silently discarded).
+            if attempt + 1 > retry_policy.max_attempts {
+                return Err(sqlx::Error::Configuration(
+                    format!("retry policy exhausted for {workload_hash}: attempt {} exceeds max_attempts {}", attempt + 1, retry_policy.max_attempts).into(),
+                ));
+            }
             sqlx::query("UPDATE verification_workload_intent SET state = 'planned', attempt = attempt + 1, owner = NULL, lease_expires_at = NULL, updated_at = now() WHERE workload_hash = $1")
                 .bind(workload_hash)
                 .execute(&self.pool)
                 .await?;
         }
-        let _ = attempt;
         self.get(workload_hash).await
     }
 
@@ -348,6 +364,37 @@ impl VerificationIntentRepository {
         Ok(query.execute(&self.pool).await?.rows_affected() > 0)
     }
 
+    /// REQ-UVE-007: decide a `lost`/`unknown` intent explicitly. An expired
+    /// lease never proves the old execution stopped, so the decision is a
+    /// fenced CAS transition (a stale holder is refused) followed by the
+    /// release of this workload's own *expired* identity reservations;
+    /// reservations with a live lease are left untouched — the old execution
+    /// may still be running and its identities stay withheld.
+    pub async fn reconcile_intent(&self, workload_hash: &str, decided_state: &str, fencing_attempt: i32) -> Result<bool, sqlx::Error> {
+        const DECIDABLE: &[&str] = &["failed", "succeeded", "cancelled", "timed_out"];
+        if !DECIDABLE.contains(&decided_state) {
+            return Err(sqlx::Error::Configuration("a lost/unknown intent resolves to a terminal state".into()));
+        }
+        let advanced = self
+            .transition(workload_hash, &["lost", "unknown"], decided_state, fencing_attempt)
+            .await?;
+        if !advanced {
+            return Ok(false);
+        }
+        let now = chrono::Utc::now();
+        let expired: Vec<(String, String)> = sqlx::query_as(
+            "SELECT identity, config_hash FROM verification_identity_reservation WHERE workload_hash = $1 AND state = 'reserved' AND lease_expires_at <= $2",
+        )
+        .bind(workload_hash)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        for (identity, config_hash) in expired {
+            self.release_reconciled(&identity, &config_hash, workload_hash).await?;
+        }
+        Ok(true)
+    }
+
     /// Atomically reserve individual test identities for one workload
     /// (REQ-UVE-004). The transaction inserts every free identity at once;
     /// identities held by another workload (live lease) or awaiting
@@ -364,45 +411,55 @@ impl VerificationIntentRepository {
         let mut held_elsewhere = Vec::new();
         let mut awaiting_reconciliation = Vec::new();
         for identity in sorted_identities(identities) {
-            let existing: Option<ReservationRow> = sqlx::query_as(
-                "SELECT workload_hash, lease_expires_at, state FROM verification_identity_reservation WHERE identity = $1 AND config_hash = $2 FOR UPDATE",
+            // The INSERT itself is the atomic claim: a concurrent claimant
+            // of the same (identity, config) loses the race at the unique
+            // constraint and falls through to the FOR UPDATE path below,
+            // which sees the winner's row (found live: a SELECT-then-INSERT
+            // raced into a duplicate-key failure under concurrent plans).
+            let inserted = sqlx::query(
+                "INSERT INTO verification_identity_reservation (identity, config_hash, workload_hash, lease_expires_at) VALUES ($1, $2, $3, $4) ON CONFLICT (identity, config_hash) DO NOTHING",
             )
             .bind(&identity)
             .bind(config_hash)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let kind = match &existing {
-                None => "reserved",
-                Some((holder, _, _)) if holder.as_deref() == Some(workload_hash) => "reserved",
-                Some((holder, expires, state)) => {
+            .bind(workload_hash)
+            .bind(new_lease)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            let kind = if inserted == 0 {
+                let existing: Option<ReservationRow> = sqlx::query_as(
+                    "SELECT workload_hash, lease_expires_at, state FROM verification_identity_reservation WHERE identity = $1 AND config_hash = $2 FOR UPDATE",
+                )
+                .bind(&identity)
+                .bind(config_hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((holder, expires, state)) = existing else {
+                    return Err(sqlx::Error::RowNotFound);
+                };
+                if holder.as_deref() == Some(workload_hash) {
+                    "reserved"
+                } else {
                     let expired = expires.map(|at| at <= now).unwrap_or(true);
                     plan_identity(holder.as_deref(), state.as_deref().unwrap_or("reserved"), expired, workload_hash).0
                 }
+            } else {
+                "reserved"
             };
+            if kind == "reserved" && inserted == 0 {
+                // Our own renewal, or the takeover of a foreign released
+                // (reconciled) row: the row is updated in place, the owner
+                // simply changes.
+                sqlx::query("UPDATE verification_identity_reservation SET workload_hash = $1, state = 'reserved', lease_expires_at = $2, updated_at = now() WHERE identity = $3 AND config_hash = $4")
+                    .bind(workload_hash)
+                    .bind(new_lease)
+                    .bind(&identity)
+                    .bind(config_hash)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             match kind {
-                "reserved" => {
-                    if existing.is_some() {
-                        // Our own renewal, or the takeover of a foreign
-                        // released (reconciled) row: the row is updated in
-                        // place, the owner simply changes.
-                        sqlx::query("UPDATE verification_identity_reservation SET workload_hash = $1, state = 'reserved', lease_expires_at = $2, updated_at = now() WHERE identity = $3 AND config_hash = $4")
-                            .bind(workload_hash)
-                            .bind(new_lease)
-                            .bind(&identity)
-                            .bind(config_hash)
-                            .execute(&mut *tx)
-                            .await?;
-                    } else {
-                        sqlx::query("INSERT INTO verification_identity_reservation (identity, config_hash, workload_hash, lease_expires_at) VALUES ($1, $2, $3, $4)")
-                            .bind(&identity)
-                            .bind(config_hash)
-                            .bind(workload_hash)
-                            .bind(new_lease)
-                            .execute(&mut *tx)
-                            .await?;
-                    }
-                    reserved.push(identity);
-                }
+                "reserved" => reserved.push(identity),
                 "held_elsewhere" => held_elsewhere.push(identity),
                 _ => awaiting_reconciliation.push(identity),
             }

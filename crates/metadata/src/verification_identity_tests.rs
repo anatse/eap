@@ -97,12 +97,12 @@ mod durable_intent_tests {
         let hash = repository.ensure_build_identity(&build).await.unwrap();
         let config = serde_json::json!({"image": "rust-validation", "suite": "a_repeated_request_reuses_the_durable_intent_and_survives_a_restart"});
         let workload = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string()], &execution_config_hash(&config));
-        let first = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t2".to_string(), "t1".to_string()], &config, &hash).await.unwrap();
+        let first = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t2".to_string(), "t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert_eq!(first.state, "planned");
         assert_eq!(first.attempt, 1);
         // A fresh repository (a restarted controller) sees the same durable row.
         let second = repo().await;
-        let reopened = second.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash).await.unwrap();
+        let reopened = second.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert_eq!(reopened.workload_hash, first.workload_hash);
         assert_eq!(reopened.attempt, 1, "no new execution for an existing planned intent");
         assert_eq!(reopened.test_identities, vec!["t1".to_string(), "t2".to_string()]);
@@ -121,8 +121,8 @@ mod durable_intent_tests {
         let config_hash = execution_config_hash(&config);
         let workload_a = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string(), "t3".to_string()], &config_hash);
         let workload_b = workload_identity_hash(&build.candidate_sha, &["t2".to_string(), "t3".to_string(), "t4".to_string()], &config_hash);
-        repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string(), "t2".to_string(), "t3".to_string()], &config, &hash).await.unwrap();
-        repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t2".to_string(), "t3".to_string(), "t4".to_string()], &config, &hash).await.unwrap();
+        repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string(), "t2".to_string(), "t3".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
+        repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t2".to_string(), "t3".to_string(), "t4".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
 
         let a = repository.reserve_identities(&workload_a, &config_hash, &["t1".to_string(), "t2".to_string(), "t3".to_string()], 600).await.unwrap();
         assert_eq!(a.reserved, vec!["t1", "t2", "t3"]);
@@ -148,8 +148,8 @@ mod durable_intent_tests {
         // A different test set is a different workload sharing this config.
         let workload_a = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &config_hash);
         let workload_b = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config_hash);
-        repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string()], &config, &hash).await.unwrap();
-        repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash).await.unwrap();
+        repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
+        repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
 
         let a = repository.reserve_identities(&workload_a, &config_hash, &["t1".to_string()], 1).await.unwrap();
         assert_eq!(a.reserved, vec!["t1"]);
@@ -184,18 +184,18 @@ mod durable_intent_tests {
         let hash = repository.ensure_build_identity(&build).await.unwrap();
         let config = serde_json::json!({"image": "rust-validation", "suite": "state_transitions_are_fenced_by_the_attempt_counter"});
         let workload = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &execution_config_hash(&config));
-        let intent = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash).await.unwrap();
+        let intent = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert!(repository.transition(&workload, &["planned"], "queued", intent.attempt).await.unwrap());
         assert!(repository.transition(&workload, &["queued"], "running", intent.attempt).await.unwrap());
         // A policy-allowed retry reopens the failed intent with attempt+1.
         sqlx::query("UPDATE verification_workload_intent SET state = 'failed' WHERE workload_hash = $1").bind(&workload).execute(&repository.pool).await.unwrap();
-        let reopened = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash).await.unwrap();
+        let reopened = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert_eq!(reopened.attempt, intent.attempt + 1);
         assert!(!repository.transition(&workload, &["planned"], "queued", intent.attempt).await.unwrap(), "a stale fencing attempt is refused");
         assert!(repository.transition(&workload, &["planned"], "queued", reopened.attempt).await.unwrap());
         // A lost/unknown intent refuses blind reopening until reconciled.
         sqlx::query("UPDATE verification_workload_intent SET state = 'lost' WHERE workload_hash = $1").bind(&workload).execute(&repository.pool).await.unwrap();
-        assert!(repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash).await.is_err(), "lost is reconciliation-only, never a blind retry");
+        assert!(repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.is_err(), "lost is reconciliation-only, never a blind retry");
     }
 
     /// Executed identities become durable facts and are no longer
@@ -210,11 +210,55 @@ mod durable_intent_tests {
         let config_hash = execution_config_hash(&config);
         let workload_a = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &config_hash);
         let workload_b = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config_hash);
-        repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string()], &config, &hash).await.unwrap();
-        repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash).await.unwrap();
+        repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
+        repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         repository.reserve_identities(&workload_a, &config_hash, &["t1".to_string()], 600).await.unwrap();
         repository.mark_executed(&workload_a, &config_hash, &["t1".to_string()]).await.unwrap();
         let b = repository.reserve_identities(&workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
         assert_eq!(b.held_elsewhere, vec!["t1"], "an executed identity is a trusted result, never re-executed");
+    }
+
+    /// REQ-UVE-007: a `lost` intent is decided only by an explicit, fenced
+    /// reconciliation, which also releases the workload's own expired
+    /// identity reservations; REQ-UVE-010: the following retry runs only
+    /// within the declared policy and the attempt counter advances.
+    #[tokio::test]
+    async fn a_lost_intent_is_reconciled_explicitly_and_retried_within_policy() {
+        let repository = repo().await;
+        let repo_id = make_repo(&repository.pool).await;
+        let build = build_identity(&repo_id);
+        let hash = repository.ensure_build_identity(&build).await.unwrap();
+        let config = serde_json::json!({"image": "rust-validation", "suite": "a_lost_intent_is_reconciled_explicitly_and_retried_within_policy"});
+        let config_hash = execution_config_hash(&config);
+        let workload = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &config_hash);
+        let intent = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 2 }).await.unwrap();
+        assert!(repository.transition(&workload, &["planned"], "running", intent.attempt).await.unwrap());
+        repository.reserve_identities(&workload, &config_hash, &["t1".to_string()], 1).await.unwrap();
+        // The answer was lost; push the lease into the past like the
+        // reconciliation test above (container clock drift).
+        sqlx::query("UPDATE verification_workload_intent SET state = 'lost' WHERE workload_hash = $1").bind(&workload).execute(&repository.pool).await.unwrap();
+        sqlx::query("UPDATE verification_identity_reservation SET lease_expires_at = $1 WHERE workload_hash = $2")
+            .bind(chrono::Utc::now() - chrono::Duration::seconds(60))
+            .bind(&workload)
+            .execute(&repository.pool)
+            .await
+            .unwrap();
+
+        // A blind retry is refused (REQ-UVE-007).
+        assert!(repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 2 }).await.is_err());
+        // A stale fencing attempt does not decide the reconciliation.
+        assert!(!repository.reconcile_intent(&workload, "failed", intent.attempt + 7).await.unwrap());
+        // The fenced, explicit decision advances the intent and releases
+        // the expired reservation.
+        assert!(repository.reconcile_intent(&workload, "failed", intent.attempt).await.unwrap());
+        let again = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 2 }).await.unwrap();
+        assert_eq!(again.attempt, 2, "the retry takes the next fencing attempt");
+        let reservation = repository.reserve_identities(&workload, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        assert_eq!(reservation.reserved, vec!["t1"], "the reconciled identity is reservable again");
+
+        // REQ-UVE-010: once the policy's attempts are used up, no further
+        // retry happens, however many times the planner is asked.
+        sqlx::query("UPDATE verification_workload_intent SET state = 'failed' WHERE workload_hash = $1").bind(&workload).execute(&repository.pool).await.unwrap();
+        assert!(repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 2 }).await.is_err(), "retry policy exhausted");
     }
 }

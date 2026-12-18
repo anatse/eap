@@ -2,7 +2,7 @@
 mod planner_tests {
     use serde_json::json;
     use crate::verification_identity::{
-        build_identity_hash, execution_config_hash, workload_identity_hash, VerificationIntentRepository,
+        build_identity_hash, execution_config_hash, workload_identity_hash, RetryPolicy, VerificationIntentRepository,
     };
     use crate::verification_planner::{RequiredCheck, VerificationPlanner};
 
@@ -45,7 +45,7 @@ mod planner_tests {
             &json!({"sandbox": "isolated"}),
         );
         let checks = vec![check("n-t1", "rust-validation"), check("n-t2", "rust-validation")];
-        let plan = planner.plan(&repo_id, "a".repeat(40).as_str(), &build, &checks).await.unwrap();
+        let plan = planner.plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert_eq!(plan.workloads.len(), 1);
         assert_eq!(
             plan.workloads[0].reserved,
@@ -80,6 +80,7 @@ mod planner_tests {
                 &["x-t1".to_string()],
                 &json!({"image": "rust-validation"}),
                 &build,
+                RetryPolicy { max_attempts: 9 },
             )
             .await
             .unwrap();
@@ -95,7 +96,7 @@ mod planner_tests {
         // A new plan for the same candidate reuses x-t1.
         let planner2 = VerificationPlanner::new(repository.pool.clone());
         let checks = vec![check("x-t1", "rust-validation"), check("x-t2", "rust-validation")];
-        let plan = planner2.plan(&repo_id, "a".repeat(40).as_str(), &build, &checks).await.unwrap();
+        let plan = planner2.plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert_eq!(plan.workloads.len(), 1);
         assert_eq!(plan.workloads[0].reserved, vec!["x-t2".to_string()]);
         assert_eq!(plan.workloads[0].reused, vec!["x-t1".to_string()]);
@@ -138,6 +139,7 @@ mod planner_tests {
                 &["p-t1".to_string(), "p-t2".to_string(), "p-t3".to_string()],
                 &json!({"image": "rust-validation"}),
                 &build,
+                RetryPolicy { max_attempts: 9 },
             )
             .await
             .unwrap();
@@ -149,6 +151,7 @@ mod planner_tests {
                 &["p-t2".to_string(), "p-t3".to_string(), "p-t4".to_string()],
                 &json!({"image": "rust-validation"}),
                 &build,
+                RetryPolicy { max_attempts: 9 },
             )
             .await
             .unwrap();
@@ -164,6 +167,8 @@ mod planner_tests {
                     check("p-t2", "rust-validation"),
                     check("p-t3", "rust-validation"),
                 ],
+
+                    RetryPolicy { max_attempts: 9 },
             )
             .await
             .unwrap();
@@ -183,6 +188,7 @@ mod planner_tests {
                     check("p-t3", "rust-validation"),
                     check("p-t4", "rust-validation"),
                 ],
+                RetryPolicy { max_attempts: 9 },
             )
             .await
             .unwrap();
@@ -214,7 +220,7 @@ mod planner_tests {
             check("d-t1", "rust-validation"),
             check("d-t2", "e2e-validation"),
         ];
-        let plan = planner.plan(&repo_id, "a".repeat(40).as_str(), &build, &checks).await.unwrap();
+        let plan = planner.plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert_eq!(plan.workloads.len(), 2);
         assert_ne!(
             plan.workloads[0].execution_config_hash,
@@ -247,6 +253,7 @@ mod planner_tests {
                 &["s-t1".to_string()],
                 &json!({"image": "rust-validation"}),
                 &build,
+                RetryPolicy { max_attempts: 9 },
             )
             .await
             .unwrap();
@@ -259,7 +266,7 @@ mod planner_tests {
         let planner2 = VerificationPlanner::new(repository.pool.clone());
         let checks = vec![check("s-t1", "rust-validation")];
         let plan = planner2
-            .plan(&repo_id, "a".repeat(40).as_str(), &build, &checks)
+            .plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 9 })
             .await
             .unwrap();
         // s-t1's reservation belongs to the same workload hash, so the
@@ -267,5 +274,109 @@ mod planner_tests {
         // held_by_another — and nothing is scheduled twice.
         assert_eq!(plan.workloads[0].reserved, vec!["s-t1".to_string()]);
         assert!(plan.workloads[0].held_by_another.is_empty());
+    }
+
+    /// Concurrent compatible requests produce exactly one execution: both
+    /// planners land on the same durable intent (attempt stays 1) and every
+    /// identity is reserved exactly once (REQ-UVE-007; the task's own
+    /// proof scenario). No in-memory lock involved.
+    #[tokio::test]
+    async fn concurrent_requests_yield_one_execution() {
+        let repository = repo().await;
+        let repo_id = make_repo(&repository.pool).await;
+        let build = build_identity_hash(
+            &repo_id,
+            "a".repeat(40).as_str(),
+            "rustc 1",
+            "x86_64",
+            &[],
+            &json!({"locked": true}),
+            &json!({"sandbox": "isolated"}),
+        );
+        let planner_a = VerificationPlanner::new(repository.pool.clone());
+        let planner_b = VerificationPlanner::new(repository.pool.clone());
+        let candidate = "a".repeat(40);
+        let checks_a = vec![check("k-t1", "rust-validation"), check("k-t2", "rust-validation")];
+        let checks_b = vec![check("k-t2", "rust-validation"), check("k-t1", "rust-validation")];
+        let (plan_a, plan_b) = tokio::join!(
+            planner_a.plan(&repo_id, &candidate, &build, &checks_a, RetryPolicy { max_attempts: 9 }),
+            planner_b.plan(&repo_id, &candidate, &build, &checks_b, RetryPolicy { max_attempts: 9 }),
+        );
+        let (plan_a, plan_b) = (plan_a.unwrap(), plan_b.unwrap());
+        // The two concurrent requests hit the same workload identity: both
+        // plans are for the same physical execution, and the durable intent
+        // is still on its first fencing attempt — one execution, no second
+        // attempt, no in-memory lock.
+        assert_eq!(plan_a.workloads[0].workload_hash, plan_b.workloads[0].workload_hash);
+        assert_eq!(plan_a.workloads[0].reserved, vec!["k-t1".to_string(), "k-t2".to_string()]);
+        let config_hash = execution_config_hash(&json!({"image": "rust-validation"}));
+        let workload = workload_identity_hash(&candidate, &["k-t1".to_string(), "k-t2".to_string()], &config_hash);
+        let intent = repository.get(&workload).await.unwrap();
+        assert_eq!(intent.attempt, 1, "one execution, no second attempt");
+    }
+
+    /// Lost execution: the expired lease does not prove the old execution
+    /// stopped, so the plan withholds the identity (REQ-UVE-007); a retry
+    /// happens only after an explicit fenced reconciliation and only
+    /// within the declared retry policy (REQ-UVE-010).
+    #[tokio::test]
+    async fn lost_execution_needs_reconciliation_and_a_policy_allowed_retry() {
+        let repository = repo().await;
+        let repo_id = make_repo(&repository.pool).await;
+        let build = build_identity_hash(
+            &repo_id,
+            "a".repeat(40).as_str(),
+            "rustc 1",
+            "x86_64",
+            &[],
+            &json!({"locked": true}),
+            &json!({"sandbox": "isolated"}),
+        );
+        let planner = VerificationPlanner::new(repository.pool.clone());
+        let checks = vec![check("l-t1", "rust-validation")];
+        let plan = planner
+            .plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 2 })
+            .await
+            .unwrap();
+        let workload = plan.workloads[0].workload_hash.clone();
+        let intent = repository.get(&workload).await.unwrap();
+        assert!(repository.transition(&workload, &["planned"], "running", intent.attempt).await.unwrap());
+        // The controller loses the answer and its lease expires.
+        assert!(repository.transition(&workload, &["running"], "lost", intent.attempt).await.unwrap());
+        sqlx::query("UPDATE verification_identity_reservation SET lease_expires_at = $1 WHERE workload_hash = $2")
+            .bind(chrono::Utc::now() - chrono::Duration::seconds(60))
+            .bind(&workload)
+            .execute(&repository.pool)
+            .await
+            .unwrap();
+
+        // A plan after the restart withholds the identity, never re-runs it.
+        let plan2 = planner
+            .plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 2 })
+            .await
+            .unwrap();
+        assert!(plan2.workloads[0].reserved.is_empty());
+        assert_eq!(plan2.workloads[0].awaiting_reconciliation, vec!["l-t1".to_string()]);
+
+        // The fenced reconciliation decides the lost execution and frees
+        // the identity; then the retry fits within the policy (attempt 2).
+        assert!(repository.reconcile_intent(&workload, "failed", intent.attempt).await.unwrap());
+        let plan3 = planner
+            .plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 2 })
+            .await
+            .unwrap();
+        assert_eq!(plan3.workloads[0].reserved, vec!["l-t1".to_string()]);
+        assert_eq!(repository.get(&workload).await.unwrap().attempt, 2);
+
+        // A second failure spends the policy's last attempt: no more retries.
+        let intent2 = repository.get(&workload).await.unwrap();
+        assert!(repository.transition(&workload, &["planned"], "failed", intent2.attempt).await.unwrap());
+        assert!(
+            planner
+                .plan(&repo_id, "a".repeat(40).as_str(), &build, &checks, RetryPolicy { max_attempts: 2 })
+                .await
+                .is_err(),
+            "retry policy exhausted"
+        );
     }
 }
