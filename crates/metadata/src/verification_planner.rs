@@ -1,0 +1,163 @@
+//! Unified verification planner (EE-1 task 2.2, REQ-UVE-004/005/006).
+//!
+//! Forms one validation plan from required checks: reuses already-executed
+//! test identities, groups the missing ones into the fewest compatible
+//! workloads, and reserves individual identities atomically so partially
+//! overlapping workloads never replan the same check.
+//!
+//! The planner layers on top of [`VerificationIntentRepository`](crate::verification_identity::VerificationIntentRepository)
+//! (EE-1 task 2.1): it groups required checks by execution config, opens a
+//! durable intent per group, and calls `reserve_identities` which
+//! atomically claims free identities and reports identities already held by
+//! another workload or already executed (trusted results, reusable).
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+use sqlx::PgPool;
+
+use crate::verification_identity::{
+    execution_config_hash, workload_identity_hash, VerificationIntentRepository,
+};
+
+/// One check the platform must cover for a candidate: a test identity plus
+/// the execution configuration it needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequiredCheck {
+    pub identity: String,
+    pub execution_config: Value,
+}
+
+/// One workload in the plan: the identities it must execute and the ones it
+/// can reuse or that are covered elsewhere.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkloadPlan {
+    pub workload_hash: String,
+    pub execution_config_hash: String,
+    /// Identities this workload must actually run (newly reserved).
+    pub reserved: Vec<String>,
+    /// Identities already covered by a trusted executed result (REQ-UVE-006 reuse).
+    pub reused: Vec<String>,
+    /// Identities held by a live lease of another workload: covered, but not
+    /// by this one — the caller must wait for that workload to finish.
+    pub held_by_another: Vec<String>,
+    /// Identities whose previous execution outcome is unknown and need
+    /// reconciliation before they can be reused or reserved (REQ-UVE-007).
+    pub awaiting_reconciliation: Vec<String>,
+}
+
+/// The complete plan for one candidate: one workload per compatible execution
+/// configuration, each with the identities it must run versus reuse.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub workloads: Vec<WorkloadPlan>,
+    pub total_reserved: usize,
+    pub total_reused: usize,
+}
+
+/// Plans validation coverage for one candidate using durable intents.
+pub struct VerificationPlanner {
+    repo: VerificationIntentRepository,
+}
+
+impl VerificationPlanner {
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            repo: VerificationIntentRepository::new(pool),
+        }
+    }
+
+    /// Build the plan: group required checks by execution config, open a
+    /// durable intent per group (idempotent, REQ-UVE-004), and reserve
+    /// identities atomically (REQ-UVE-004). Identities already executed are
+    /// reported as reused (REQ-UVE-006); identities held by another live
+    /// workload are reported as held_by_another; identities with expired
+    /// foreign leases are reported as awaiting_reconciliation.
+    pub async fn plan(
+        &self,
+        repo_id: &str,
+        candidate_sha: &str,
+        build_identity_hash: &str,
+        checks: &[RequiredCheck],
+    ) -> Result<Plan, sqlx::Error> {
+        // Group required checks by execution config hash. Identities with
+        // different configs cannot share a workload (REQ-UVE-005: separate
+        // compilation phases).
+        let mut groups: HashMap<String, Vec<&RequiredCheck>> = HashMap::new();
+        for check in checks {
+            let config_hash = execution_config_hash(&check.execution_config);
+            groups.entry(config_hash).or_default().push(check);
+        }
+
+        let mut workloads = Vec::new();
+        let mut total_reserved = 0usize;
+        let mut total_reused = 0usize;
+
+        for (config_hash, group_checks) in groups {
+            let identities: Vec<String> = group_checks.iter().map(|c| c.identity.clone()).collect();
+            let workload_hash = workload_identity_hash(candidate_sha, &identities, &config_hash);
+
+            // Open or reuse the durable intent for this workload (REQ-UVE-004:
+            // repeated compatible requests reuse the same intent, no second
+            // execution).
+            let config = group_checks[0].execution_config.clone();
+            let _intent = self
+                .repo
+                .open_intent(
+                    repo_id,
+                    &workload_hash,
+                    candidate_sha,
+                    &identities,
+                    &config,
+                    build_identity_hash,
+                )
+                .await?;
+
+            // Atomically reserve individual identities (REQ-UVE-004).
+            let reservation = self
+                .repo
+                .reserve_identities(&workload_hash, &config_hash, &identities, 600)
+                .await?;
+
+            // Split held_elsewhere into reused (executed/trusted) vs
+            // held_by_another (live lease of another workload). REQ-UVE-006:
+            // only executed results are reusable.
+            let mut reused = Vec::new();
+            let mut held_by_another = Vec::new();
+            for identity in &reservation.held_elsewhere {
+                match self
+                    .repo
+                    .identity_reservation_state(identity, &config_hash)
+                    .await?
+                {
+                    Some(state) if state == "executed" => {
+                        reused.push(identity.clone());
+                        total_reused += 1;
+                    }
+                    _ => held_by_another.push(identity.clone()),
+                }
+            }
+
+            total_reserved += reservation.reserved.len();
+
+            workloads.push(WorkloadPlan {
+                workload_hash,
+                execution_config_hash: config_hash,
+                reserved: reservation.reserved,
+                reused,
+                held_by_another,
+                awaiting_reconciliation: reservation.awaiting_reconciliation,
+            });
+        }
+
+        Ok(Plan {
+            workloads,
+            total_reserved,
+            total_reused,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "verification_planner_tests.rs"]
+mod verification_planner_tests;

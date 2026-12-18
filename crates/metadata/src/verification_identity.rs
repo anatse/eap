@@ -411,6 +411,25 @@ impl VerificationIntentRepository {
         Ok(ReservationOutcome { reserved, held_elsewhere, awaiting_reconciliation })
     }
 
+    /// The reservation state of one identity under one execution config:
+    /// `reserved`, `executed`, or `released`. `None` when the identity has no
+    /// reservation for this config (REQ-UVE-006: distinguish a trusted
+    /// executed result from a live lease held by another workload).
+    pub async fn identity_reservation_state(
+        &self,
+        identity: &str,
+        config_hash: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT state FROM verification_identity_reservation WHERE identity = $1 AND config_hash = $2",
+        )
+        .bind(identity)
+        .bind(config_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(state,)| state))
+    }
+
     /// Reconcile a foreign expired reservation after its actual execution
     /// state has been established (REQ-UVE-007): the fence advances, the
     /// reservation is released, and only then can it be re-reserved.
