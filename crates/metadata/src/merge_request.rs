@@ -531,9 +531,13 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
              ) proposal ON true \
              JOIN conversation_session cs ON cs.id = proposal.session_id \
                  AND proposal.payload->>'session_id' = cs.id::text \
-             JOIN spec_change sc ON sc.repo_id = cs.repo_id \
+             LEFT JOIN conversation_event pin ON pin.session_id = cs.id AND pin.client_event_id = 'inherited-source:v1' \
+                 AND pin.kind = 'provenance' AND pin.payload->>'action' = 'inherited_source_pinned' \
+             LEFT JOIN spec_change sc ON sc.repo_id = cs.repo_id AND pin.id IS NULL \
+                 AND sc.line_id = (SELECT id FROM system_line WHERE system_id = sc.system_id AND line_key = 'legacy') \
                  AND sc.slug = COALESCE(proposal.payload->>'change_slug', substring(proposal.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) \
-             WHERE merged.source_repo_id = cs.repo_id AND merged.target_repo_id = cs.repo_id \
+             WHERE (pin.id IS NOT NULL OR sc.id IS NOT NULL) \
+               AND merged.source_repo_id = cs.repo_id AND merged.target_repo_id = cs.repo_id \
                AND merged.source_branch = proposal.payload->>'branch' \
                AND EXISTS (SELECT 1 FROM conversation_event created WHERE created.session_id = cs.id \
                    AND created.kind = 'provenance' AND created.payload->>'merge_request_id' = merged.id::text \
