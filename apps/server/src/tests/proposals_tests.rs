@@ -221,6 +221,37 @@ use super::*;
         assert_eq!(proposal_merge_requests(&fixture).await, 1, "and creates no second one");
     }
 
+    #[tokio::test]
+    async fn an_agent_proposal_uses_the_inherited_session_target() {
+        let fixture = proposal_fixture(true).await;
+        the_run_reads_seed_txt(&fixture).await;
+        let repo = fixture.repo_id;
+        let bare = fixture.state.storage.repo_dir(repo);
+        let bare_path = bare.to_str().unwrap();
+        let main = rev_parse(bare_path, "refs/heads/main").await;
+        run_git(&["update-ref", "refs/heads/release/2.4", &main], bare_path).await;
+        fixture.state.conversations.append_event(metadata::NewConversationEvent {
+            session_id: fixture.session_id,
+            client_event_id: "inherited-source:v1".into(),
+            kind: "provenance".into(),
+            actor_subject: fixture.subject.clone(),
+            payload: serde_json::json!({
+                "action": "inherited_source_pinned",
+                "target_ref": "refs/heads/release/2.4",
+                "target_sha_at_start": main,
+                "source_repo_id": repo.as_uuid(),
+                "source_ref": "refs/heads/release/2.4",
+                "source_sha": main,
+                "source_path": "openspec/changes/original/"
+            }),
+        }).await.unwrap();
+        let submission = output(&submit(&fixture, "proposal-1", a_real_proposal(&fixture.ids)).await);
+        assert_eq!(submission["outcome"], "created", "{submission}");
+        let mr_id: Uuid = submission["merge_request_id"].as_str().unwrap().parse().unwrap();
+        let mr = fixture.state.merge_requests.get(mr_id).await.unwrap();
+        assert_eq!(mr.target_branch, "release/2.4");
+    }
+
     /// REQ-AAP-017: a genuine revision (new content, same session+slug, a different
     /// `client_event_id` -- not a retry of the same one) amends the same branch and merge
     /// request instead of failing on "branch already exists" or opening a disconnected second one.

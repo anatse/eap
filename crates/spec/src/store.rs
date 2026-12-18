@@ -411,6 +411,15 @@ pub struct ParsedChangeInput {
     pub tasks: Vec<ChangeTask>,
 }
 
+impl ParsedChangeInput {
+    pub fn same_catalog_entry(&self, other: &Self) -> bool {
+        // The import SHA identifies the projection, not the catalog entry.
+        let mut other = other.clone();
+        other.created_from_sha.clone_from(&self.created_from_sha);
+        self == &other
+    }
+}
+
 /// [`SpecStore::get_changes`]'s own row shape — a summary, not the full
 /// deltas/tasks (that's [`SpecStore::get_change`], one change at a time;
 /// task 9b-4 is expected to flesh the read side out further).
