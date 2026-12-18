@@ -79,6 +79,7 @@ pub mod system_repository;
 pub mod task_reference;
 pub mod task_tracker;
 pub mod verification_identity;
+pub mod verification_planner;
 pub mod working_agreement;
 
 use async_trait::async_trait;
