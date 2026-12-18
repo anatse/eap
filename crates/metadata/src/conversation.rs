@@ -1317,7 +1317,7 @@ impl ConversationRepository for PostgresConversationRepository {
             .map(approval)
             .map_err(|e| Error::Other(format!("failed to persist version approval: {e}")))?;
             if approved_kind == "human" {
-                sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state = 'blocked'")
+                sqlx::query("UPDATE proposal_adoption_work SET state = CASE WHEN state = 'import_blocked' THEN 'import_pending' ELSE 'pending' END, due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state IN ('blocked', 'import_blocked')")
                     .bind(session_id)
                     .execute(&mut *tx)
                     .await
@@ -1393,7 +1393,7 @@ impl ConversationRepository for PostgresConversationRepository {
                 "conversation session {session_id} not found"
             )));
         }
-        sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state = 'blocked'")
+        sqlx::query("UPDATE proposal_adoption_work SET state = CASE WHEN state = 'import_blocked' THEN 'import_pending' ELSE 'pending' END, due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state IN ('blocked', 'import_blocked')")
             .bind(session_id)
             .execute(&mut *tx)
             .await

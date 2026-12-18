@@ -348,7 +348,12 @@ async fn a_merged_inherited_proposal_imports_only_its_release_change() {
     assert_eq!(release_scope[0].repo_id, repo);
     assert_ne!(release_scope[0].spec_change_id, change.spec_change_id);
     assert_eq!(queued, (Some(release_scope[0].spec_change_id), "completed".into()));
-    crate::proposal_adoption::reconcile_merged_proposal(&change.state, change.merge_request_id).await.unwrap();
+    sqlx::query("UPDATE proposal_adoption_work SET state = 'import_processing', lease_until = now() - interval '1 second' WHERE merge_request_id = $1")
+        .bind(change.merge_request_id).execute(&change.pool).await.unwrap();
+    crate::proposal_adoption::reconcile_all_merged_proposals(&change.state).await.unwrap();
+    let recovered: String = sqlx::query_scalar("SELECT state FROM proposal_adoption_work WHERE merge_request_id = $1")
+        .bind(change.merge_request_id).fetch_one(&change.pool).await.unwrap();
+    assert_eq!(recovered, "completed");
     let retried = change.state.spec.list_repository_changes_for_line(system, release, &change.slug).await.unwrap();
     assert_eq!(retried[0].spec_change_id, release_scope[0].spec_change_id);
     assert!(change.state.spec.get_change(system, &change.slug).await.unwrap().is_none());

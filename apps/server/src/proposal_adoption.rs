@@ -338,17 +338,17 @@ pub(crate) fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
 pub(crate) async fn reconcile_all_merged_proposals(state: &AppState) -> Result<(), Error> {
     let now = chrono::Utc::now();
     let lease_until = now + chrono::Duration::from_std(WORK_LEASE).unwrap_or_else(|_| chrono::Duration::minutes(5));
-    let work: Vec<(Uuid, i32)> = sqlx::query_as(
+    let work: Vec<(Uuid, i32, bool)> = sqlx::query_as(
         "WITH due AS (\
              SELECT merge_request_id FROM proposal_adoption_work \
-             WHERE (state = 'pending' AND due_at <= $1) \
-                OR (state = 'processing' AND lease_until <= $1) \
+             WHERE (state IN ('pending', 'import_pending') AND due_at <= $1) \
+                OR (state IN ('processing', 'import_processing') AND lease_until <= $1) \
              ORDER BY due_at, merge_request_id \
              FOR UPDATE SKIP LOCKED LIMIT $3\
          ) UPDATE proposal_adoption_work work \
-           SET state = 'processing', lease_until = $2, attempts = work.attempts + 1, updated_at = $1 \
+           SET state = CASE WHEN work.state IN ('import_pending', 'import_processing') THEN 'import_processing' ELSE 'processing' END, lease_until = $2, attempts = work.attempts + 1, updated_at = $1 \
            FROM due WHERE work.merge_request_id = due.merge_request_id \
-           RETURNING work.merge_request_id, work.attempts",
+           RETURNING work.merge_request_id, work.attempts, work.state = 'import_processing'",
     )
     .bind(now)
     .bind(lease_until)
@@ -357,44 +357,52 @@ pub(crate) async fn reconcile_all_merged_proposals(state: &AppState) -> Result<(
     .await
     .map_err(|error| Error::Other(format!("failed to claim proposal adoption work: {error}")))?;
 
-    for (mr_id, attempts) in work {
-        process_claimed_work(state, mr_id, attempts).await?;
+    for (mr_id, attempts, importing) in work {
+        process_claimed_work(state, mr_id, attempts, importing).await?;
     }
     Ok(())
 }
 
 pub(crate) async fn process_queued_proposal(state: &AppState, mr_id: Uuid) -> Result<(), Error> {
-    let claimed: Option<i32> = sqlx::query_scalar(
-        "UPDATE proposal_adoption_work SET state = 'processing', lease_until = now() + interval '5 minutes', attempts = attempts + 1, updated_at = now() \
-         WHERE merge_request_id = $1 AND state = 'pending' AND due_at <= now() RETURNING attempts",
+    let claimed: Option<(i32, bool)> = sqlx::query_as(
+        "UPDATE proposal_adoption_work SET state = CASE WHEN state = 'import_pending' THEN 'import_processing' ELSE 'processing' END, lease_until = now() + interval '5 minutes', attempts = attempts + 1, updated_at = now() \
+         WHERE merge_request_id = $1 AND state IN ('pending', 'import_pending') AND due_at <= now() RETURNING attempts, state = 'import_processing'",
     )
     .bind(mr_id)
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| Error::Other(format!("failed to claim proposal adoption work for {mr_id}: {error}")))?;
-    if let Some(attempts) = claimed {
-        process_claimed_work(state, mr_id, attempts).await?;
+    if let Some((attempts, importing)) = claimed {
+        process_claimed_work(state, mr_id, attempts, importing).await?;
     }
     Ok(())
 }
 
-async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32) -> Result<(), Error> {
+async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32, importing: bool) -> Result<(), Error> {
+    let (processing, pending, blocked) = if importing {
+        ("import_processing", "import_pending", "import_blocked")
+    } else {
+        ("processing", "pending", "blocked")
+    };
     match reconcile_merged_proposal(state, mr_id).await {
         Ok(()) => {
             sqlx::query(
-                "UPDATE proposal_adoption_work SET state = 'completed', lease_until = NULL, last_error = NULL, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+                "UPDATE proposal_adoption_work SET state = 'completed', lease_until = NULL, last_error = NULL, updated_at = now() WHERE merge_request_id = $1 AND state = $2",
             )
             .bind(mr_id)
+            .bind(processing)
             .execute(&state.db_pool)
             .await
             .map_err(|error| Error::Other(format!("failed to complete proposal adoption work for {mr_id}: {error}")))?;
         }
         Err(error) if is_waiting_for_state_change(&error) => {
             sqlx::query(
-                "UPDATE proposal_adoption_work SET state = 'blocked', lease_until = NULL, last_error = $2, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+                "UPDATE proposal_adoption_work SET state = $3, lease_until = NULL, last_error = $2, updated_at = now() WHERE merge_request_id = $1 AND state = $4",
             )
             .bind(mr_id)
             .bind(error.to_string())
+            .bind(blocked)
+            .bind(processing)
             .execute(&state.db_pool)
             .await
             .map_err(|store_error| Error::Other(format!("failed to hold proposal adoption work for {mr_id}: {store_error}")))?;
@@ -403,11 +411,13 @@ async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32) -> R
         Err(error) => {
             let retry_at = chrono::Utc::now() + chrono::Duration::from_std(retry_delay(attempts)).unwrap_or_else(|_| chrono::Duration::minutes(15));
             sqlx::query(
-                "UPDATE proposal_adoption_work SET state = 'pending', due_at = $2, lease_until = NULL, last_error = $3, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+                "UPDATE proposal_adoption_work SET state = $4, due_at = $2, lease_until = NULL, last_error = $3, updated_at = now() WHERE merge_request_id = $1 AND state = $5",
             )
             .bind(mr_id)
             .bind(retry_at)
             .bind(error.to_string())
+            .bind(pending)
+            .bind(processing)
             .execute(&state.db_pool)
             .await
             .map_err(|store_error| Error::Other(format!("failed to schedule proposal adoption retry for {mr_id}: {store_error}")))?;

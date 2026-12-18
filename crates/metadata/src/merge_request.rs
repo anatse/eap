@@ -519,8 +519,8 @@ impl MergeRequestRepository for PostgresMergeRequestRepository {
                        title, description, author_subject, status, is_draft, merge_commit_oid, \
                        created_at, updated_at, merged_at, closed_at, stacked_on_mr_id, tags, change_intent\
          ), queued AS (\
-             INSERT INTO proposal_adoption_work (merge_request_id, repo_id, session_id, spec_change_id) \
-             SELECT merged.id, cs.repo_id, cs.id, sc.id \
+             INSERT INTO proposal_adoption_work (merge_request_id, repo_id, session_id, spec_change_id, state) \
+             SELECT merged.id, cs.repo_id, cs.id, sc.id, CASE WHEN pin.id IS NULL THEN 'pending' ELSE 'import_pending' END \
              FROM merged \
              JOIN LATERAL (\
                  SELECT ce.session_id, ce.payload FROM conversation_event ce \
