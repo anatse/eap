@@ -1247,6 +1247,33 @@ pub(crate) async fn evaluate_merge_gate_for(
         &blocking_check_contexts,
     );
 
+    // REQ-UVE-011 (EE-1 task 3.2): the authoritative per-obligation
+    // explanation, assembled here — the one evaluator — from the same
+    // facts each gate layer already used for its reason string. MCP reads
+    // this through the injected `ServerAuthoritativeMergeGate`, so both
+    // surfaces explain the same decision identically.
+    decision.obligations = merge_gate::required_check_obligations(&gate_checks, required_check_contexts, now);
+    if required_check_contexts
+        .iter()
+        .any(|context| context == ai_review_check::REQUIRED_CONTEXT)
+    {
+        let state = match gate_checks.iter().find(|check| check.context == ai_review_check::REQUIRED_CONTEXT) {
+            Some(check) if check.status == CheckStatus::Completed && check.conclusion == Some(metadata::CheckConclusion::Success) => {
+                (merge_gate::ObligationState::Satisfied, "the managed AI review completed successfully")
+            }
+            Some(check) if check.status == CheckStatus::Completed => {
+                (merge_gate::ObligationState::Failed, "the managed AI review completed with a non-success conclusion")
+            }
+            _ => (merge_gate::ObligationState::Pending, "the managed AI review has not completed yet"),
+        };
+        decision.obligations.push(metadata::merge_gate::Obligation {
+            kind: "ai_review",
+            name: ai_review_check::REQUIRED_CONTEXT.to_string(),
+            state: state.0,
+            detail: state.1.to_string(),
+        });
+    }
+
     // Required OpenSpec acceptance is an objective gate in its own right;
     // it does not depend on an operator remembering to add a generic check
     // context to branch protection. Optional scenarios never enter this list.
@@ -1262,6 +1289,12 @@ pub(crate) async fn evaluate_merge_gate_for(
     .await?
     {
         decision.allowed = false;
+        decision.obligations.push(metadata::merge_gate::Obligation {
+            kind: "scenario",
+            name: "required scenario acceptance".to_string(),
+            state: metadata::merge_gate::ObligationState::Pending,
+            detail: blocker.clone(),
+        });
         decision.reasons.push(blocker);
     }
 
@@ -1282,6 +1315,12 @@ pub(crate) async fn evaluate_merge_gate_for(
         decision
             .reasons
             .push(format!("linked task not yet closed: {}", task.title));
+        decision.obligations.push(metadata::merge_gate::Obligation {
+            kind: "linked_task",
+            name: task.title.clone(),
+            state: metadata::merge_gate::ObligationState::Pending,
+            detail: format!("linked task not yet closed: {}", task.title),
+        });
     }
 
     let blocking_comments = state.commit_comments.list_comments_for_mr(mr.id).await?;
@@ -1294,9 +1333,27 @@ pub(crate) async fn evaluate_merge_gate_for(
             "unresolved blocking review task {}: {}",
             comment.id, comment.body
         ));
+        decision.obligations.push(metadata::merge_gate::Obligation {
+            kind: "review_task",
+            name: format!("review task {}", comment.id),
+            state: metadata::merge_gate::ObligationState::Pending,
+            detail: comment.body,
+        });
     }
 
     Ok(decision)
+}
+
+/// REQ-UVE-011 (EE-1 task 3.2, defect `21dcc54c`): exposes the server's
+/// own gate evaluation to the MCP gateway, so an agent's mergeability read
+/// answers from this same evaluator instead of an input-gathering mirror.
+pub(crate) struct ServerAuthoritativeMergeGate(pub AppState);
+
+#[async_trait::async_trait]
+impl agentgw::AuthoritativeMergeGate for ServerAuthoritativeMergeGate {
+    async fn evaluate(&self, mr: &metadata::MergeRequest) -> Result<metadata::merge_gate::GateDecision, String> {
+        evaluate_merge_gate_for(&self.0, mr).await.map_err(|error| error.to_string())
+    }
 }
 
 /// `openspec/changes/mr-mergeability-status`, REQ-CR-001/002/006. Whether
@@ -1337,6 +1394,15 @@ pub struct MergeabilityDecision {
     /// GateDecision`'s own reasons, verbatim, not collapsed into one
     /// opaque message.
     pub gate_reasons: Vec<String>,
+    /// REQ-UVE-011 (EE-1 task 3.2): the per-obligation explanation of the
+    /// same gate decision — required checks, the AI review, scenario
+    /// obligations, linked tasks — with states
+    /// satisfied/pending/running_coverage/missing/failed/stale/
+    /// incompatible. Empty outside `GateBlocked` for now: a satisfied
+    /// gate's obligations are carried by the same fields once a consumer
+    /// asks for them (3.3's MR interface).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obligations: Vec<metadata::merge_gate::Obligation>,
     /// Set only when this merge request is stacked on another that has
     /// not merged yet (REQ-CR-006) — checked *before* any git work, since
     /// it is both the cheaper check and the more specific reason: a
@@ -1396,6 +1462,7 @@ pub(crate) async fn evaluate_mergeability_for(
             status: MergeabilityStatus::Unknown,
             conflicting_paths: Vec::new(),
             gate_reasons: Vec::new(),
+            obligations: Vec::new(),
             blocked_by_base: Some(blocked_by_base),
         });
     }
@@ -1415,6 +1482,7 @@ pub(crate) async fn evaluate_mergeability_for(
             status: MergeabilityStatus::GateBlocked,
             conflicting_paths: Vec::new(),
             gate_reasons: gate_decision.reasons,
+            obligations: gate_decision.obligations,
             blocked_by_base: None,
         });
     }
@@ -1505,6 +1573,7 @@ pub(crate) async fn evaluate_mergeability_for(
             status: MergeabilityStatus::Mergeable,
             conflicting_paths: Vec::new(),
             gate_reasons: Vec::new(),
+            obligations: Vec::new(),
             blocked_by_base: None,
         })
     } else {
@@ -1512,6 +1581,7 @@ pub(crate) async fn evaluate_mergeability_for(
             status: MergeabilityStatus::Conflict,
             conflicting_paths: merge_result.conflicts,
             gate_reasons: Vec::new(),
+            obligations: Vec::new(),
             blocked_by_base: None,
         })
     }

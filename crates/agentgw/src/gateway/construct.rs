@@ -48,6 +48,7 @@ impl AgentGateway {
             git_backend,
             search_index,
             merge_requests,
+            authoritative_gate: None,
             branch_protection,
             mr_reviews,
             commit_comments,
@@ -89,6 +90,13 @@ impl AgentGateway {
     /// Gives `submit_conversation_action` the server's acceptance: the same facts and the same statement as the REST action route.
     pub fn with_conversation_acceptance(mut self, service: Arc<dyn conversation_acceptance::ConversationAcceptanceService>) -> Self {
         self.conversation_acceptance = Some(service);
+        self
+    }
+    /// REQ-UVE-011 (EE-1 task 3.2, defect `21dcc54c`): injects the server's
+    /// own merge gate evaluation so MCP and REST answer from one evaluator.
+    /// Omitting it keeps the historical input-gathering mirror.
+    pub fn with_authoritative_merge_gate(mut self, gate: Arc<dyn AuthoritativeMergeGate>) -> Self {
+        self.authoritative_gate = Some(gate);
         self
     }
     /// Gives the gateway the ledger of model requests. Without it the tool `record_agent_run_usage` refuses, and a run that ends leaves its
