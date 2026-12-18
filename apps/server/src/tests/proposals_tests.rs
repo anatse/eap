@@ -239,7 +239,7 @@ use super::*;
                 "action": "inherited_source_pinned",
                 "target_ref": "refs/heads/release/2.4",
                 "target_sha_at_start": main,
-                "source_repo_id": repo,
+                "source_repo_id": repo.as_uuid(),
                 "source_ref": "refs/heads/release/2.4",
                 "source_sha": main,
                 "source_path": "openspec/changes/original/"
