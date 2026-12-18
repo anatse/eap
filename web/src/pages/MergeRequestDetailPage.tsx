@@ -743,6 +743,31 @@ function OverviewTab({
       <MrReviewersPanel repoId={repoId} mrId={mrId} reviews={reviews ?? []} />
       <MrAiReviewProcessPanel repoId={repoId} mrId={mrId} />
 
+      {/* REQ-UVE-012 (EE-1 task 3.3): the merge gate's per-obligation
+          explanation on the existing MR page — no separate dashboard. */}
+      {(mr.mergeability?.obligations?.length ?? 0) > 0 && (
+        <Card className="p-4" data-testid="verification-obligations">
+          <h2 className="mb-2 text-sm font-medium">{t("mr_detail_page.verification_obligations")}</h2>
+          <ul className="flex flex-col gap-2">
+            {mr.mergeability!.obligations!.map((obligation, index) => (
+              <li key={`${obligation.kind}-${obligation.name}-${index}`} className="flex items-start gap-2 text-sm" data-testid="verification-obligation">
+                <Badge
+                  variant="outline"
+                  className="shrink-0 text-[10px]"
+                  data-testid={obligation.state === "satisfied" ? "obligation-satisfied" : `obligation-${obligation.state}`}
+                >
+                  {t(`mr_detail_page.obligation_state_${obligation.state}`)}
+                </Badge>
+                <div className="min-w-0">
+                  <span className="font-mono text-xs">{obligation.name}</span>
+                  <p className="text-xs text-muted-foreground">{obligation.detail}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
       {tasks && tasks.length > 0 && (
         <Card className="p-4">
           <h2 className="mb-2 text-sm font-medium">{t("mr_detail_page.linked_tasks")}</h2>
