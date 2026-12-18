@@ -104,6 +104,24 @@ use super::*;
 
         let source_ref = "refs/heads/release/2.4";
         let target_ref = source_ref;
+        let membership = fixture.state.system_repositories.list_for_repo(repo).await.unwrap();
+        let system_id = membership[0].system_id;
+        let (status, catalog) = get_json_as(
+            &fixture.app,
+            Some(&human),
+            &format!("/systems/{system_id}/spec/changes?ref={source_ref}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{catalog}");
+        let entry = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == "inherited-demo")
+            .expect("the selected branch contains the inherited entry");
+        assert_eq!(entry["catalog_origin"], "inherited");
+        assert_eq!(entry["created_from_sha"], source_sha);
+
         let (status, session) = post_json_as(
             &fixture.app,
             Some(&human),
