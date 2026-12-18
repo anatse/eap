@@ -26,6 +26,7 @@ pub mod agent_run_path_policy;
 pub mod agent_autonomy_policy;
 pub mod agent_task;
 pub mod agent_task_event;
+pub mod acceptance_projection;
 pub mod dispatch_wait;
 pub mod dyn_system_param;
 pub mod model_limit_wait;
