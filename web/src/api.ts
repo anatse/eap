@@ -240,6 +240,13 @@ export interface StackedMrSummary {
 /// `status` is `"MERGEABLE"`, `"CONFLICT"`, or `"UNKNOWN"` (unknown for a
 /// draft, a not-open request, or a real git-level failure resolving
 /// either branch -- never used to mean clean or conflicting).
+export interface ObligationInfo {
+  kind: string;
+  name: string;
+  state: "satisfied" | "pending" | "running_coverage" | "missing" | "failed" | "stale" | "incompatible";
+  detail: string;
+}
+
 export interface Mergeability {
   status: "MERGEABLE" | "CONFLICT" | "GATE_BLOCKED" | "UNKNOWN";
   conflicting_paths: string[];
@@ -252,6 +259,11 @@ export interface Mergeability {
   /// field entirely and omits it, same reason `mergeability` itself is
   /// optional on `MergeRequestDetail`.
   gate_reasons?: string[];
+  /// REQ-UVE-012 (EE-1 task 3.3): the per-obligation explanation of the
+  /// same gate decision — required checks, the AI review, scenario
+  /// obligations. Optional for rolling deployments, same as
+  /// `gate_reasons`.
+  obligations?: ObligationInfo[];
   blocked_by_base: { merge_request_id: string; status: string } | null;
 }
 

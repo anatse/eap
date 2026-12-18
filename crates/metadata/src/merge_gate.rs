@@ -244,7 +244,13 @@ pub fn required_check_obligations(checks: &[CheckRun], required_contexts: &[Stri
             } else if reported.iter().any(&is_pending) {
                 (ObligationState::RunningCoverage, "a run is in flight".to_string())
             } else {
-                (ObligationState::Satisfied, "the latest completed run is successful".to_string())
+                // REQ-UVE-012 (EE-1 task 3.3): the reuse is visible — a
+                // satisfied required check was covered by a run that already
+                // happened, so no separate acceptance job was started for it.
+                (
+                    ObligationState::Satisfied,
+                    "covered by the completed shared run — no separate acceptance job was started".to_string(),
+                )
             };
             Obligation {
                 kind: "required_check",
