@@ -9,6 +9,10 @@ tasks:
     contexts: [ci/pslc/1_1]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_1"]
+  - id: merge-target-continuity
+    type: test
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "merge_target_continuity_tests"]
   - id: acceptance-link
     type: test
     contexts: [ci/ase/identity]
