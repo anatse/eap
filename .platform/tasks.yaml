@@ -1,5 +1,5 @@
 tasks:
-  - id: a-merge-target-continuity
+  - id: merge-target-continuity
     type: test
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "merge_target_continuity_tests"]

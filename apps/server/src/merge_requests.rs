@@ -1810,9 +1810,15 @@ pub(crate) async fn ensure_spec_change_merge_target(
     repo_id: RepoId,
     mr: &MergeRequest,
 ) -> Result<(), Error> {
-    type Target = (Option<String>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, bool, Option<String>, Option<String>);
+    type Target = (Option<String>, Option<String>, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, bool, Option<String>, Option<String>, bool);
     let target: Option<Target> = sqlx::query_as(
-        "SELECT snapshot.target_ref, snapshot.base_sha, snapshot.binding_generation_id, current_binding.id, current_binding.continuity, line.line_key, (source_line.line_key = 'legacy' AND change.historical_target_state = 'CONFIRMED' AND change.active_target_line_id IS NULL), pinned.ref_name, pinned.observed_sha \
+        "SELECT snapshot.target_ref, snapshot.base_sha, snapshot.binding_generation_id, current_binding.id, current_binding.continuity, line.line_key, (source_line.line_key = 'legacy' AND change.historical_target_state = 'CONFIRMED' AND change.active_target_line_id IS NULL), pinned.ref_name, pinned.observed_sha, \
+         EXISTS (SELECT 1 FROM spec_change_target_decision decision \
+                 JOIN system_line confirmed_line ON confirmed_line.id = decision.line_id AND confirmed_line.system_id = change.system_id \
+                 JOIN system_line_binding_generation confirmed_binding ON confirmed_binding.line_id = confirmed_line.id AND confirmed_binding.repo_id = decision.repo_id \
+                 WHERE decision.spec_change_id = change.id AND decision.repo_id = change_row.repo_id \
+                   AND source_line.line_key = 'legacy' AND confirmed_line.id = change.active_target_line_id AND confirmed_line.line_key = 'main' \
+                   AND confirmed_binding.is_current AND confirmed_binding.continuity = 'CONTINUOUS' AND confirmed_binding.ref_name = snapshot.target_ref) \
          FROM agent_provenance provenance \
          JOIN repository_change change_row ON change_row.id = provenance.repository_change_id \
          JOIN spec_change change ON change.id = change_row.spec_change_id \
@@ -1829,7 +1835,7 @@ pub(crate) async fn ensure_spec_change_merge_target(
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| Error::Other(format!("failed to resolve the merge request's OpenSpec target: {error}")))?;
-    let Some((target_ref, base_sha, generation_id, current_generation, continuity, line_key, legacy_compatible, generation_ref, generation_observed)) = target else {
+    let Some((target_ref, base_sha, generation_id, current_generation, continuity, line_key, legacy_compatible, generation_ref, generation_observed, confirmed_primary)) = target else {
         return Ok(());
     };
     if target_ref.is_none() && base_sha.is_none() && legacy_compatible {
@@ -1882,7 +1888,13 @@ pub(crate) async fn ensure_spec_change_merge_target(
     let default_ref = state.git_backend.resolve_head(repo_id).await?
         .ok_or_else(|| Error::Conflict("repository has no default branch".into()))?;
     let default_ref = format!("refs/heads/{}", default_ref.trim_start_matches("refs/heads/"));
-    if !matches!(line_key.as_str(), "main" | "legacy") || target_ref != default_ref {
+    // An owner's primary-line decision authorizes the historical MR only on its pinned ref.
+    let confirmed_historical_target = confirmed_primary
+        && line_key == target_ref
+        && generation_ref.as_deref() == Some(target_ref.as_str())
+        && generation_id == current_generation
+        && continuity == "CONTINUOUS";
+    if target_ref != default_ref || !(matches!(line_key.as_str(), "main" | "legacy") || confirmed_historical_target) {
         return Err(Error::Conflict("release merge requires line-aware execution and evidence, which are not yet available".into()));
     }
     let target_tip = resolve_branch_tip(state.git_backend.as_ref(), repo_id, &mr.target_branch).await?;
