@@ -306,6 +306,7 @@ async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_t
     let checkout = crate::ai_review_fix::checkout_for_run(&f.pool, run_id).await.unwrap().unwrap();
     assert_eq!(serde_json::to_value(checkout).unwrap(), serde_json::json!({
         "merge_request_id": f.mr, "source_branch": "feature", "head_sha": f.head,
+        "evidence_execution_id": null, "evidence_commands": [],
     }));
     let denied = apply().await;
     assert!(denied.to_string().contains("no longer authorized"), "{denied}");
@@ -716,6 +717,77 @@ async fn a_fix_task_requires_opt_in_and_current_evidence() {
     let dispatched = f.state.agent_tasks.get(task).await.unwrap();
     assert!(dispatched.repository_change_id.is_some());
     assert_eq!(dispatched.merge_request_id, None);
+}
+
+#[tokio::test]
+async fn a_fix_run_receives_a_failed_declared_check_on_its_exact_head() {
+    let f = fixture(10_000_000).await;
+    let original_head = common::Oid::new(f.head.clone()).unwrap();
+    let task_command = vec!["sh".to_owned(), "-c".to_owned(), "exit 1".to_owned()];
+    let registry = b"tasks:\n  - id: status-messages\n    type: test\n    command: [sh, -c, 'exit 1']\n    paths: [a.rs]\n";
+    let tree = f.state.git_backend.write_tree_with_files(f.repo, original_head.clone(), &[git::FileOp::Write {
+        path: ".platform/tasks.yaml".into(), mode: git::FileMode::Regular, content: registry.to_vec(),
+    }]).await.unwrap();
+    let head = f.state.git_backend.create_commit(f.repo, tree, std::slice::from_ref(&original_head), git::Signature {
+        name: "T".into(), email: "t@example.invalid".into(),
+    }, "declare status check").await.unwrap();
+    f.state.git_backend.update_ref(f.repo, "refs/heads/feature", original_head, head.clone()).await.unwrap();
+    sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true, auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
+        .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
+
+    let execution_id = Uuid::new_v4();
+    let executions = metadata::PostgresValidationExecutionRepository::new(f.pool.clone());
+    executions.reserve(metadata::NewValidationExecution {
+        id: execution_id,
+        repo_id: f.repo,
+        subject: "fixture-verifier".into(),
+        agent_run_id: None,
+        implementation_sha: head.to_string(),
+        manifest: serde_json::json!({
+            "check_context": "build-task/status-messages",
+            "commands": [{"id":"status-messages", "task_type":"test", "command":task_command, "contexts":[], "services":[], "runner":"local"}],
+        }),
+        idempotency_key: format!("declared-check:{execution_id}"),
+        runner: "local".into(),
+        deadline_at: Some(chrono::Utc::now() + chrono::Duration::minutes(1)),
+    }, 1).await.unwrap();
+    let lease = executions.claim(execution_id, 60).await.unwrap().unwrap();
+    assert!(executions.finish(execution_id, lease.lease_token, "failed",
+        "TASK_RESULT id=status-messages type=test status=started ts=1\nTASK_RESULT id=status-messages type=test status=failure exit_code=1 ts=2\n",
+    ).await.unwrap());
+
+    assert!(agentgw::review_evidence::declared_check_failures(
+        &f.pool, f.repo, &head.to_string(), registry, "b.rs",
+    ).await.unwrap().is_empty(), "a failed check outside the finding's declared path is not proof");
+    assert!(agentgw::review_evidence::declared_check_failures(
+        &f.pool, f.repo, &f.head, registry, "a.rs",
+    ).await.unwrap().is_empty(), "a failed check on an older head is not proof");
+
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    let review = f.enqueue(generation, head.as_str()).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { run_id, .. } if run_id == review));
+    crate::ai_review_fix::enqueue_published(&f.state, review).await.unwrap();
+    let task: Uuid = sqlx::query_scalar::<_, Option<Uuid>>("SELECT fix_task_id FROM ai_review_follow_up WHERE repo_id = $1 AND mr_id = $2")
+        .bind(f.repo.as_uuid()).bind(f.mr).fetch_one(&f.pool).await.unwrap().unwrap();
+    let task_row = f.state.agent_tasks.get(task).await.unwrap();
+    let run = f.state.agent_runs.create(metadata::NewAgentRun {
+        id: Uuid::new_v4(), repo_id: f.repo, system_id: None, spec_change_id: None,
+        agent_task_id: Some(task), repository_change_id: task_row.repository_change_id, parent_run_id: None,
+        subject: "test-coder".into(), token_kind: "agent".into(), harness: "managed".into(),
+        provider: None, model_id: None, profile_id: None, profile_version: None,
+        deployment_id: None, deployment_catalog_entity_id: None, deployment_version: None,
+        model_secret_store: None, model_secret_name: None, model_secret_version: None,
+    }).await.unwrap();
+    crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, run.id).await.unwrap();
+
+    let recorded: Uuid = sqlx::query_scalar("SELECT evidence_execution_id FROM ai_review_fix_attempt WHERE agent_run_id = $1")
+        .bind(run.id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(recorded, execution_id);
+    let checkout = crate::ai_review_fix::checkout_for_run(&f.pool, run.id).await.unwrap().unwrap();
+    let checkout = serde_json::to_value(checkout).unwrap();
+    assert_eq!(checkout["evidence_execution_id"], execution_id.to_string());
+    assert_eq!(checkout["evidence_commands"], serde_json::json!([task_command]));
 }
 
 #[tokio::test]
