@@ -17,7 +17,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::verification_identity::{
-    execution_config_hash, workload_identity_hash, VerificationIntentRepository,
+    execution_config_hash, workload_identity_hash, RetryPolicy, VerificationIntentRepository,
 };
 
 /// One check the platform must cover for a candidate: a test identity plus
@@ -72,13 +72,16 @@ impl VerificationPlanner {
     /// identities atomically (REQ-UVE-004). Identities already executed are
     /// reported as reused (REQ-UVE-006); identities held by another live
     /// workload are reported as held_by_another; identities with expired
-    /// foreign leases are reported as awaiting_reconciliation.
+    /// foreign leases are reported as awaiting_reconciliation (REQ-UVE-007).
+    /// Retries of terminal workloads run only within `retry_policy`
+    /// (REQ-UVE-010).
     pub async fn plan(
         &self,
         repo_id: &str,
         candidate_sha: &str,
         build_identity_hash: &str,
         checks: &[RequiredCheck],
+        retry_policy: RetryPolicy,
     ) -> Result<Plan, sqlx::Error> {
         // Group required checks by execution config hash. Identities with
         // different configs cannot share a workload (REQ-UVE-005: separate
@@ -99,8 +102,28 @@ impl VerificationPlanner {
 
             // Open or reuse the durable intent for this workload (REQ-UVE-004:
             // repeated compatible requests reuse the same intent, no second
-            // execution).
+            // execution). A `lost`/`unknown` intent is never reopened here
+            // (REQ-UVE-007: an unknown outcome belongs to reconciliation):
+            // the plan skips the intent and the identities below come back
+            // as awaiting_reconciliation from the reservation.
             let config = group_checks[0].execution_config.clone();
+            let intent_state = self.repo.get(&workload_hash).await.ok().map(|intent| intent.state);
+            if matches!(intent_state.as_deref(), Some("lost") | Some("unknown")) {
+                // REQ-UVE-007: an unknown outcome belongs to reconciliation,
+                // not to a blind replan. The plan neither reopens the intent
+                // nor renews its own reservation lease (which would look
+                // like everything is fine); it only reports the withheld
+                // identities so the scheduler reconciles first.
+                workloads.push(WorkloadPlan {
+                    workload_hash,
+                    execution_config_hash: config_hash,
+                    reserved: Vec::new(),
+                    reused: Vec::new(),
+                    held_by_another: Vec::new(),
+                    awaiting_reconciliation: identities,
+                });
+                continue;
+            }
             let _intent = self
                 .repo
                 .open_intent(
@@ -110,6 +133,7 @@ impl VerificationPlanner {
                     &identities,
                     &config,
                     build_identity_hash,
+                    retry_policy,
                 )
                 .await?;
 
