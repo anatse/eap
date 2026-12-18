@@ -116,6 +116,24 @@ async fn a_fast_forwarded_target_with_a_stale_pinned_generation_is_not_a_continu
     crate::merge_requests::ensure_spec_change_merge_target(&state, repo_id, &mr).await.expect(
         "a target that only ever fast-forwarded past a stale pinned generation must not be a continuity break",
     );
+
+    let explicit_line: Uuid = sqlx::query_scalar("INSERT INTO system_line (system_id, line_key) VALUES ($1, 'refs/heads/master') RETURNING id")
+        .bind(system_id.as_uuid()).fetch_one(&pool).await.unwrap();
+    let explicit_generation = Uuid::new_v4();
+    sqlx::query("INSERT INTO system_line_binding_generation (id, line_id, repo_id, ref_name, observed_sha, is_current, continuity) VALUES ($1, $2, $3, 'refs/heads/master', $4, true, 'CONTINUOUS')")
+        .bind(explicit_generation).bind(explicit_line).bind(repo_id.as_uuid()).bind(tip.to_string()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE spec_change_snapshot SET binding_generation_id = $2 WHERE spec_change_id = $1")
+        .bind(change_id).bind(explicit_generation).execute(&pool).await.unwrap();
+
+    let error = crate::merge_requests::ensure_spec_change_merge_target(&state, repo_id, &mr).await.unwrap_err();
+    assert!(error.to_string().contains("release merge requires line-aware execution"), "{error}");
+
+    state.spec.confirm_future_target(system_id.as_uuid(), "continuity-fix", "main", "test-owner", "Continue on the primary line", &[
+        spec::FutureTargetDecisionInput { repo_id, target_ref: "refs/heads/master".into(), observed_sha: tip.to_string() },
+    ]).await.unwrap();
+    crate::merge_requests::ensure_spec_change_merge_target(&state, repo_id, &mr).await.expect(
+        "an explicit owner decision for the same default ref must permit the historical MR",
+    );
 }
 
 /// The real break stays a break: a non-fast-forward target rewrite is refused
