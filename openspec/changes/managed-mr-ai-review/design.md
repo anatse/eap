@@ -8,6 +8,8 @@
 
 Процесс выбирается тегом MR и действует через organization/project/repository process configuration. Текст заголовка и отдельное repo-level правило не запускают ревью. Open/reopen с подходящим тегом, добавление тега или новый head SHA при сохранённом теге ставят работу в очередь.
 
+Изменения этой спецификации в MR MUST публиковаться платформенным write path с `repository_change_id` и `agent_task_id`: Merge Gate связывает candidate delta со spec change только по provenance MR или его head-коммита; `change_intent` сам по себе трассу не создаёт.
+
 ## D2. Durable generation и идемпотентность
 
 Хранить generation для `(repo_id, mr_id)` в PostgreSQL; увеличивать только при переходе маркера absent→present. Идентичность работы: `(repo_id, mr_id, head_sha, generation)`. Дедуплицировать event delivery, уникальными ограничениями БД предотвращать дубли при retry, рестарте и конкуренции. В PostgreSQL также хранить состояние запусков, task fingerprints и IDs сводок.
