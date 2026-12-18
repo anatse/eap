@@ -762,6 +762,13 @@ async fn a_fix_run_receives_a_failed_declared_check_on_its_exact_head() {
     assert!(agentgw::review_evidence::declared_check_failures(
         &f.pool, f.repo, &f.head, registry, "a.rs",
     ).await.unwrap().is_empty(), "a failed check on an older head is not proof");
+    assert_eq!(
+        agentgw::review_evidence::declared_check_failures(
+            &f.pool, f.repo, &head.to_string(), registry, "a.rs",
+        ).await.unwrap(),
+        [execution_id],
+        "the exact failed declared check covering the finding path must be proof",
+    );
 
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;

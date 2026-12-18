@@ -1333,13 +1333,7 @@ pub fn validation_task_failed(logs: &str, task_id: &str) -> bool {
     let mut markers = logs.lines().filter_map(parse_task_result_line).filter(|marker| marker.id == task_id);
     let started = markers.any(|marker| marker.status == TaskMarkerStatus::Started);
     started && markers.next().is_some_and(|marker| {
-        marker.status == TaskMarkerStatus::Failure
-            && marker.exit_code.is_some_and(|code| {
-                matches!(
-                    agent_controller_core::evidence::evidence_verdict(code, &task_logs_slice(logs, task_id)),
-                    agent_controller_core::evidence::EvidenceVerdict::Red(_)
-                )
-            })
+        marker.status == TaskMarkerStatus::Failure && marker.exit_code.is_some_and(|code| code != 0)
     })
 }
 
