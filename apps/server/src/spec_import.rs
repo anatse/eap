@@ -764,7 +764,7 @@ pub(crate) async fn import_line_proposal(
     if change.proposal.is_none() {
         return Err(common::Error::Conflict("merged proposal has no proposal.md".into()));
     }
-    let members = deps.system_repositories.list_for_system(OrgId::new(system_id)).await?;
+    let members = deps.system_repositories.list_for_system(common::OrgId::new(system_id)).await?;
     if change.repository_ids.is_empty()
         || change.repository_ids.iter().any(|repo| !members.iter().any(|member| member.repo_id.as_uuid() == *repo))
     {
