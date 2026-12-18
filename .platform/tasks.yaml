@@ -1,4 +1,8 @@
 tasks:
+  - id: a-merge-target-continuity
+    type: test
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "merge_target_continuity_tests"]
   - id: acceptance-link
     type: test
     contexts: [ci/ase/identity]
