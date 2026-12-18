@@ -91,8 +91,11 @@ use super::*;
             checkout_path,
         )
         .await;
-        let source_sha = rev_parse(checkout_path, "HEAD").await;
         run_git(&["push", "origin", "HEAD:refs/heads/main"], checkout_path).await;
+        std::fs::write(checkout.join("release-note.txt"), "Release only\n").unwrap();
+        run_git(&["add", "release-note.txt"], checkout_path).await;
+        run_git(&["commit", "-m", "advance the release branch"], checkout_path).await;
+        let source_sha = rev_parse(checkout_path, "HEAD").await;
         run_git(
             &["push", "origin", "HEAD:refs/heads/release/2.4"],
             checkout_path,
@@ -100,7 +103,7 @@ use super::*;
         .await;
 
         let source_ref = "refs/heads/release/2.4";
-        let target_ref = "refs/heads/main";
+        let target_ref = source_ref;
         let (status, session) = post_json_as(
             &fixture.app,
             Some(&human),
