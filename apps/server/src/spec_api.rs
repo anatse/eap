@@ -1786,7 +1786,7 @@ pub async fn get_spec_changes(State(state): State<AppState>, headers: HeaderMap,
             created_from_sha: change.created_from_sha.clone(), archived_at: change.archived_at,
             delta_count: change.deltas.len(), task_count: change.tasks.len(),
             completed_task_count: change.tasks.iter().filter(|task| task.done).count(),
-            catalog_origin: Some(if inherited.get(&change.slug) == Some(&change) { "inherited" } else { "line" }),
+            catalog_origin: Some(if inherited.get(&change.slug).is_some_and(|entry| entry.same_catalog_entry(&change)) { "inherited" } else { "line" }),
         }).collect::<Vec<_>>()).into_response();
     }
 
