@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 54638)
-Total output lines: 5075
-
 // API wrapper over the real REST routes. Same-origin `/api/*`: the iam-proxy
 // web layer injects `Authorization: Bearer <session token>` server-side
 // (REQ-AUTH-001) -- the SPA never attaches credentials itself, and any
@@ -2400,7 +2397,355 @@ export async function markMergeRequestReady(repoId: string, mrId: string): Promi
 /// `POST /repos/{id}/merge-requests/{mrId}/rerun-verification` -- requests
 /// the same repository-controlled `agent/validate` pipeline used on MR open.
 export async function rerunMergeRequestVerification(repoId: string, mrId: string): Promise<{ sha: string; context: string; status: string }> {
-  const res = await apiMutate(`/repos/${repoId}/merge-requests/${…4638 tokens truncated…[];
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/rerun-verification`, "POST");
+  await expectOk(res, "POST rerun verification");
+  return (await res.json()) as { sha: string; context: string; status: string };
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/merge`. A 409 with a
+/// `conflicting_paths`/`blocked_by_base_mr_id` body (REQ-CR-004/006)
+/// throws `MergeFailureError` instead of the generic HTTP-status message
+/// `expectOk` would otherwise produce, so a caller can show the real
+/// files or the blocking merge request rather than just "request failed".
+export async function mergeMergeRequest(repoId: string, mrId: string, deleteSourceBranch = false): Promise<MergeRequestInfo> {
+  const qs = deleteSourceBranch ? "?delete_source_branch=true" : "";
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/merge${qs}`, "POST");
+  if (res.status === 409) {
+    const text = await res.text().catch(() => "");
+    const body = text ? ((): MergeFailureBody | null => { try { return JSON.parse(text) as MergeFailureBody; } catch { return null; } })() : null;
+    if (body && Array.isArray(body.conflicting_paths)) {
+      throw new MergeFailureError(body);
+    }
+    throw new Error(`POST merge -> HTTP 409${text ? `: ${text}` : ""}`);
+  }
+  await expectOk(res, "POST merge");
+  return (await res.json()) as MergeRequestInfo;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/reviews`.
+export async function listReviews(repoId: string, mrId: string): Promise<MrReviewInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/reviews`), "GET reviews");
+  return (await res.json()) as MrReviewInfo[];
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/reviews` -- `state` is
+/// `"approved"` or `"changes_requested"`. Upserts on `(mr_id,
+/// reviewer_subject)`: a caller's later review supersedes their own
+/// earlier one, the backend's own real GitHub-matching semantics.
+export async function submitReview(repoId: string, mrId: string, mrState: "approved" | "changes_requested"): Promise<MrReviewInfo> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/reviews`, "POST", { state: mrState });
+  await expectOk(res, "POST review");
+  return (await res.json()) as MrReviewInfo;
+}
+
+/// Backlog item 4 (tasks/impove_05_09.md): who is *expected* to review
+/// this merge request -- distinct from `MrReviewInfo` above (who
+/// *has*). Seeded from the target repo's own default-reviewer list
+/// (backlog item 3) when the MR is opened, and separately addable.
+
+/// `GET /repos/{id}/merge-requests/{mrId}/requested-reviewers`.
+export async function listRequestedReviewers(repoId: string, mrId: string): Promise<string[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers`), "GET requested reviewers");
+  return ((await res.json()) as { subjects: string[] }).subjects;
+}
+
+/// `POST /repos/{id}/merge-requests/{mrId}/requested-reviewers` --
+/// idempotent, returns the full updated list.
+export async function addRequestedReviewer(repoId: string, mrId: string, subject: string): Promise<string[]> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers`, "POST", { subject });
+  await expectOk(res, "POST requested reviewer");
+  return ((await res.json()) as { subjects: string[] }).subjects;
+}
+
+/// `DELETE /repos/{id}/merge-requests/{mrId}/requested-reviewers/{subject}`
+/// -- idempotent.
+export async function removeRequestedReviewer(repoId: string, mrId: string, subject: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/requested-reviewers/${encodeURIComponent(subject)}`, "DELETE");
+  await expectOk(res, "DELETE requested reviewer");
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/diff` (UI-4a) -- the real diff
+/// content between this MR's target and source tips.
+export async function getMrDiff(repoId: string, mrId: string, offset = 0, limit = 50): Promise<MrDiff> {
+  const qs = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff?${qs}`), "GET diff");
+  return (await res.json()) as MrDiff;
+}
+
+export async function getMrDiffFilePage(repoId: string, mrId: string, path: string, targetOid: string, sourceOid: string, offset = 0): Promise<{ content: string; next_offset?: number | null }> {
+  const qs = new URLSearchParams({ path, target_oid: targetOid, source_oid: sourceOid, offset: String(offset) });
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/diff-file?${qs}`), "GET diff file page");
+  return (await res.json()) as { content: string; next_offset?: number | null };
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/commits` (UI-4d) -- the real
+/// `target..source` commit range this MR would add, newest first.
+export async function getMrCommits(repoId: string, mrId: string): Promise<CommitInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/commits`), "GET MR commits");
+  return (await res.json()) as CommitInfo[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/check-runs` -- every check run
+/// reported against a commit, most recently updated first. Called with
+/// an MR's own `source_oid` (from `getMrDiff`) for that MR's own
+/// check-run status.
+export async function listCheckRuns(repoId: string, sha: string): Promise<CheckRunInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/check-runs`), "GET check runs");
+  return (await res.json()) as CheckRunInfo[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/comments` -- every comment (general
+/// and inline) on this commit.
+export async function listComments(repoId: string, sha: string): Promise<CommitComment[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/comments`), "GET comments");
+  return (await res.json()) as CommitComment[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/diff` (UI-2d).
+export async function getCommitDiff(repoId: string, sha: string): Promise<CommitDiff> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/diff`), "GET commit diff");
+  return (await res.json()) as CommitDiff;
+}
+
+/// `GET /repos/{id}/commits/{sha}/task-references` (UI-8b).
+export async function listTaskReferences(repoId: string, sha: string): Promise<TaskReference[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/task-references`), "GET task references");
+  return (await res.json()) as TaskReference[];
+}
+
+/// `GET /repos/{id}/task-references?reference_text=` -- "Наброски" idea
+/// #4: every commit in this repo whose extracted task reference exactly
+/// matches `referenceText`, oldest first. The reverse of
+/// `listTaskReferences` above.
+export async function searchTaskReferences(repoId: string, referenceText: string): Promise<TaskReference[]> {
+  const res = await expectOk(
+    await apiFetch(`/repos/${repoId}/task-references?reference_text=${encodeURIComponent(referenceText)}`),
+    "GET task reference search",
+  );
+  return (await res.json()) as TaskReference[];
+}
+
+/// `GET /repos/{id}/commits/{sha}/rationale` -- the full rationale bundle
+/// for one commit ("Наброски" idea #3).
+export async function getRationale(repoId: string, sha: string): Promise<Rationale> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/commits/${sha}/rationale`), "GET commit rationale");
+  return (await res.json()) as Rationale;
+}
+
+/// `GET /repos/{id}/merge-requests/{mrId}/comments` -- every comment
+/// across this MR's own commit range, not just the current source tip.
+/// Found live: a comment left while an earlier push was the tip went
+/// silently invisible the moment a later push moved it -- `listComments`
+/// (keyed to one exact sha) can't find it, this can.
+export async function getMrComments(repoId: string, mrId: string): Promise<CommitComment[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/comments`), "GET MR comments");
+  return (await res.json()) as CommitComment[];
+}
+
+/// `POST /repos/{id}/commits/{sha}/comments` -- `filePath`/`line` must
+/// both be set (an inline comment) or both omitted (a general one),
+/// enforced server-side.
+export async function createComment(repoId: string, sha: string, body: string, filePath?: string, line?: number, parentId?: string): Promise<CommitComment> {
+  const res = await apiMutate(`/repos/${repoId}/commits/${sha}/comments`, "POST", { body, file_path: filePath, line, parent_id: parentId });
+  await expectOk(res, "POST comment");
+  return (await res.json()) as CommitComment;
+}
+
+/// A real diff anchor for [`createMrComment`] -- the exact `(base, head)`
+/// diff this comment was composed against, which side of it, and an
+/// optional range end. Verified server-side against the real computed
+/// diff between `diffBaseSha`/`diffHeadSha` (`anchor_range_in_diff`),
+/// not merely stored as given.
+export interface MrCommentAnchor {
+  diffBaseSha: string;
+  diffHeadSha: string;
+  side: "old" | "new";
+  /// Omitted for a single-line comment -- `line` alone is the whole range.
+  lineEnd?: number;
+}
+
+/// `POST /repos/{id}/merge-requests/{mr_id}/comments` (`review-work-items`
+/// task 2.1) -- a real MR-anchored comment, distinct from
+/// [`createComment`]'s bare commit anchor: `mr_id` is set, `sha` is not,
+/// and (when `anchor` is given) the comment carries a verified diff
+/// position instead of just a file/line pair. This is the fix for a real
+/// trap -- a comment created from an MR's diff view used to go through
+/// `createComment` keyed only by the source tip's sha, which is not
+/// actually scoped to *this* merge request at all (any other MR whose own
+/// commit range happens to include that same sha would show it too).
+export async function createMrComment(
+  repoId: string,
+  mrId: string,
+  body: string,
+  filePath?: string,
+  line?: number,
+  anchor?: MrCommentAnchor,
+  parentId?: string,
+  category?: "comment" | "improvement" | "issue",
+  severity?: "minor" | "major" | "blocking",
+): Promise<CommitComment> {
+  const res = await apiMutate(`/repos/${repoId}/merge-requests/${mrId}/comments`, "POST", {
+    body,
+    file_path: filePath,
+    line,
+    line_end: anchor?.lineEnd,
+    diff_base_sha: anchor?.diffBaseSha,
+    diff_head_sha: anchor?.diffHeadSha,
+    side: anchor?.side,
+    parent_id: parentId,
+    category,
+    severity,
+  });
+  await expectOk(res, "POST MR comment");
+  return (await res.json()) as CommitComment;
+}
+
+/// `GET /repos/{id}/comments/{comment_id}/replies?after=&limit=`
+/// (`review-work-items` task 2.2) -- one discussion's own next page of
+/// replies, oldest first. `after` is the last reply's own `created_at`
+/// from the previous page; omitted for the first page.
+
+export type ReviewTaskTransitionState = "addressed" | "resolved" | "dismissed" | "open";
+
+/// Human confirmation that one current AI Review finding may be auto-fixed.
+export async function confirmAiReviewFinding(repoId: string, mrId: string, commentId: string): Promise<void> {
+  await expectOk(await apiMutate(
+    `/repos/${repoId}/merge-requests/${mrId}/ai-review-findings/${commentId}/confirm`,
+    "POST",
+    {},
+  ), "POST AI review finding confirmation");
+}
+
+/// Server-authorized lifecycle transition for an issue-backed review task.
+export async function transitionReviewTask(repoId: string, commentId: string, state: ReviewTaskTransitionState, reason?: string): Promise<CommitComment> {
+  const res = await apiMutate(`/repos/${repoId}/comments/${commentId}/review-task/transition`, "POST", { state, reason });
+  await expectOk(res, "POST review task transition");
+  return (await res.json()) as CommitComment;
+}
+
+export async function listReplies(repoId: string, commentId: string, opts?: { after?: string; limit?: number }): Promise<CommentReplyPage> {
+  const qs = new URLSearchParams();
+  if (opts?.after) qs.set("after", opts.after);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/comments/${commentId}/replies${suffix}`), "GET comment replies");
+  return (await res.json()) as CommentReplyPage;
+}
+
+/// One page of search results plus whether a real next page exists --
+/// `results.length === limit` alone can't tell (the true last page can
+/// legitimately be exactly `limit` items long too).
+export interface SearchResultPage<T> {
+  results: T[];
+  has_more: boolean;
+}
+
+/// `GET /search/commits?q=&repo_id=&limit=&offset=` (UI-6) -- `repo_id`
+/// scopes to one repository, `q must not be empty` server-side (empty is
+/// treated as "no query yet" client-side instead, see `SearchPage`).
+/// `offset` pages through already-ACL-filtered results ("Load more").
+export async function searchCommits(q: string, opts?: { repoId?: string; limit?: number; offset?: number }): Promise<SearchResultPage<CommitHit>> {
+  const qs = new URLSearchParams({ q });
+  if (opts?.repoId) qs.set("repo_id", opts.repoId);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  if (opts?.offset) qs.set("offset", String(opts.offset));
+  const res = await expectOk(await apiFetch(`/search/commits?${qs.toString()}`), "GET search commits");
+  return (await res.json()) as SearchResultPage<CommitHit>;
+}
+
+/// `GET /search/code?q=&repo_id=&limit=&offset=` (NF-35) -- same shape as
+/// `searchCommits`.
+export async function searchCode(q: string, opts?: { repoId?: string; limit?: number; offset?: number }): Promise<SearchResultPage<FileHit>> {
+  const qs = new URLSearchParams({ q });
+  if (opts?.repoId) qs.set("repo_id", opts.repoId);
+  if (opts?.limit) qs.set("limit", String(opts.limit));
+  if (opts?.offset) qs.set("offset", String(opts.offset));
+  const res = await expectOk(await apiFetch(`/search/code?${qs.toString()}`), "GET search code");
+  return (await res.json()) as SearchResultPage<FileHit>;
+}
+
+/// `GET /cluster/nodes` (P3-4) -- every node whose heartbeat is still
+/// fresh, any authenticated caller.
+export async function listClusterNodes(): Promise<ClusterNode[]> {
+  const res = await expectOk(await apiFetch("/cluster/nodes"), "GET cluster nodes");
+  return (await res.json()) as ClusterNode[];
+}
+
+/// `GET /repos/{id}/mirrors` (UI-6) -- this repository's own mirror
+/// configs, with real sync status. Requires `admin` on the repo, same
+/// gate `createMirror` already needs.
+export async function listMirrors(repoId: string): Promise<MirrorInfo[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/mirrors`), "GET mirrors");
+  return (await res.json()) as MirrorInfo[];
+}
+
+/// `POST /repos/{id}/mirrors` -- pull-direction only, `mirror_scheduler.rs`'s
+/// own doc; `credentials_secret_id` isn't taken here since minting a
+/// secret is a separate, deliberately unexposed call (`mirrors.rs`'s own
+/// "resolve, don't mint" doc) -- this UI only ever creates anonymous-remote
+/// mirrors.
+export async function createMirror(repoId: string, remoteUrl: string, direction: "pull" | "push" | "both", credentialsSecretId?: string): Promise<MirrorInfo> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors`, "POST", { remote_url: remoteUrl, direction, credentials_secret_id: credentialsSecretId });
+  await expectOk(res, "POST mirror");
+  return (await res.json()) as MirrorInfo;
+}
+
+export async function listMirrorSyncs(repoId: string, mirrorId: string): Promise<MirrorSyncAttempt[]> {
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/mirrors/${mirrorId}/syncs`), "GET mirror sync history");
+  return (await res.json()) as MirrorSyncAttempt[];
+}
+
+/// REQ-RMR-011: queue one direction for an existing mirror. The server only
+/// records the durable work; the scheduler's worker performs it, so a double
+/// click is one queue row, not two parallel syncs.
+export async function manualMirrorSync(repoId: string, mirrorId: string, direction: "pull" | "push"): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors/${mirrorId}/sync`, "POST", { direction });
+  await expectOk(res, "POST manual mirror sync");
+}
+
+export async function listMirrorCredentials(orgId: string): Promise<MirrorCredentialInfo[]> {
+  const res = await expectOk(await apiFetch(`/orgs/${orgId}/mirror-credentials`), "GET mirror credentials");
+  return (await res.json()) as MirrorCredentialInfo[];
+}
+
+export async function createMirrorCredential(orgId: string, input: Record<string, string>): Promise<MirrorCredentialInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials`, "POST", input);
+  await expectOk(res, "POST mirror credential");
+  return (await res.json()) as MirrorCredentialInfo;
+}
+
+export async function updateMirrorCredential(orgId: string, credentialId: string, input: Record<string, string>): Promise<MirrorCredentialInfo> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials/${credentialId}`, "PUT", input);
+  await expectOk(res, "PUT mirror credential");
+  return (await res.json()) as MirrorCredentialInfo;
+}
+
+export async function revokeMirrorCredential(orgId: string, credentialId: string): Promise<void> {
+  const res = await apiMutate(`/orgs/${orgId}/mirror-credentials/${credentialId}`, "DELETE");
+  await expectOk(res, "DELETE mirror credential");
+}
+
+/// NF-33's "detach" -- `DELETE /repos/{id}/mirrors/{mirror_id}`. Turns a
+/// mirror-imported repository into an ordinary, independently-owned one
+/// (`mirrors::delete_mirror`'s own doc); also the general "stop syncing
+/// this mirror" action for one created through the plain `createMirror`
+/// dialog above.
+export async function deleteMirror(repoId: string, mirrorId: string): Promise<void> {
+  const res = await apiMutate(`/repos/${repoId}/mirrors/${mirrorId}`, "DELETE");
+  await expectOk(res, "DELETE mirror");
+}
+
+/// `GET /repos/{id}/agent-activity` (Phase 7, 7E) -- every recorded
+/// Agent Gateway action against this repository, newest first. The same
+/// `agent_provenance` rows the MCP tool `list_agent_activity` reads,
+/// over REST -- this is the only web-UI-visible surface for anything
+/// the whole Agent Gateway (7A-7F) does, so this call is what makes an
+/// agent's real actions observable to a human without needing an MCP
+/// client at all.
+export async function listAgentActivity(repoId: string, limit?: number): Promise<AgentActivityEntry[]> {
+  const query = limit !== undefined ? `?limit=${limit}` : "";
+  const res = await expectOk(await apiFetch(`/repos/${repoId}/agent-activity${query}`), "GET agent activity");
+  return (await res.json()) as AgentActivityEntry[];
 }
 
 /// `GET /repos/{id}/agent-runs` -- durable lifecycle objects for the pilot

@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 63243)
-Total output lines: 4625
-
 //! Agent Gateway (Phase 7, 7A; `ARCHITECTURE.md` §4.13/§6:
 //! `agentgw/ # MCP server, agent principals & capability tokens`).
 //!
@@ -2058,7 +2055,1004 @@ async fn checkpoint_run_access(pool: &PgPool, bound_run_id: Option<Uuid>, checkp
     .bind(checkpoint_run_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| McpError::internal_error(format!("fail…13243 tokens truncated…on = "Open one merge request per implementation repository of a coordinated workspace, as one set")]
+    .map_err(|error| McpError::internal_error(format!("failed to verify checkpoint run lineage: {error}"), None))?;
+    if reachable == Some(checkpoint_run_id) { Ok(()) } else { Err(McpError::invalid_request("checkpoint is outside this Agent Run lineage", None)) }
+}
+
+pub fn pilot_agent_run_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let tool_allowlist = match &caller.tool_allowlist {
+        Some(requested) => Some(AGENT_RUN_TOOLS.iter().filter(|tool| requested.iter().any(|item| item == **tool)).map(|tool| (*tool).to_string()).collect()),
+        None => Some(AGENT_RUN_TOOLS.iter().map(|tool| (*tool).to_string()).collect()),
+    };
+    let repo_ids = match &caller.repo_ids {
+        Some(requested) if requested.contains(&repo_id) => vec![repo_id],
+        Some(_) => Vec::new(),
+        None => vec![repo_id],
+    };
+    auth::pat::AgentScope { repo_ids: Some(repo_ids), path_globs: caller.path_globs.clone(), tool_allowlist, agent_run_id: None , mcp_connections: None}
+}
+
+/// A continuation worker receives only the tools needed to inspect its
+/// immutable pack, restore/checkpoint work, and propose the next change. It
+/// cannot mint runs, adopt changes, or alter access policy.
+pub fn pilot_continuation_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    const CONTINUATION_TOOLS: &[&str] = &[
+        "list_repositories", "get_repo_tree", "get_file_content", "get_diff",
+        "get_working_agreement",
+        "get_context_pack", "get_checkpoint", "list_checkpoints", "list_agent_runs",
+        "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_checkpoint",
+        "propose_file_change", "open_merge_request", "validate_proposed_change", "run_required_acceptance",
+        "prove_task_evidence", "record_decision", "list_open_tasks", "claim_task", "complete_task", "mark_ready",
+    ];
+    let base = pilot_agent_run_scope(repo_id, caller);
+    let tool_allowlist = base.tool_allowlist.map(|tools| {
+        tools
+            .into_iter()
+            .filter(|tool| {
+                CONTINUATION_TOOLS.iter().any(|allowed| *allowed == tool)
+                    || CODING_WORKER_OWN_TOOLS.iter().any(|allowed| *allowed == tool)
+            })
+            .collect()
+    });
+    auth::pat::AgentScope { tool_allowlist, ..base }
+}
+
+/// What a proposal-writing run may call (`agent-authored-proposal`, REQ-AAP-001): read the
+/// conversation and the repository, checkpoint its own loop, take requirement ids from the
+/// platform, and hand the result over through `submit_proposal`. It writes no git, opens no merge
+/// request, claims and creates no task, and cannot approve anything.
+const PROPOSE_RUN_TOOLS: &[&str] = &[
+    "get_repo_tree", "get_file_content", "get_working_agreement", "list_capabilities", "get_requirement", "preview_spec_consolidation", "get_change_trace",
+    "find_code_references", "search_code", "semantic_search_code", "semantic_search_files", "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
+    "get_tool_skills", "get_conversation_history", "list_conversation_events", "allocate_requirement_ids", "get_proposal_context",
+    "submit_proposal", "request_proposal_input", "transition_agent_run", "record_agent_run_usage", "get_agent_run", "create_checkpoint",
+];
+
+/// The `scope.yaml` of a change a conversation's proposal creates: every repository the change is
+/// implemented in, in the order the caller declared them. Without it the merged change names no
+/// repository and the adoption of its tasks is blocked ("change has no repository scope"). The
+/// parser that reads this back is `spec::parse_scope_file`.
+pub fn change_scope_file(repositories: &[RepoId]) -> String {
+    spec::render_scope_file(&repositories.iter().map(|repo_id| repo_id.as_uuid()).collect::<Vec<_>>())
+}
+
+/// What a read-only AI reviewer may call (`managed-mr-ai-review`): read the repository and the
+/// specification, search and report. It never writes git, opens or merges a
+/// merge request, comments, claims a task or decides anything. The list is applied by the platform
+/// from the task's `reviewer` tag, so a profile naming `*` cannot widen it.
+const REVIEW_RUN_TOOLS: &[&str] = &[
+    "list_repositories", "get_repo_tree", "get_file_content", "get_working_agreement",
+    "list_capabilities", "get_requirement", "search_commits", "explain_commit",
+    "find_code_references", "search_code", "semantic_search_code", "semantic_search_files",
+    "semantic_search_specifications", "semantic_search_architecture", "semantic_search_decisions",
+    "get_tool_skills", "get_agent_run", "record_agent_run_usage", "transition_agent_run",
+];
+
+/// The scope of a reviewer run: the ordinary run scope narrowed to [`REVIEW_RUN_TOOLS`]. Narrowing
+/// (never widening) keeps the caller's grant and the profile's own `allowed_tools` authority.
+pub fn pilot_review_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let base = pilot_agent_run_scope(repo_id, caller);
+    let tool_allowlist = base.tool_allowlist.map(|tools| tools.into_iter().filter(|tool| REVIEW_RUN_TOOLS.contains(&tool.as_str())).collect());
+    auth::pat::AgentScope { tool_allowlist, ..base }
+}
+
+pub fn pilot_proposal_scope(repo_id: RepoId, caller: &auth::pat::AgentScope) -> auth::pat::AgentScope {
+    let tool_allowlist = PROPOSE_RUN_TOOLS
+        .iter()
+        .filter(|tool| caller.tool_allowlist.as_ref().is_none_or(|requested| requested.iter().any(|item| item == **tool)))
+        .map(|tool| (*tool).to_string())
+        .collect();
+    auth::pat::AgentScope { repo_ids: Some(vec![repo_id]), path_globs: caller.path_globs.clone(), tool_allowlist: Some(tool_allowlist), agent_run_id: None , mcp_connections: None}
+}
+
+/// The scope of a run's grant follows what its task is, decided by the platform from the task's
+/// own tags and never from a request of the caller: a task that asks for a proposal gets the
+/// proposal scope, anything else the ordinary run scope.
+pub fn run_scope_for_task(
+    repo_id: RepoId,
+    caller: &auth::pat::AgentScope,
+    task_tags: &[String],
+    profile_allowed_tools: Option<&[String]>,
+) -> auth::pat::AgentScope {
+    run_scope_for_chain(repo_id, caller, task_tags, profile_allowed_tools, None)
+}
+
+/// REQ-ACI-023: [`run_scope_for_task`] further narrowed to the tools the chain's process names
+/// (`process_tools`, see [`process_tool_union`]). The scope is a permission, not a prompt: it is the same
+/// for every attempt of a chain whichever stage is running, and it can only narrow.
+pub fn run_scope_for_chain(
+    repo_id: RepoId,
+    caller: &auth::pat::AgentScope,
+    task_tags: &[String],
+    profile_allowed_tools: Option<&[String]>,
+    process_tools: Option<&[String]>,
+) -> auth::pat::AgentScope {
+    if task_tags.iter().any(|tag| tag == "ai-review-fix") {
+        const APPLY: &str = "apply_review_fix";
+        let mut scope = pilot_review_scope(repo_id, caller);
+        if let Some(granted) = &mut scope.tool_allowlist {
+            for allowed in [profile_allowed_tools, process_tools].into_iter().flatten() {
+                if !names_every_tool(allowed) {
+                    granted.retain(|tool| allowed.contains(tool));
+                }
+            }
+            let profile_allows = profile_allowed_tools.is_some_and(|tools| tools.iter().any(|name| name == APPLY));
+            let process_allows = process_tools.is_none_or(|tools| names_every_tool(tools) || tools.iter().any(|name| name == APPLY));
+            let caller_allows = caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|name| name == APPLY));
+            if profile_allows && process_allows && caller_allows {
+                granted.push(APPLY.to_owned());
+            }
+            for tool in CODING_WORKER_OWN_TOOLS {
+                if caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == tool))
+                    && !granted.iter().any(|allowed| allowed == tool)
+                {
+                    granted.push((*tool).to_owned());
+                }
+            }
+        }
+        return scope;
+    }
+    let proposing = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("propose"));
+    let exploring = task_tags.iter().any(|tag| tag.trim().eq_ignore_ascii_case("explore"));
+    let reviewing = task_tags.iter().any(|tag| {
+        tag.trim().eq_ignore_ascii_case("reviewer") || tag.trim().eq_ignore_ascii_case("supervisor")
+    });
+    let mut scope = if proposing {
+        pilot_proposal_scope(repo_id, caller)
+    } else if reviewing {
+        pilot_review_scope(repo_id, caller)
+    } else {
+        pilot_agent_run_scope(repo_id, caller)
+    };
+    let ordinary = scope.tool_allowlist.clone();
+    if let (Some(profile_tools), Some(granted_tools)) = (profile_allowed_tools, &mut scope.tool_allowlist)
+        && !names_every_tool(profile_tools)
+    {
+        granted_tools.retain(|tool| profile_tools.iter().any(|allowed| allowed == tool));
+    }
+    if let (Some(process_tools), Some(granted_tools)) = (process_tools, &mut scope.tool_allowlist)
+        && !names_every_tool(process_tools)
+    {
+        granted_tools.retain(|tool| process_tools.iter().any(|named| named == tool));
+    }
+    // Review follow-up is an explicit coding capability: it must be named by
+    // both the immutable profile and the pinned process, and the caller's
+    // grant must not have removed it. These tools stay withheld from ordinary
+    // run grants and are never restored by a wildcard.
+    if !proposing && !exploring && !reviewing && let Some(granted_tools) = &mut scope.tool_allowlist {
+        for tool in REVIEW_FOLLOW_UP_TOOLS {
+            let profile_allows = profile_allowed_tools.is_some_and(|tools| tools.iter().any(|allowed| allowed == tool));
+            let process_allows = process_tools.is_some_and(|tools| tools.iter().any(|named| named == tool));
+            let caller_allows = caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == tool));
+            if profile_allows && process_allows && caller_allows && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
+    if proposing && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+        for tool in PROPOSE_WORKER_OWN_TOOLS {
+            if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
+    if exploring && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+        for tool in EXPLORE_WORKER_OWN_TOOLS {
+            if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
+    if reviewing && let Some(granted_tools) = &mut scope.tool_allowlist {
+        for tool in REVIEW_WORKER_OWN_TOOLS {
+            let caller_allows = caller.tool_allowlist.as_ref().is_none_or(|tools| tools.iter().any(|allowed| allowed == tool));
+            if caller_allows && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
+    // The tools the coding worker itself calls stay in the grant whatever the profile and process name: a
+    // profile written before one of them existed would otherwise break every attempt at its start. Only what
+    // the ordinary scope already holds is put back, so this widens nothing a caller was not given; proposal
+    // and explore workers use their separate bookkeeping lists above. Decided 2026-10-01 (task 8.7).
+    if !proposing && !exploring && !reviewing && let (Some(ordinary), Some(granted_tools)) = (&ordinary, &mut scope.tool_allowlist) {
+        for tool in CODING_WORKER_OWN_TOOLS {
+            if ordinary.iter().any(|held| held == tool) && !granted_tools.iter().any(|held| held == tool) {
+                granted_tools.push((*tool).to_owned());
+            }
+        }
+    }
+    scope
+}
+
+/// `*` in a profile's `allowed_tools` or in a process stage's `tools` (decided by the user 2026-10-02): this list
+/// does not narrow the grant. It is the absence of one narrowing, not a permission: the ordinary scope, the
+/// caller's scope and the risk policy still decide what a run may call.
+fn names_every_tool(list: &[String]) -> bool {
+    list.iter().any(|name| name.trim() == "*")
+}
+
+/// What the coding worker calls on the platform for its own bookkeeping, not at the model's request: the
+/// Context Pack of the attempt, the checkpoints of the chain, the declared checks of the task (`prove_task_evidence`)
+/// and the report of the attempt's outcome. `transition_agent_run` is also offered to the model, which is why a
+/// profile may still narrow what the model sees of it; the worker's own report must reach the platform either way.
+/// `record_agent_run_usage` is reported after every model answer (the worker will not send the next request before the
+/// report is stored), so a profile without it stops every attempt at its first answer.
+///
+/// What the worker does with a *write* tool is not here: it publishes its work with `propose_file_change` and
+/// `open_merge_request`, and a profile that does not name them is read-only on purpose; the profile must name what a
+/// worker is to write with. A test lists these two as the deliberate exception.
+pub const CODING_WORKER_OWN_TOOLS: &[&str] = &["create_context_pack", "compile_context_pack", "create_checkpoint", "get_best_checkpoint", "prove_task_evidence", "transition_agent_run", "record_agent_run_usage"];
+
+/// Bookkeeping the proposal and explore workers perform on their own so a profile cannot disable cold recovery, the
+/// report of the attempt's end or the report of its usage.
+pub const PROPOSE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "record_agent_run_usage", "transition_agent_run"];
+pub const EXPLORE_WORKER_OWN_TOOLS: &[&str] = &["create_checkpoint", "get_explore_context", "get_tool_skills", "publish_explore_result", "record_agent_run_usage", "transition_agent_run"];
+/// Bookkeeping of a read-only review worker: loading the pack, reporting usage and outcome,
+/// and recording findings for the review its own task was bound to.
+pub const REVIEW_WORKER_OWN_TOOLS: &[&str] = &[
+    "create_context_pack", "record_agent_run_usage", "transition_agent_run", "publish_reviewer_result", "publish_ai_review_eval_result",
+];
+
+/// The tools a process document names across all its `model` stages, as platform tool names (stages write
+/// them `mcp__<name>`): the union REQ-ACI-023 grants for the whole chain. `None` when no stage names any --
+/// a stage with no `tools` narrows nothing, so a process that names none leaves the scope as it is.
+pub fn process_tool_union(process: &serde_json::Value) -> Option<Vec<String>> {
+    let mut union: Vec<String> = Vec::new();
+    for stage in process.get("stages")?.as_array()? {
+        if stage.get("kind").and_then(serde_json::Value::as_str) != Some("model") {
+            continue;
+        }
+        for tool in stage.get("tools").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str) {
+            let bare = tool.strip_prefix("mcp__").unwrap_or(tool).to_owned();
+            if !union.contains(&bare) {
+                union.push(bare);
+            }
+        }
+    }
+    (!union.is_empty()).then_some(union)
+}
+
+/// The tool union of the process document a task's chain is pinned to (REQ-ACI-020), read from the
+/// platform's own record of the chain and never from the request that creates a run. `None`: the task has no
+/// pinned process, or its process names no tool.
+pub async fn pinned_process_tools_for_task(pool: &PgPool, task_id: Uuid) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let process: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT process FROM managed_job_intent WHERE task_id = $1 AND process IS NOT NULL ORDER BY updated_at DESC, id LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(process.as_ref().and_then(process_tool_union))
+}
+
+/// Returns the tool ceiling from the exact immutable profile version recorded
+/// on a run. Missing `allowed_tools` is treated as an empty allowlist (never as
+/// an implicit wildcard); `None` means the run has no profile attribution.
+pub async fn profile_allowed_tools_for_run(
+    pool: &PgPool,
+    repo_id: RepoId,
+    profile_id: &str,
+    profile_version: i32,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    let body: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT v.body
+           FROM catalog_entity e
+           JOIN catalog_entity_version v ON v.entity_id = e.id
+           JOIN repository r ON r.org_id = e.org_id
+          WHERE r.id = $1 AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3
+          LIMIT 1",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(profile_id.trim())
+    .bind(profile_version)
+    .fetch_optional(pool)
+    .await?;
+    Ok(body.map(|body| {
+        body.get("allowed_tools")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|tool| !tool.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }))
+}
+
+/// Resolve the profile's registered identity and accept it only when a separate controller credential is presented.
+#[derive(Debug)]
+pub enum ManagedIdentityError {
+    Internal(String),
+    Unauthorized,
+}
+
+pub async fn verified_managed_identity_for_run(
+    pool: &PgPool,
+    headers: &http::HeaderMap,
+    repo_id: RepoId,
+    profile_id: Option<&str>,
+    profile_version: Option<i32>,
+) -> Result<Option<Uuid>, ManagedIdentityError> {
+    let (Some(profile_id), Some(profile_version)) = (profile_id, profile_version) else {
+        return Ok(None);
+    };
+    let identity_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT (v.body->>'agent_identity_id')::uuid
+           FROM catalog_entity e
+           JOIN catalog_entity_version v ON v.entity_id = e.id
+           JOIN repository r ON r.org_id = e.org_id
+          WHERE r.id = $1 AND e.kind = 'profile' AND e.slug = $2 AND v.version = $3",
+    )
+    .bind(repo_id.as_uuid())
+    .bind(profile_id.trim())
+    .bind(profile_version)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        ManagedIdentityError::Internal(format!(
+            "failed to resolve registered agent identity: {error}"
+        ))
+    })?
+    .flatten();
+    let Some(identity_id) = identity_id else {
+        return Ok(None);
+    };
+    let Some(expected) = std::env::var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ManagedIdentityError::Internal(
+            "managed agent controller credential is not configured".into(),
+        ));
+    };
+    if expected.len() < 32 {
+        return Err(ManagedIdentityError::Internal(
+            "managed agent controller credential must contain at least 32 bytes".into(),
+        ));
+    }
+    let supplied = headers
+        .get("x-managed-agent-controller-credential")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !constant_time_secret_eq(expected.as_bytes(), supplied.as_bytes()) {
+        return Err(ManagedIdentityError::Unauthorized);
+    }
+    Ok(Some(identity_id))
+}
+
+fn constant_time_secret_eq(expected: &[u8], supplied: &[u8]) -> bool {
+    let mut difference = expected.len() ^ supplied.len();
+    for index in 0..expected.len().max(supplied.len()) {
+        difference |= usize::from(
+            expected.get(index).copied().unwrap_or(0) ^ supplied.get(index).copied().unwrap_or(0),
+        );
+    }
+    difference == 0
+}
+
+fn default_task_priority() -> String {
+    AgentTaskPriority::Normal.as_str().to_string()
+}
+
+/// Whether `validate_proposed_change` may run `image`. Changed by operator
+/// request (2026-09-07) from NF-1's original fail-closed default: an empty
+/// `allowlist` means "no restriction" rather than "refuse every call until
+/// an operator opts in" -- an unconfigured allowlist no longer silently
+/// makes the tool a no-op. A *non-empty* allowlist still enforces exactly
+/// what it names, exclusively. A free function, not a method: the decision
+/// depends only on its two inputs, so it's tested directly with no server,
+/// database or Kubernetes needed.
+fn image_is_allowed(image: &str, allowlist: &[String]) -> bool {
+    allowlist.is_empty() || allowlist.iter().any(|allowed| allowed == image)
+}
+
+/// The validation Job's image for one execution: the caller-passed image,
+/// overridden by the environment a selected task declares for itself
+/// (REQ-RBT-003 — the declarative assignment of an execution environment to
+/// a check, e.g. the browser-e2e dev-stack image). The declared image rides
+/// the same operator allowlist as the caller's, so a repository cannot
+/// widen trust by declaring; conflicting declarations are refused (one Job
+/// runs one environment).
+fn declared_environment_image<'a>(
+    commands: &'a [ValidationCommand],
+    caller_image: &'a str,
+    allowlist: &[String],
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    let mut declared = commands.iter().filter_map(|command| command.image.as_deref());
+    match (declared.next(), declared.next()) {
+        (None, _) => Ok(std::borrow::Cow::Borrowed(caller_image)),
+        (Some(image), None) => {
+            if !image_is_allowed(image, allowlist) {
+                return Err(format!("the task-declared image {image:?} is not on the configured validation image allowlist"));
+            }
+            Ok(std::borrow::Cow::Borrowed(image))
+        }
+        (Some(_), Some(_)) => {
+            Err("the selected tasks declare conflicting validation images; one Job runs one environment".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod environment_images {
+    use super::*;
+
+    fn command(image: Option<&str>) -> ValidationCommand {
+        ValidationCommand {
+            id: "t".into(),
+            task_type: "test".into(),
+            command: vec!["true".into()],
+            contexts: Vec::new(),
+            runner: None,
+            services: Vec::new(),
+            image: image.map(str::to_string),
+        }
+    }
+
+    fn allowlist(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| entry.to_string()).collect()
+    }
+
+    /// No declaration: the caller's image stays (every existing Rust
+    /// validation Job is unaffected by the environment route).
+    #[test]
+    fn no_declaration_keeps_the_caller_image() {
+        let commands = vec![command(None)];
+        assert!(matches!(
+            declared_environment_image(&commands, "caller-image", &allowlist(&[])),
+            Ok(image) if image == "caller-image"
+        ));
+    }
+
+    /// The declaration routes the Job, within the same operator allowlist.
+    #[test]
+    fn a_declared_image_routes_the_job_within_the_allowlist() {
+        let commands = vec![command(Some("e2e-image"))];
+        assert!(matches!(
+            declared_environment_image(&commands, "caller-image", &allowlist(&["e2e-image"])),
+            Ok(image) if image == "e2e-image"
+        ));
+        // A declaration outside the operator allowlist is refused, exactly
+        // like an out-of-allowlist caller image.
+        assert!(declared_environment_image(&commands, "caller-image", &allowlist(&["other-image"])).is_err());
+    }
+
+    /// One Job runs one environment: two selected tasks declaring different
+    /// images is a loud refusal, not a silent pick.
+    #[test]
+    fn conflicting_declarations_are_refused() {
+        let commands = vec![command(Some("a")), command(Some("b"))];
+        assert!(declared_environment_image(&commands, "caller-image", &allowlist(&["a", "b"])).is_err());
+    }
+}
+
+/// Builds the ordered, most-specific-first layer stack
+/// `spec::resolve_agreement_layered` walks: the repository's own
+/// `openspec/config.yaml` first, then the platform-side declarations at
+/// repository / each organization ancestor / deployment level. Shared by
+/// the `get_working_agreement` MCP tool and the `GET
+/// /repos/{id}/working-agreement` REST route so the two can never resolve
+/// the same repository's agreement differently (REQ-AGENT-SDD-032).
+pub async fn working_agreement_layers(
+    file_config: spec::WorkingAgreementConfig,
+    working_agreement: &dyn metadata::WorkingAgreementDeclarationRepository,
+    repo_id: RepoId,
+) -> common::Result<Vec<spec::AgreementLayer>> {
+    let mut layers = vec![spec::AgreementLayer {
+        level: spec::AgreementLevel::Repository,
+        channel: spec::AgreementChannel::File,
+        org_path: None,
+        config: file_config,
+    }];
+    for platform in working_agreement.resolve_layers_for(repo_id).await? {
+        let level = match platform.level {
+            "repository" => spec::AgreementLevel::Repository,
+            "organization" => spec::AgreementLevel::Organization,
+            _ => spec::AgreementLevel::Deployment,
+        };
+        layers.push(spec::AgreementLayer {
+            level,
+            channel: spec::AgreementChannel::Platform,
+            org_path: platform.org_path,
+            config: spec::WorkingAgreementConfig { context: platform.context, rules: platform.rules },
+        });
+    }
+    Ok(layers)
+}const SEMANTIC_SEARCH_MRS_DEFAULT_LIMIT: i64 = 10;
+
+const VALIDATE_MEMORY_REQUEST: &str = "8Gi";
+
+const SEMANTIC_SEARCH_SPECS_MAX_LIMIT: i64 = 50;
+
+/// The child grant is intentionally narrower than the caller's PAT: it is
+/// bound to one repository and cannot create another run or mint credentials.
+/// REQ-AEP-010: the run-scoped grant lives for the whole run, not for an hour. A profile may declare a deadline of
+/// hours, and a run that outlives its token cannot write its journal or terminal report; one day covers every
+/// deadline the controller accepts while staying a bounded credential (the run's end revokes it). This is only the
+/// default: the deployment sets its real lifetime with `APP_AGENT_RUN_GRANT_TTL_SECONDS` (see
+/// [`AgentGateway::with_agent_run_grant_ttl_seconds`]).
+pub const AGENT_RUN_GRANT_TTL_DEFAULT_SECONDS: i64 = 86_400;
+
+const SEMANTIC_SEARCH_FILES_DEFAULT_LIMIT: i64 = 10;
+const SEARCH_CODE_DEFAULT_LIMIT: i64 = 5;
+const SEMANTIC_SEARCH_CODE_DEFAULT_LIMIT: i64 = 8;
+const SEMANTIC_SEARCH_CODE_MAX_LIMIT: i64 = 20;
+/// Windows of one file in an answer: a long file whose windows are all near must not fill it.
+const SEMANTIC_SEARCH_CODE_PER_FILE: i64 = 2;
+const SEARCH_CODE_MAX_LIMIT: usize = 20;
+
+const SEMANTIC_SEARCH_ARCH_MAX_LIMIT: i64 = 50;
+
+const VALIDATE_CPU_REQUEST: &str = "2";
+
+const AGENT_ACTIVITY_DEFAULT_LIMIT: i64 = 50;
+
+const SEMANTIC_SEARCH_FILES_MAX_LIMIT: i64 = 50;
+
+const VALIDATE_MEMORY_LIMIT: &str = "12Gi";
+
+const SEMANTIC_SEARCH_DECISIONS_MAX_LIMIT: i64 = 50;
+
+const SEMANTIC_SEARCH_SPECS_DEFAULT_LIMIT: i64 = 10;
+
+/// Registered tools an Agent Run's own grant deliberately does **not** get by
+/// default. Every registered tool must be in exactly one of
+/// [`AGENT_RUN_TOOLS`] or this list (a test enforces it), so a newly added
+/// tool cannot be silently missing from run grants -- that gap is what
+/// left every `semantic_search_*` tool unreachable for a run-scoped grant
+/// ("this token's tool allowlist does not include this tool") long after
+/// the tools existed.
+#[cfg(test)]
+const AGENT_RUN_WITHHELD_TOOLS: &[&str] = &[
+    "apply_review_fix",
+    "cancel_task",
+    // Restored only for a `reviewer` task (REVIEW_WORKER_OWN_TOOLS), never for an ordinary run.
+    "publish_reviewer_result",
+    "publish_ai_review_eval_result",
+    "create_ai_review_eval_run", "get_ai_review_eval_run", "finish_ai_review_eval_run",
+    // Stopping a Job is a person's or an external agent's call, not a default power of a run.
+    "cancel_validation",
+    // Scoped coding follow-up may restore these only when its pinned profile,
+    // process tool union, and caller grant all name them explicitly.
+    "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
+    "list_review_task_history", "post_comment", "transition_review_task",
+    // Human decisions and identity: never an agent's own call.
+    "approve_agent_run_policy", "submit_conversation_action", "ensure_system_for_repository",
+    // CAG REQ-CAG-006 (design D7): lifting an accepted required scenario is an owner's substantive decision.
+    "authorize_required_scenario",
+    // Generating a consolidation change writes into the SPEC repository and starts its review: a person's call.
+    "start_spec_consolidation", "export_system_spec",
+    // Resolving an uncertain historical target is an owner decision.
+    "confirm_spec_change_target",
+    "create_spec_change_snapshot", "preview_spec_change_snapshot",
+    // Spawning more executions, or destroying refs, is not a default run power.
+    "create_agent_run", "delete_branch", "start_product_process_execution", "command_product_process_execution", "link_task_to_product_process_execution",
+    // Writes into the review/conversation/dependency graph: a profile that
+    // needs one asks for it explicitly.
+    "post_comment", "open_change_set", "add_task_dependency", "remove_task_dependency",
+    "allocate_requirement_ids", "create_conversation_session", "append_conversation_event", "ask_explorer", "request_proposal", "get_proposal_context",
+    // Read-only, not needed by any run yet. Add to `AGENT_RUN_TOOLS` when a
+    // profile actually needs one.
+    "get_blame", "list_replies", "list_tasks", "list_task_blocked", "list_task_blockers",
+    // The journal holds the prompts and answers of a run: for people and analysts, not for a worker's own use.
+    "get_agent_run_journal",
+    "get_task_history",
+    // The safe current picture of the task a run belongs to, like the history it summarizes.
+    "get_task_diagnostics",
+    // Organization-admin catalog data is not available to run-scoped workers.
+    "list_agent_profiles",
+    "list_model_catalog",
+    "list_conversation_events",
+    "list_product_process_definitions",
+];
+
+const AGENT_RUN_TOOLS: &[&str] = &[
+    "list_repositories", "get_repo_tree", "get_file_content", "search_commits",
+    "get_working_agreement",
+    // Read-only: which build and schema this backend runs, so a run can tell a stale server from a bug.
+    "get_backend_build_info",
+    "list_capabilities", "get_requirement", "preview_spec_consolidation", "get_impact", "list_spec_changes",
+    "get_spec_change", "get_change_trace", "list_evidence", "preview_spec_change_adoption", "adopt_spec_change", "ensure_operations_change", "list_change_tasks", "get_work_graph", "get_change_set", "list_product_process_executions", "explain_change_release",
+    "get_workspace_status", "create_workspace", "get_workspace", "get_workspace_context",
+    "get_context_pack",
+    "propose_file_change", "commit_workspace_changes", "open_merge_request", "update_merge_request_tags", "mark_ready", "list_agent_activity",
+    "index_repository", "find_code_references", "search_code", "semantic_search_code", "explain_commit", "record_decision",
+    "semantic_search_commits", "semantic_search_files", "semantic_search_specifications",
+    "semantic_search_architecture", "semantic_search_decisions", "semantic_search_merge_requests",
+    "publish_explore_result", "get_explore_context", "get_tool_skills", "get_conversation_history",
+    "request_clarification", "submit_proposal", "request_proposal_input",
+    "validate_proposed_change", "run_required_acceptance", "prove_task_evidence", "resolve_task_references",
+    // A run checks its own branch without waiting for the Job (user decision 2026-11-13); the cost is three more tool descriptions
+    // in every request of a run that gets the default grant.
+    "start_validation", "list_validation_executions", "get_validation_execution",
+    "find_task_references", "list_mr_reviews",
+    "submit_review", "post_check_run", "mark_ready", "create_task", "list_open_tasks",
+    "claim_task", "release_task", "complete_task",
+    // Admin-scoped catalog operations use the shared write and verification gates.
+    "create_model_catalog_entity", "update_model_catalog_entity", "verify_model_deployment", "list_provider_models",
+    "list_agent_runs", "get_agent_run", "transition_agent_run", "record_agent_run_usage", "create_context_pack", "compile_context_pack", "get_context_pack", "create_checkpoint", "get_checkpoint", "get_best_checkpoint", "list_checkpoints",
+];
+
+const REVIEW_FOLLOW_UP_TOOLS: &[&str] = &[
+    "get_merge_request", "get_merge_request_feedback", "get_diff", "list_comments", "list_replies",
+    "list_review_task_history", "post_comment", "transition_review_task",
+];
+
+const SEMANTIC_SEARCH_MRS_MAX_LIMIT: i64 = 50;
+
+const VALIDATE_CPU_LIMIT: &str = "4";
+
+/// The requirement-id rules a first-time spec push most often gets wrong,
+/// per the 2026-09-09 user report: a missing or malformed
+/// `<!-- id: REQ-... -->` still projects (the platform degrades, it never
+/// refuses a push over this -- `crates/spec::parser`'s own "degrade, don't
+/// refuse" doc), but costs a round trip an agent that calls
+/// `allocate_requirement_ids` first never pays. Shared between
+/// `EnsureSystemForRepositoryOutput::authoring_notes` (reaches an agent at
+/// the moment it becomes relevant, without it needing to already know a
+/// second tool exists) and `allocate_requirement_ids`'s own tool doc (for
+/// an agent that lands there directly, e.g. from a link in this text).
+const SPEC_AUTHORING_NOTES: &str = "Before writing a new '### Requirement:' heading in any openspec/specs/<capability>/spec.md or openspec/changes/<slug>/specs/<capability>/spec.md delta, call allocate_requirement_ids(system_id, prefix, count) and use the real ids it returns -- never hand-write one. Format: '<!-- id: REQ-<PREFIX>-<NNN> -->' (PREFIX is your capability's own short upper-case tag, e.g. REL for release-management; NNN is zero-padded to at least 3 digits and always supplied by allocate_requirement_ids, never chosen by hand). Placement matters as much as format: the id comment must be the first line of the requirement's own body, directly under its '### Requirement: <name>' heading and before that requirement's first '#### Scenario:' line -- a comment placed after a Scenario heading attaches to that scenario instead, silently, not to the requirement above it. A missing or malformed id does not fail the push (the platform still projects the requirement, under a temporary key, so you can fix it in a follow-up commit) but wastes a round trip an upfront allocate_requirement_ids call avoids entirely. Separately, for tracking implementation work: push openspec/changes/<slug>/tasks.md as real git content ('- [ ] 1.1 some text', optionally grouped under '## <heading>' lines) via propose_file_change, then call adopt_spec_change for each implementation repository to turn those checklist lines into a claimable, linked agent_task queue. When the change's scope.yaml declares several repositories, EVERY tasks.md line must name its repository by path in the parenthesized group ('...; репозиторий: <repository.path>; ...') -- a line without the binding is refused ('repository binding is required when the change has multiple repositories', the error lists the accepted paths), and adoption itself needs a PERSON's approval of the change's current intent/spec version in its conversation: an agent cannot record that approval itself -- create_task makes a plain, UNLINKED task that never appears under a tasks.md line in the spec view no matter what you name it; only adopt_spec_change creates the link.";
+
+const AGENT_ACTIVITY_MAX_LIMIT: i64 = 200;
+
+const SEMANTIC_SEARCH_DECISIONS_DEFAULT_LIMIT: i64 = 10;
+
+const SEMANTIC_SEARCH_ARCH_DEFAULT_LIMIT: i64 = 10;impl From<MergeRequest> for MergeRequestDetail {
+    fn from(mr: MergeRequest) -> Self {
+        Self {
+            id: mr.id,
+            target_repo_id: mr.target_repo_id.as_uuid(),
+            target_branch: mr.target_branch,
+            source_repo_id: mr.source_repo_id.as_uuid(),
+            source_branch: mr.source_branch,
+            title: mr.title,
+            description: mr.description,
+            tags: mr.tags,
+            change_intent: mr.change_intent,
+            author_subject: mr.author_subject,
+            status: mr.status.as_str(),
+            is_draft: mr.is_draft,
+            merge_commit_oid: mr.merge_commit_oid.map(|o| o.as_str().to_string()),
+            created_at: mr.created_at,
+            updated_at: mr.updated_at,
+            merged_at: mr.merged_at,
+            closed_at: mr.closed_at,
+            stacked_on_mr_id: mr.stacked_on_mr_id,
+            mergeability: None,
+        }
+    }
+}
+
+impl From<MrReview> for MrReviewDetail {
+    fn from(r: MrReview) -> Self {
+        Self { id: r.id, mr_id: r.mr_id, reviewer_subject: r.reviewer_subject, state: r.state.as_str(), author_kind: r.author_kind.as_str(), submitted_at: r.submitted_at }
+    }
+}
+
+impl From<git::ChangeKind> for ChangeKindSummary {
+    fn from(kind: git::ChangeKind) -> Self {
+        match kind {
+            git::ChangeKind::Added => Self::Added,
+            git::ChangeKind::Deleted => Self::Deleted,
+            git::ChangeKind::Modified => Self::Modified,
+            git::ChangeKind::Renamed { from, similarity_percent } => Self::Renamed { from, similarity_percent },
+            git::ChangeKind::Copied { from, similarity_percent } => Self::Copied { from, similarity_percent },
+        }
+    }
+}
+
+impl From<git::DiffLine> for DiffLineSummary {
+    fn from(line: git::DiffLine) -> Self {
+        let kind = match line.kind {
+            git::DiffLineKind::Context => "context",
+            git::DiffLineKind::Added => "added",
+            git::DiffLineKind::Removed => "removed",
+        };
+        Self { kind, content: line.content }
+    }
+}
+
+impl From<git::DiffHunk> for DiffHunkSummary {
+    fn from(hunk: git::DiffHunk) -> Self {
+        Self {
+            old_start: hunk.old_start,
+            old_lines: hunk.old_lines,
+            new_start: hunk.new_start,
+            new_lines: hunk.new_lines,
+            lines: hunk.lines.into_iter().map(DiffLineSummary::from).collect(),
+        }
+    }
+}
+
+impl From<git::FileChange> for FileChangeSummary {
+    fn from(change: git::FileChange) -> Self {
+        Self {
+            path: change.path,
+            kind: change.kind.into(),
+            old_oid: change.old_oid.map(|o| o.to_string()),
+            new_oid: change.new_oid.map(|o| o.to_string()),
+            is_binary: change.is_binary,
+            hunks: change.hunks.into_iter().map(DiffHunkSummary::from).collect(),
+            truncated: change.truncated,
+        }
+    }
+}
+
+impl From<CommitComment> for CommitCommentSummary {
+    fn from(c: CommitComment) -> Self {
+        Self {
+            id: c.id,
+            author_subject: c.author_subject,
+            body: c.body,
+            file_path: c.file_path,
+            line: c.line,
+            category: c.category.map(|cat| cat.as_str().to_string()),
+            severity: c.severity.map(|sev| sev.as_str().to_string()),
+            review_state: c.review_state.map(|state| state.as_str().to_string()),
+            diff_base_sha: c.diff_base_sha.map(|s| s.as_str().to_string()),
+            diff_head_sha: c.diff_head_sha.map(|s| s.as_str().to_string()),
+            side: c.side.map(|s| s.as_str().to_string()),
+            author_kind: c.author_kind.map(|k| k.as_str().to_string()),
+            grant_name_snapshot: c.grant_name_snapshot,
+            agent_run_id: c.agent_run_id,
+            line_end: c.line_end,
+            parent_id: c.parent_id,
+            root_id: c.root_id,
+            created_at: c.created_at,
+        }
+    }
+}
+
+impl From<ReviewTaskHistory> for ReviewTaskHistorySummary {
+    fn from(h: ReviewTaskHistory) -> Self { Self {
+        id: h.id, comment_id: h.comment_id, from_state: h.from_state.map(|v| v.as_str().to_string()), to_state: h.to_state.as_str().to_string(),
+        actor_subject: h.actor_subject, actor_kind: h.actor_kind.map(|v| v.as_str().to_string()), agent_run_id: h.agent_run_id, agent_identity_id: h.agent_identity_id, reason: h.reason,
+        category_before: h.category_before.map(|v| v.as_str().to_string()), category_after: h.category_after.map(|v| v.as_str().to_string()),
+        severity_before: h.severity_before.map(|v| v.as_str().to_string()), severity_after: h.severity_after.map(|v| v.as_str().to_string()), created_at: h.created_at,
+    }}
+}
+
+impl From<Annotation> for AnnotationSummary {
+    fn from(a: Annotation) -> Self {
+        Self { file: a.file_path, line: a.line, message: a.message }
+    }
+}
+
+impl From<CheckRun> for CheckRunSummary {
+    fn from(c: CheckRun) -> Self {
+        Self {
+            id: c.id,
+            sha: c.sha.to_string(),
+            context: c.context,
+            status: c.status.as_str(),
+            conclusion: c.conclusion.map(|conc| conc.as_str()),
+            target_url: c.target_url,
+            annotations: c.annotations.into_iter().map(AnnotationSummary::from).collect(),
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        }
+    }
+}
+
+impl From<AgentRun> for AgentRunOutput {
+    fn from(run: AgentRun) -> Self {
+        Self {
+            id: run.id, repo_id: run.repo_id.as_uuid(), system_id: run.system_id,
+            spec_change_id: run.spec_change_id, agent_task_id: run.agent_task_id,
+            repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
+            execution_plan_id: run.execution_plan_id,
+            subject: run.subject, token_kind: run.token_kind, harness: run.harness,
+            provider: run.provider, model_id: run.model_id, profile_id: run.profile_id,
+            profile_version: run.profile_version, agent_identity_id: None, deployment_catalog_entity_id: run.deployment_catalog_entity_id, gateway_mode: run.gateway_mode, status: run.status.as_str().to_string(),
+            context_pack_id: run.context_pack_id,
+            context_pack_manifest_hash: None,
+            grant_id: run.grant_id,
+            started_at: run.started_at, finished_at: run.finished_at,
+            input_tokens: run.input_tokens, output_tokens: run.output_tokens,
+            reported_cost_micros: run.reported_cost_micros, usage_source: run.usage_source,
+            outcome: run.outcome, summary: run.summary, journal_enabled: run.journal_enabled, journal_incomplete: run.journal_first_missing_seq.is_some(), journal_first_missing_seq: run.journal_first_missing_seq, created_at: run.created_at,
+            updated_at: run.updated_at, policy_decision_id: None, risk_class: None,
+            grant_token: None,
+            timeline: Vec::new(),
+            diagnostics: None,
+            usage_receipts: None,
+        }
+    }
+}
+
+impl From<metadata::ContextPack> for ContextPackOutput {
+    fn from(pack: metadata::ContextPack) -> Self {
+        Self { id: pack.id, run_id: pack.run_id, repo_id: pack.repo_id.as_uuid(), source_sha: pack.source_sha, manifest: pack.manifest, manifest_hash: pack.manifest_hash, created_at: pack.created_at, current_source_sha: None, is_stale: None, repository_staleness: Vec::new() }
+    }
+}
+
+impl From<intelligence::DecisionRecord> for DecisionRecordSummary {
+    fn from(d: intelligence::DecisionRecord) -> Self {
+        Self {
+            id: d.id,
+            title: d.title,
+            body: d.body,
+            author_subject: d.author_subject,
+            commit_sha: d.commit_sha.map(|s| s.to_string()),
+            mr_id: d.mr_id,
+            created_at: d.created_at,
+        }
+    }
+}
+
+impl From<metadata::MergeRequest> for MergeRequestSummary {
+    fn from(mr: metadata::MergeRequest) -> Self {
+        Self { id: mr.id, title: mr.title, description: mr.description, author_subject: mr.author_subject, source_branch: mr.source_branch, target_branch: mr.target_branch }
+    }
+}
+
+impl From<metadata::MrReview> for MrReviewSummary {
+    fn from(r: metadata::MrReview) -> Self {
+        Self { reviewer_subject: r.reviewer_subject, state: r.state.as_str().to_string(), submitted_at: r.submitted_at }
+    }
+}
+
+impl From<metadata::TaskReference> for TaskReferenceSummary {
+    fn from(t: metadata::TaskReference) -> Self {
+        Self { reference_text: t.reference_text, tracker_name: t.tracker_name, resolved_title: t.resolved_title }
+    }
+}
+
+impl From<AgentTask> for AgentTaskOutput {
+    fn from(t: AgentTask) -> Self {
+        AgentTaskOutput {
+            id: t.id,
+            repo_id: t.repo_id.as_uuid(),
+            title: t.title,
+            description: t.description,
+            status: t.status.as_str().to_string(),
+            priority: t.priority.as_str().to_string(),
+            claimed_by: t.claimed_by,
+            claimed_at: t.claimed_at,
+            completed_at: t.completed_at,
+            author_subject: t.author_subject,
+            created_at: t.created_at,
+            spec_change_task_id: t.spec_change_task_id,
+            repository_change_id: t.repository_change_id,
+            merge_request_id: t.merge_request_id,
+            skill_tags: t.skill_tags,
+            blocked_reason: t.blocked_reason.map(|reason| reason.as_str().to_owned()),
+            model_limit_wait: None,
+            start_not_before: t.start_not_before,
+            dispatch_wait: None,
+            evidence_binding: t.evidence_binding,
+        }
+    }
+}
+
+// Platform MCP methods are routed through the registered tool router;
+// external MCP list/call behavior lives in the custom gateway handler.
+#[tool_router]
+impl AgentGateway {
+    /// Returns the build identity of the backend process serving this MCP
+    /// session. Authentication and the token tool allowlist are checked even
+    /// though this is a read-only diagnostic call.
+    #[tool(name = "get_backend_build_info", description = "Get the running backend build and database schema metadata")]
+    async fn get_backend_build_info(
+        &self,
+        Parameters(GetBackendBuildInfoParams {}): Parameters<GetBackendBuildInfoParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<BackendBuildInfo>, McpError> {
+        self.get_backend_build_info_impl(GetBackendBuildInfoParams {}, parts).await
+    }
+
+    /// Lists organization profiles and their runtime/assignment metadata for an operator.
+    /// The tool requires Admin on the organization and omits credentials and secret references.
+    #[tool(name = "list_agent_profiles", description = "List agent profiles, runtime roles and assignments for an organization the caller administers; no credentials or secret values are returned")]
+    async fn list_agent_profiles(
+        &self,
+        Parameters(params): Parameters<ListAgentProfilesParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListAgentProfilesOutput>, McpError> {
+        self.list_agent_profiles_impl(params, parts).await
+    }
+
+    /// Lists every current model catalog kind for an organization administrator.
+    /// Agent responses use the shared secret projection; deleted rows are opt-in.
+    #[tool(name = "list_model_catalog", description = "List model catalog entities of every kind for an organization the caller administers; secret references are removed and deleted entities are hidden unless include_deleted is true")]
+    async fn list_model_catalog(
+        &self,
+        Parameters(params): Parameters<ListModelCatalogParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListModelCatalogOutput>, McpError> {
+        self.list_model_catalog_impl(params, parts).await
+    }
+
+    /// Lists a provider's current models through the same live server path as REST.
+    #[tool(name = "list_provider_models", description = "Fetch the current models from an organization provider; errors name provider authentication, network, or response failures")]
+    async fn list_provider_models(
+        &self,
+        Parameters(params): Parameters<ListProviderModelsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ListProviderModelsOutput>, McpError> {
+        self.list_provider_models_impl(params, parts).await
+    }
+
+    /// Creates an organization catalog entity through the shared server write path.
+    #[tool(name = "create_model_catalog_entity", description = "Create an allowed model catalog entity for an organization; provider credentials, images, registries, MCP connections, and accept_unverified are unavailable to agents")]
+    async fn create_model_catalog_entity(
+        &self,
+        Parameters(params): Parameters<CreateModelCatalogEntityParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ModelCatalogEntityOutput>, McpError> {
+        self.create_model_catalog_entity_impl(params, parts).await
+    }
+
+    /// Appends a version through the shared server write path and verification gate.
+    #[tool(name = "update_model_catalog_entity", description = "Append a model catalog entity version using expected_version; deployment enabling requires a green verification and accept_unverified is unavailable")]
+    async fn update_model_catalog_entity(
+        &self,
+        Parameters(params): Parameters<UpdateModelCatalogEntityParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ModelCatalogEntityOutput>, McpError> {
+        self.update_model_catalog_entity_impl(params, parts).await
+    }
+
+    /// Verifies a deployment with the same probe used by the REST API.
+    #[tool(name = "verify_model_deployment", description = "Run the live verification probe for a model deployment")]
+    async fn verify_model_deployment(
+        &self,
+        Parameters(params): Parameters<VerifyModelDeploymentParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<ObjectOutput>, McpError> {
+        self.verify_model_deployment_impl(params, parts).await.map(|Json(value)| Json(ObjectOutput(value)))
+    }
+
+    /// Reserve one or more real, collision-free OpenSpec requirement ids
+    /// (`REQ-<PREFIX>-<NNN>`) for a System before writing a new `### Requirement:`
+    /// heading in any `spec.md` or change delta -- never hand-write one. Call
+    /// this first to skip the "missing id"/"malformed id" round trip
+    /// entirely. `prefix` is a flat upper-case tag (e.g. `REL`), no hyphens;
+    /// `count` defaults to 1, max 50.
+    ///
+    /// Fails with a clear, actionable message if the System has no `SPEC`
+    /// repository registered yet, pointing at `ensure_system_for_repository`
+    /// rather than leaving an agent to guess why an otherwise-valid System
+    /// id was rejected.
+    #[tool(
+        name = "allocate_requirement_ids",
+        description = "Reserve one or more real, collision-free OpenSpec requirement ids (REQ-<PREFIX>-<NNN>) for a System before writing a new '### Requirement:' heading in any spec.md or change delta -- never hand-write one. Call this first to skip the 'missing id'/'malformed id' round trip entirely. prefix is a flat upper-case tag (e.g. REL), no hyphens; count defaults to 1, max 50."
+    )]
+    async fn allocate_requirement_ids(
+        &self,
+        Parameters(params): Parameters<AllocateRequirementIdsParams>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<Json<AllocateRequirementIdsOutput>, McpError> {
+        self.allocate_requirement_ids_impl(params, parts).await
+    }
+
+    /// Task 1.2 of `openspec/changes/cross-repo-change-set`
+    /// (REQ-AGENT-SDD-018): opens one merge request per implementation
+    /// repository of a coordinated workspace, as one named set.
+    ///
+    /// **A cross-repository set is N independent same-repository merge
+    /// requests**, not one merge request spanning repositories -- Git has no
+    /// cross-repository transaction, and a branch cannot be targeted from a
+    /// different physical repository. This tool is the coordination, not a
+    /// new kind of merge request: each repository's own opening goes through
+    /// [`AgentGateway::open_one_merge_request`], the exact path
+    /// `open_merge_request` uses, so the set can never become a way around
+    /// that path's own checks.
+    ///
+    /// **Partial failure stays visible** (the same discipline
+    /// `create_workspace` already applies to branches): one repository
+    /// failing never aborts the others, each records its own `mr_status`
+    /// and `mr_error`, and the set reports `PARTIAL` rather than a
+    /// success that isn't true.
+    ///
+    /// **Idempotent by the row that already exists** (`design.md` Р1): the
+    /// workspace's own `(workspace_id, repo_id)` row is the key, so a repeat
+    /// call returns the merge requests already recorded and never opens a
+    /// second one anywhere.
+    #[tool(name = "open_change_set", description = "Open one merge request per implementation repository of a coordinated workspace, as one set")]
     async fn open_change_set(
         &self,
         Parameters(params): Parameters<OpenChangeSetParams>,
