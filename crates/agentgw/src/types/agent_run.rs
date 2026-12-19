@@ -54,6 +54,7 @@ pub struct AgentRunOutput {
     pub agent_task_id: Option<Uuid>,
     pub repository_change_id: Option<Uuid>,
     pub parent_run_id: Option<Uuid>,
+    pub execution_plan_id: Option<Uuid>,
     pub subject: String,
     pub token_kind: String,
     pub harness: String,

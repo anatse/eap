@@ -116,7 +116,7 @@ impl AgentGateway {
             // A concurrent worker may build at the same time. Only the first decision is kept,
             // and every worker uses the stored result, including the worker that lost the race.
             let candidate = self
-                .compile_review_context(run.repo_id, &source, claims)
+                .compile_review_context(run.repo_id, run.id, &source, claims)
                 .await?;
             let (manifest, blocker): (Option<Value>, Option<String>) = match candidate {
                 Ok(manifest) => (Some(manifest), None),
@@ -203,10 +203,11 @@ impl AgentGateway {
     async fn compile_review_context(
         &self,
         repo_id: RepoId,
+        run_id: Uuid,
         input: &ReviewContextSource,
         claims: &Claims,
     ) -> Result<Result<Value, String>, McpError> {
-        let review = match self.read_review_material(repo_id, input, claims).await? {
+        let review = match self.read_review_material(repo_id, run_id, input, claims).await? {
             Ok(review) => review,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -260,6 +261,7 @@ impl AgentGateway {
     async fn read_review_material(
         &self,
         repo_id: RepoId,
+        run_id: Uuid,
         input: &ReviewContextSource,
         claims: &Claims,
     ) -> Result<Result<Value, String>, McpError> {
@@ -403,7 +405,7 @@ impl AgentGateway {
             .as_ref()
             .and_then(|p| p.system_id.zip(p.spec_change_id))
         {
-            change = self.change_material(system_id, change_id, claims).await?;
+            change = self.change_material(system_id, change_id, run_id, claims).await?;
             if change["reason"] == "acl_or_path_scope" {
                 return Err(McpError::invalid_request(
                     "the review grant cannot read the linked change",

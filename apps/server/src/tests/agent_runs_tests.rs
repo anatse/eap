@@ -886,7 +886,7 @@ use super::*;
         write("crates/scope/src/lib.rs", "// SCOPE-AT-APPROVAL\n");
         // The adopt tool's own contract: the checklist is already pushed here, and its
         // line bytes parse to exactly the store rows below (the unified content check).
-        write("openspec/changes/ctx-change/tasks.md", "- [ ] 1.1 First step (proof: the first proof; trap: the first trap)\n- [ ] 2.1 Second step (REQ-CTX-001; edit `scope_symbol` and `text_only_symbol`; proof: SECOND-PROOF; trap: SECOND-TRAP)\n");
+        write("openspec/changes/ctx-change/tasks.md", "## Work\n\n- [ ] 1.1 First step (proof: the first proof; trap: the first trap)\n- [ ] 2.1 Second step (REQ-CTX-001; edit `scope_symbol` and `text_only_symbol`; proof: SECOND-PROOF; trap: SECOND-TRAP)\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "the approved change"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
@@ -907,13 +907,13 @@ use super::*;
         sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'agent/proposal/x/ctx-change', 'proposal', 'someone')").bind(proposal_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha) VALUES ($1, $2, 'i', 's', $3)").bind(spec_change_id).bind(proposal_mr).bind(&approved_sha).execute(&pool).await.unwrap();
         // A repository snapshot taken at some other moment must not outrank the approval.
-        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at) VALUES ($1, $2, $3, now())").bind(spec_change_id).bind(repo_id.as_uuid()).bind("b".repeat(40)).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, target_ref, taken_at) VALUES ($1, $2, $3, 'refs/heads/main', now())").bind(spec_change_id).bind(repo_id.as_uuid()).bind("b".repeat(40)).execute(&pool).await.unwrap();
 
         let subject = format!("ctx-agent-{}", Uuid::new_v4().simple());
         bind_and_invalidate(&state, org_id, &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
         bind_and_invalidate(&state, common::OrgId::new(system_id), &subject, metadata::Role::Maintainer, metadata::Effect::Allow).await;
         let agent = format!("Bearer {}", auth::pat::create_agent(&pool, &subject, "ctx agent", None).await.unwrap().token);
-        let app = build_app(state);
+        let app = build_app(state.clone());
         let call = |bearer: String, tool: &'static str, args: serde_json::Value| {
             let app = app.clone();
             async move {
@@ -924,6 +924,7 @@ use super::*;
 
         let adopted = call(agent.clone(), "adopt_spec_change", serde_json::json!({"system_id": system_id, "slug": "ctx-change", "repo_id": repo_id.as_uuid()})).await;
         let repository_change_id = adopted["result"]["structuredContent"]["repository_change_id"].as_str().unwrap_or_else(|| panic!("adoption failed: {adopted}")).to_owned();
+        state.agent_tasks.release_execution_for_change(repository_change_id.parse().unwrap(), repo_id, "ctx-test", "test execution release").await.unwrap();
         let task_of = |number: &'static str| {
             let pool = pool.clone();
             async move { sqlx::query_scalar::<_, Uuid>("SELECT t.id FROM agent_task t JOIN spec_change_task s ON s.id = t.spec_change_task_id WHERE t.repo_id = $1 AND s.number = $2 AND s.spec_change_id = $3").bind(repo_id.as_uuid()).bind(number).bind(spec_change_id).fetch_one(&pool).await.unwrap() }
@@ -958,7 +959,7 @@ use super::*;
         // attempt edits is read at the pack's own source commit, the change text
         // stays pinned to the approval.
         let snapshot_sha = String::from_utf8(tokio::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(dir).output().await.unwrap().stdout).unwrap().trim().to_owned();
-        sqlx::query("UPDATE spec_change_snapshot SET base_sha = $1 WHERE spec_change_id = $2").bind(&snapshot_sha).bind(spec_change_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE spec_change_snapshot SET base_sha = $1, target_ref = 'refs/heads/main' WHERE spec_change_id = $2").bind(&snapshot_sha).bind(spec_change_id).execute(&pool).await.unwrap();
         // The code index knows `scope_symbol` is defined in symbol_home.rs; `scope_symbol_extra`
         // (a substring hit of the index's own matching) lives elsewhere and must not be pulled in.
         for (symbol, name, path, line) in [("s scope_symbol().", "scope_symbol", "crates/scope/src/symbol_home.rs", 4_000_i32), ("s scope_symbol_extra().", "scope_symbol_extra", "crates/scope/src/noise.rs", 0)] {
@@ -981,6 +982,10 @@ use super::*;
         let pack = &pack["result"]["structuredContent"];
         assert!(pack.is_object(), "the pack must be built from the run's own linkage: {reply}");
         let manifest = &pack["manifest"];
+        let first_plan_id = run["execution_plan_id"].as_str().unwrap_or_else(|| panic!("run did not pin its execution plan: {run}"));
+        assert_eq!(manifest["authoritative"]["change"]["execution_plan"]["id"], first_plan_id);
+        assert_eq!(manifest["authoritative"]["repositories"][0]["repository"]["source_ref"], "refs/heads/main");
+        assert_eq!(manifest["authoritative"]["repositories"][0]["repository"]["source_sha"], snapshot_sha);
 
         let change = &manifest["authoritative"]["change"];
         assert_eq!((change["available"].as_bool(), change["source_sha"].as_str(), change["pinned_by"].as_str()), (Some(true), Some(approved_sha.as_str()), Some("approved_proposal")), "{change}");
@@ -1004,7 +1009,7 @@ use super::*;
         // content, read at the pack's source commit, before any model call; a
         // named file that does not exist is reported, not silently dropped.
         let scope = manifest["authoritative"]["edit_scope"].as_array().unwrap_or_else(|| panic!("no edit_scope in {manifest}"));
-        assert_eq!(scope.len(), 6, "{scope:?}");
+        assert_eq!(scope.len(), 7, "{scope:?}");
         // REQ-ACI-009: a symbol the task names is resolved through the code index to the file
         // that defines it -- exactly that symbol, not the index's substring neighbours.
         assert_eq!((scope[2]["path"].as_str(), scope[2]["found"].as_bool(), scope[2]["via"].as_str()), (Some("crates/scope/src/symbol_home.rs"), Some(true), Some("symbol:scope_symbol")), "{scope:?}");
@@ -1036,7 +1041,7 @@ use super::*;
         assert!(scope[0]["line_ranges"].as_array().unwrap().iter().any(|range| range[0].as_u64().unwrap() <= 3_001 && range[1].as_u64().unwrap() >= 3_001), "{scope:?}");
         // Same score, so code comes before documentation, and both after the definition.
         let order: Vec<&str> = scope.iter().map(|entry| entry["path"].as_str().unwrap()).collect();
-        assert_eq!(&order[3..], ["crates/scope/src/searched.rs", "crates/scope/src/user.rs", "ARCHITECTURE.md"], "{order:?}");
+        assert_eq!(&order[3..], ["crates/scope/src/searched.rs", "crates/scope/src/user.rs", "ARCHITECTURE.md", "crates/scope/src/"], "{order:?}");
         assert_eq!((scope[1]["path"].as_str(), scope[1]["found"].as_bool()), (Some("missing/nowhere.rs"), Some(false)), "{scope:?}");
 
         // REQ-ACI-011: a first attempt has no previous one. When it fails with a class, the run that
@@ -1048,12 +1053,27 @@ use super::*;
         let first_grant = format!("Bearer {}", run["grant_token"].as_str().unwrap());
         let running = call(first_grant.clone(), "transition_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run["id"], "status": "running"})).await;
         assert!(running["result"]["structuredContent"].is_object(), "{running}");
+        write("docs/after-snapshot.md", "DEFAULT-ADVANCED-AFTER-RUN\n");
+        run_git(&["add", "."], dir).await;
+        run_git(&["commit", "-m", "advance the default after the run starts"], dir).await;
+        run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
+        let amendment_mr = Uuid::new_v4();
+        sqlx::query("INSERT INTO merge_request (id, target_repo_id, target_branch, source_repo_id, source_branch, title, author_subject) VALUES ($1, $2, 'main', $2, 'agent/proposal/amendment/ctx-change', 'amendment', 'someone')")
+            .bind(amendment_mr).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO spec_execution_plan (spec_change_id, proposal_merge_request_id, approved_intent_sha, approved_spec_sha, approved_proposal_commit_sha, version) VALUES ($1, $2, 'i2', 's2', $3, 2)")
+            .bind(spec_change_id).bind(amendment_mr).bind(&snapshot_sha).execute(&pool).await.unwrap();
         let failed = call(first_grant, "transition_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": run["id"], "status": "failed", "outcome": "failed", "failure": {"class": "no_edit", "data": {}}})).await;
         assert!(failed["result"]["structuredContent"].is_object(), "{failed}");
         let retried = call(agent.clone(), "create_agent_run", serde_json::json!({"repo_id": repo_id.as_uuid(), "harness": "ctx-test", "repository_change_id": repository_change_id, "agent_task_id": second, "parent_run_id": run["id"]})).await;
         let retry = retried["result"]["structuredContent"].clone();
+        assert_eq!(retry["execution_plan_id"], first_plan_id, "retry must inherit the exact plan selected by its parent run");
         let retry_grant = format!("Bearer {}", retry["grant_token"].as_str().unwrap_or_else(|| panic!("the retry run must be created: {retried}")));
         let second_pack = call(retry_grant, "create_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "run_id": retry["id"]})).await;
+        let retry_change = &second_pack["result"]["structuredContent"]["manifest"]["authoritative"]["change"];
+        assert_eq!(retry_change["execution_plan"]["id"], first_plan_id);
+        assert_eq!(retry_change["source_sha"], approved_sha, "retry must retain the execution plan pinned by its parent run");
+        assert!(retry_change["files"].to_string().contains("APPROVED-PROPOSAL-TEXT"), "retry must read the parent's approved inputs: {retry_change}");
+        assert!(!retry_change["files"].to_string().contains("REWRITTEN-AFTER-APPROVAL"), "a later amendment must not replace the original run's context: {retry_change}");
         let previous = &second_pack["result"]["structuredContent"]["manifest"]["authoritative"]["previous_attempt"];
         assert_eq!((previous["run_id"].as_str(), previous["class"].as_str()), (run["id"].as_str(), Some("no_edit")), "{second_pack}");
         // `no_edit` names where to start: the first file of the scope the platform could read.
