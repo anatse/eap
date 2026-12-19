@@ -669,6 +669,7 @@ export interface AgentRunInfo {
   agent_task_id?: string;
   repository_change_id?: string;
   parent_run_id?: string;
+  execution_plan_id?: string | null;
   subject: string;
   token_kind: "human" | "agent";
   harness: string;

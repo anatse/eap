@@ -2843,6 +2843,7 @@ impl From<AgentRun> for AgentRunOutput {
             id: run.id, repo_id: run.repo_id.as_uuid(), system_id: run.system_id,
             spec_change_id: run.spec_change_id, agent_task_id: run.agent_task_id,
             repository_change_id: run.repository_change_id, parent_run_id: run.parent_run_id,
+            execution_plan_id: run.execution_plan_id,
             subject: run.subject, token_kind: run.token_kind, harness: run.harness,
             provider: run.provider, model_id: run.model_id, profile_id: run.profile_id,
             profile_version: run.profile_version, agent_identity_id: None, deployment_catalog_entity_id: run.deployment_catalog_entity_id, gateway_mode: run.gateway_mode, status: run.status.as_str().to_string(),

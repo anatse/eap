@@ -117,6 +117,7 @@ pub struct AgentRun {
     pub agent_task_id: Option<Uuid>,
     pub repository_change_id: Option<Uuid>,
     pub parent_run_id: Option<Uuid>,
+    pub execution_plan_id: Option<Uuid>,
     pub subject: String,
     pub token_kind: String,
     pub harness: String,
@@ -300,6 +301,7 @@ struct Row {
     agent_task_id: Option<Uuid>,
     repository_change_id: Option<Uuid>,
     parent_run_id: Option<Uuid>,
+    execution_plan_id: Option<Uuid>,
     subject: String,
     token_kind: String,
     harness: String,
@@ -332,7 +334,7 @@ struct Row {
     updated_at: DateTime<Utc>,
 }
 
-const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, context_mode, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, journal_first_missing_seq, created_at, updated_at";
+const RUN_COLUMNS: &str = "id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, execution_plan_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, context_mode, status, context_pack_id, grant_id, started_at, finished_at, input_tokens, output_tokens, reported_cost_micros, usage_source, outcome, summary, journal_enabled, journal_first_missing_seq, created_at, updated_at";
 
 fn row_to_run(row: Row) -> Result<AgentRun> {
     Ok(AgentRun {
@@ -343,6 +345,7 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
         agent_task_id: row.agent_task_id,
         repository_change_id: row.repository_change_id,
         parent_run_id: row.parent_run_id,
+        execution_plan_id: row.execution_plan_id,
         subject: row.subject,
         token_kind: row.token_kind,
         harness: row.harness,
@@ -380,10 +383,25 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
 impl AgentRunRepository for PostgresAgentRunRepository {
     async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
         let query = format!(
-            "INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, gateway_mode, context_mode, journal_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
-            COALESCE((SELECT version.body->>'gateway_mode' FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version WHERE entity.id = $16 AND entity.kind = 'deployment'), 'shadow'), \
-            COALESCE((SELECT version.body->>'context_mode' FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version WHERE entity.id = $16 AND entity.kind = 'deployment'), 'compiled'), \
-            COALESCE((SELECT o.agent_run_journal_enabled FROM repository r JOIN organization o ON o.id = r.org_id WHERE r.id = $2), false)) RETURNING {RUN_COLUMNS}"
+            "WITH binding AS ( \
+                 SELECT COALESCE($3, parent.system_id, change.system_id) AS system_id, \
+                        COALESCE($4, parent.spec_change_id, direct_change.spec_change_id, task_change.spec_change_id) AS spec_change_id, \
+                        COALESCE($6, parent.repository_change_id, task.repository_change_id) AS repository_change_id, \
+                        parent.execution_plan_id AS parent_plan_id \
+                   FROM (SELECT 1) seed \
+                   LEFT JOIN agent_run parent ON parent.id = $7 \
+                   LEFT JOIN repository_change direct_change ON direct_change.id = $6 \
+                   LEFT JOIN agent_task task ON task.id = $5 \
+                   LEFT JOIN repository_change task_change ON task_change.id = task.repository_change_id \
+                   LEFT JOIN spec_change change ON change.id = COALESCE($4, parent.spec_change_id, direct_change.spec_change_id, task_change.spec_change_id) \
+             ) \
+             INSERT INTO agent_run (id, repo_id, system_id, spec_change_id, agent_task_id, repository_change_id, parent_run_id, subject, token_kind, harness, provider, model_id, profile_id, profile_version, deployment_id, deployment_catalog_entity_id, deployment_version, model_secret_store, model_secret_name, model_secret_version, execution_plan_id, gateway_mode, context_mode, journal_enabled) \
+             SELECT $1, $2, binding.system_id, binding.spec_change_id, $5, binding.repository_change_id, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
+                    CASE WHEN $7::uuid IS NOT NULL THEN binding.parent_plan_id ELSE (SELECT plan.id FROM spec_execution_plan plan WHERE plan.spec_change_id = binding.spec_change_id ORDER BY plan.version DESC LIMIT 1) END, \
+                    COALESCE((SELECT version.body->>'gateway_mode' FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version WHERE entity.id = $16 AND entity.kind = 'deployment'), 'shadow'), \
+                    COALESCE((SELECT version.body->>'context_mode' FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id AND version.version = entity.current_version WHERE entity.id = $16 AND entity.kind = 'deployment'), 'compiled'), \
+                    COALESCE((SELECT o.agent_run_journal_enabled FROM repository r JOIN organization o ON o.id = r.org_id WHERE r.id = $2), false) \
+               FROM binding RETURNING {RUN_COLUMNS}"
         );
         let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(run.id)
