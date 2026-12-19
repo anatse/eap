@@ -353,7 +353,8 @@ impl AgentGateway {
         let run_plan = sqlx::query_scalar::<_, Option<Uuid>>("SELECT execution_plan_id FROM agent_run WHERE id = $1")
             .bind(run_id).fetch_optional(&self.db_pool).await.map_err(|e| internal("the run's execution plan", &e))?;
         let (run_exists, run_plan_id) = (run_plan.is_some(), run_plan.flatten());
-        let row: Option<(String, Uuid, Option<Uuid>, Option<i32>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        type ChangeMaterialRow = (String, Uuid, Option<Uuid>, Option<i32>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        let row: Option<ChangeMaterialRow> = sqlx::query_as(
             "SELECT change.slug, change.repo_id, plan.id, plan.version, plan.approved_intent_sha, plan.approved_spec_sha, plan.approved_proposal_commit_sha, \
                     CASE WHEN proposal.target_branch LIKE 'refs/heads/%' THEN proposal.target_branch ELSE 'refs/heads/' || proposal.target_branch END, snapshot.base_sha \
              FROM spec_change change \
