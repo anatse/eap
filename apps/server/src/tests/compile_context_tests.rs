@@ -59,7 +59,7 @@ use sha2::{Digest as _, Sha256};
         write("crates/scope/src/lib.rs", scope_file);
         write("crates/scope/src/big.rs", &big_scope_file());
         write("docs/gearbox.md", GEARBOX_TEXT);
-        write("openspec/changes/cmp-change/tasks.md", "- [ ] 1.1 Compile step (REQ-CMP-001; proof: COMPILE-PROOF; trap: COMPILE-TRAP)\n");
+        write("openspec/changes/cmp-change/tasks.md", "## Work\n\n- [ ] 1.1 Compile step (REQ-CMP-001; proof: COMPILE-PROOF; trap: COMPILE-TRAP)\n");
         run_git(&["add", "."], dir).await;
         run_git(&["commit", "-m", "the approved change"], dir).await;
         run_git(&["push", bare.to_str().unwrap(), "main"], dir).await;
@@ -190,16 +190,18 @@ use sha2::{Digest as _, Sha256};
     #[tokio::test]
     async fn the_search_lane_follows_the_links_and_never_displaces_them_and_the_same_input_compiles_to_the_same_pack() {
         let fixture = adopted().await;
-        let Adopted { state, app, repo_id, task_id, agent, .. } = &fixture;
+        let Adopted { state, app, repo_id, task_id, agent, approved_sha, .. } = &fixture;
         let (repo_id, task_id) = (*repo_id, *task_id);
         let index = state.vector_index.as_ref();
         let model = state.embedder.model_id().to_owned();
         let vector = state.embedder.embed(&["calibrate the sprocket gearbox".to_owned()]).await.unwrap().remove(0);
-        let blob = format!("{:040x}", Uuid::new_v4().as_u128());
+        let source = common::Oid::new(approved_sha.clone()).unwrap();
+        let code_blob = state.git_backend.list_tree(repo_id, source.clone(), "crates/scope/src").await.unwrap().unwrap().into_iter().find(|entry| entry.name == "lib.rs").unwrap().oid.to_string();
+        let file_blob = state.git_backend.list_tree(repo_id, source, "docs").await.unwrap().unwrap().into_iter().find(|entry| entry.name == "gearbox.md").unwrap().oid.to_string();
         let phantom_commit = format!("{:040x}", Uuid::new_v4().as_u128());
-        let chunk = intelligence::CodeChunkRow { start_line: 1, end_line: 5, preview: "fn sprocket_gearbox() { /* CODE-WINDOW-TEXT */ }".to_owned(), is_test: false, embedding: vector.clone() };
-        index.replace_code_chunks(repo_id, "src/sprocket.rs", &blob, &blob, &model, &[chunk]).await.unwrap();
-        index.upsert_file_embedding(repo_id, "docs/gearbox.md", &blob, &blob, &model, &vector).await.unwrap();
+        let chunk = intelligence::CodeChunkRow { start_line: 2, end_line: 2, preview: "pub fn compiled() {}".to_owned(), is_test: false, embedding: vector.clone() };
+        index.replace_code_chunks(repo_id, "crates/scope/src/lib.rs", &approved_sha, &code_blob, &model, &[chunk]).await.unwrap();
+        index.upsert_file_embedding(repo_id, "docs/gearbox.md", &approved_sha, &file_blob, &model, &vector).await.unwrap();
         index.upsert_commit_embedding(repo_id, &phantom_commit, &model, &vector).await.unwrap();
 
         let compile = |args: serde_json::Value| {
@@ -215,9 +217,9 @@ use sha2::{Digest as _, Sha256};
         let retrieved = lane_of("retrieved");
 
         // The hits are in the pack as retrieved items with the query and the distance for a reason.
-        let code = retrieved.iter().find(|item| item["source"]["locator"] == "src/sprocket.rs#L1-L5").unwrap_or_else(|| panic!("no code hit: {manifest}"));
+        let code = retrieved.iter().find(|item| item["source"]["locator"] == "crates/scope/src/lib.rs#L2-L2").unwrap_or_else(|| panic!("no code hit: {manifest}"));
         assert!(code["reason"].as_str().unwrap().contains("search hit for") && code["reason"].as_str().unwrap().contains("distance"), "{code}");
-        assert_eq!(answer["contents"][code["key"].as_str().unwrap()], "fn sprocket_gearbox() { /* CODE-WINDOW-TEXT */ }");
+        assert_eq!(answer["contents"][code["key"].as_str().unwrap()], "pub fn compiled() {}");
         // A file hit carries no text of its own: the platform read it from git, and the digest is of what it read.
         let file = retrieved.iter().find(|item| item["source"]["locator"] == "docs/gearbox.md").unwrap_or_else(|| panic!("no file hit: {manifest}"));
         assert_eq!(answer["contents"][file["key"].as_str().unwrap()], GEARBOX_TEXT);
@@ -254,6 +256,28 @@ use sha2::{Digest as _, Sha256};
         assert_eq!(off["manifest"]["items"].as_array().unwrap().len(), lane_of("deterministic").len());
     }
 
+    /// REQ-SDC-006: a same-path index entry from another participant version is omitted and named in availability.
+    #[tokio::test]
+    async fn a_file_hit_from_another_line_is_not_mixed_into_the_execution_context() {
+        let fixture = adopted().await;
+        let Adopted { state, app, repo_id, task_id, agent, .. } = &fixture;
+        let (repo_id, task_id) = (*repo_id, *task_id);
+        let vector = state.embedder.embed(&["calibrate the sprocket gearbox".to_owned()]).await.unwrap().remove(0);
+        let foreign_blob = format!("{:040x}", Uuid::new_v4().as_u128());
+        state.vector_index.upsert_file_embedding(repo_id, "docs/gearbox.md", &fixture.approved_sha, &foreign_blob, state.embedder.model_id(), &vector).await.unwrap();
+
+        let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({
+            "repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 20_000, "hits_per_kind": 20
+        })).await["result"]["structuredContent"].clone();
+        let key = format!("file:{}:docs/gearbox.md", repo_id.as_uuid());
+        let items = answer["manifest"]["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}"));
+        assert!(!items.iter().any(|item| item["key"] == key), "the foreign projection entered the pack: {answer}");
+        assert!(answer["manifest"]["unavailable"].as_array().unwrap().iter().any(|item|
+            item["key"] == key && item["reason"].as_str().is_some_and(|reason| reason.contains("pinned source"))
+        ), "the omitted projection is not explained in availability: {}", answer["manifest"]);
+        assert!(!answer["contents"].to_string().contains("GEARBOX-FILE-TEXT"), "foreign line text leaked into the context: {answer}");
+    }
+
     /// A change the platform has no pinned text for (no approved proposal commit, no snapshot) gives the pack no change
     /// files; the manifest says so in `unavailable` instead of being silent about it (REQ-CFB-003).
     /// context-fabric 3.6 (REQ-CFB-001, CF-D10): a call that names no `hits_per_kind` takes up to 20 hits from an index.
@@ -271,8 +295,8 @@ use sha2::{Digest as _, Sha256};
             index.replace_code_chunks(repo_id, &format!("src/window{n}.rs"), &blob, &blob, &model, &[chunk]).await.unwrap();
         }
         let answer = mcp_as(app, agent, "compile_context_pack", serde_json::json!({"repo_id": repo_id.as_uuid(), "agent_task_id": task_id, "budget_tokens": 200_000})).await["result"]["structuredContent"].clone();
-        let windows = answer["manifest"]["items"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}")).iter().filter(|item| item["source"]["locator"].as_str().is_some_and(|locator| locator.starts_with("src/window"))).count();
-        assert_eq!(windows, 20, "the default is 20 hits per index, not the 5 of before: {}", answer["manifest"]);
+        let windows = answer["manifest"]["unavailable"].as_array().unwrap_or_else(|| panic!("no manifest: {answer}")).iter().filter(|item| item["key"].as_str().is_some_and(|key| key.starts_with(&format!("code:{}:src/window", repo_id.as_uuid()))) && item["reason"].as_str().is_some_and(|reason| reason.contains("pinned source"))).count();
+        assert_eq!(windows, 20, "the default is 20 hits per index and rejected hits are named: {}", answer["manifest"]);
     }
 
     /// context-fabric 3.7 (REQ-CFB-001, CF-D12): a name found in many files leads to the files that define it, and only to them.
