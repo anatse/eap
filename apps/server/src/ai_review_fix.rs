@@ -211,6 +211,12 @@ pub(crate) async fn reconcile(
                WHERE execution.repo_id = review.repo_id AND execution.implementation_sha = review.head_sha
                  AND execution.status = 'failed'
                  AND execution.manifest->'acceptance'->>'requirement_id' = finding.requirement_id
+           ) OR EXISTS (
+               SELECT 1 FROM validation_execution execution
+               WHERE execution.repo_id = review.repo_id AND execution.implementation_sha = review.head_sha
+                 AND execution.status = 'failed'
+                 AND jsonb_typeof(execution.manifest->'commands') = 'array'
+                 AND jsonb_array_length(execution.manifest->'commands') > 0
            ))
          ORDER BY review.mr_id LIMIT 32",
     )
