@@ -114,6 +114,22 @@ impl AgentGateway {
             })
             .collect()
     }
+
+    pub(crate) fn filter_retrieval_results(items: Vec<serde_json::Value>, sources: &[serde_json::Value]) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let mut included = Vec::new();
+        let mut filtered = Vec::new();
+        for (index, item) in items.into_iter().enumerate() {
+            let source = &item["source"];
+            let matches = sources.iter().any(|allowed| {
+                source["repository_id"] == allowed["repository_id"]
+                    && source["source_sha"] == allowed["source_sha"]
+                    && source["source_ref"].as_str().unwrap_or("") == allowed["source_ref"].as_str().unwrap_or("")
+            });
+            if matches { included.push(item); }
+            else { filtered.push(serde_json::json!({"index": index, "reason": "source is not a pinned execution participant version"})); }
+        }
+        (included, filtered)
+    }
     /// System ACL is an additional narrowing check for a system-level
     /// projection. Repository-scoped grants intentionally contain no
     /// `Organization` scope, so temporarily removing only that attenuation
@@ -196,13 +212,17 @@ impl AgentGateway {
             }
             None => Vec::new(),
         };
+        let (retrieval_results, filtered_retrieval) = Self::filter_retrieval_results(
+            Self::serialize_retrieval_results(retrieval_results)?,
+            &[serde_json::json!({ "repository_id": repo_id.as_uuid(), "source_ref": source_ref, "source_sha": source_sha })],
+        );
         let manifest = serde_json::json!({
             "schema_version": 1,
             "run_id": run_id,
             "repository": { "id": repo_id.as_uuid(), "path": repository.path.to_string(), "source_ref": source_ref, "source_sha": source_sha },
             "authoritative": { "specification": spec_value, "edit_scope": edit_scope, "previous_attempt": previous_attempt },
-            "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> } },
-            "retrieval_results": Self::serialize_retrieval_results(retrieval_results)?,
+            "filtered": { "specification": if spec.is_some() && !spec_visible { Some("acl_or_path_scope") } else { None::<&str> }, "retrieval_results": filtered_retrieval },
+            "retrieval_results": retrieval_results,
             "scope": scope,
             "limitations": ["Context Pack v1 currently materializes one repository; multi-repository change aggregation is a follow-up slice."],
         });
@@ -274,7 +294,11 @@ impl AgentGateway {
             }));
         }
         let Some((anchor_ref, anchor_sha)) = anchor_source else { return Err(McpError::invalid_request("run repository is not a readable participant in the authoritative change snapshot", None)); };
-        let retrieval_results = Self::serialize_retrieval_results(retrieval_results)?.into_iter().filter(|item| item.pointer("/source/repository_id").and_then(serde_json::Value::as_str).and_then(|id| Uuid::parse_str(id).ok()).is_some_and(|id| visible_ids.contains(&id))).collect::<Vec<_>>();
+        let allowed_sources = entries.iter().filter_map(|entry| {
+            let repository = entry.get("repository")?;
+            Some(serde_json::json!({ "repository_id": repository["id"], "source_ref": repository["source_ref"], "source_sha": repository["source_sha"] }))
+        }).collect::<Vec<_>>();
+        let (retrieval_results, filtered_retrieval) = Self::filter_retrieval_results(Self::serialize_retrieval_results(retrieval_results)?, &allowed_sources);
         let change = self.change_material(system_id, spec_change_id, run_id, claims).await?;
         // REQ-ACI-009: a plain task (no adopted change) still names its own text. Without this fallback a task whose
         // description names a workspace member (`model-core`) got no edit scope at all, and the plan check then rejected
@@ -312,7 +336,7 @@ impl AgentGateway {
         let manifest = serde_json::json!({
             "schema_version": 2, "run_id": run_id,
             "repository": { "id": anchor_repo_id.as_uuid(), "source_ref": anchor_ref, "source_sha": anchor_sha },
-            "authoritative": { "repositories": entries, "change": change, "edit_scope": edit_scope, "evidence_command": evidence_command, "previous_attempt": previous_attempt }, "retrieval_results": retrieval_results,
+            "authoritative": { "repositories": entries, "change": change, "edit_scope": edit_scope, "evidence_command": evidence_command, "previous_attempt": previous_attempt }, "retrieval_results": retrieval_results, "filtered": { "retrieval_results": filtered_retrieval },
             "scope": { "kind": if workspace_id.is_some() { "workspace" } else { "system_change" }, "system_id": system_id, "spec_change_id": spec_change_id, "workspace_id": workspace_id, "repositories": scoped_repositories, "paths": claims.agent_scope.path_globs, "tools": claims.agent_scope.tool_allowlist },
         });
         let manifest_hash = Self::context_manifest_hash(&manifest)?;

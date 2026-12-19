@@ -94,6 +94,7 @@ impl AgentGateway {
         let mut lane_unavailable: Vec<Unavailable> = Vec::new();
         let mut hit_contents = HashMap::new();
         let mut answer = crate::knowledge_store::KnowledgeAnswer { hits: Vec::new() };
+        let pinned_sources = execution_sources(&material);
         if limit > 0 {
             let repo_ids: Vec<RepoId> = material.pointer("/scope/repositories").and_then(serde_json::Value::as_array).into_iter().flatten()
                 .filter_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok())).map(RepoId::new).collect();
@@ -104,13 +105,25 @@ impl AgentGateway {
                 // The links still make a pack; the missing search is named, not hidden.
                 Err(error) => lane_unavailable.push(Unavailable { key: "search".to_owned(), reason: error.to_string() }),
             }
-            // A sample run is not shown the merge request that solved its task (REQ-CAB-002). Cut before any text is read.
+            // A sample run leaves out its reference sources before omissions are recorded, so their identities are not disclosed.
             if let Some(merge_request_id) = reference_merge_request {
                 let sources = self.reference_sources(merge_request_id).await?;
                 answer.hits.retain(|hit| !sources.excludes(hit));
             }
+            let mut compatible = Vec::with_capacity(answer.hits.len());
+            for hit in answer.hits.drain(..) {
+                if self.hit_matches_execution_source(&hit, &pinned_sources).await {
+                    compatible.push(hit);
+                } else {
+                    lane_unavailable.push(Unavailable {
+                        key: hit_key(&hit),
+                        reason: "indexed result does not match an execution participant's pinned source".to_owned(),
+                    });
+                }
+            }
+            answer.hits = compatible;
             for hit in &answer.hits {
-                if let Some(text) = self.hit_text(hit).await? {
+                if let Some(text) = self.hit_text(hit, &pinned_sources).await? {
                     hit_contents.insert(hit_key(hit), text);
                 }
             }
@@ -192,16 +205,13 @@ impl AgentGateway {
         }))
     }
 
-    /// The text of a hit that has none of its own: a file is read at the tip of the repository's default branch, a commit
+    /// The text of a hit that has none of its own: a file is read at the participant's pinned source, a commit
     /// is its message. `None` when it cannot be read, and then the hit is named as unavailable.
-    async fn hit_text(&self, hit: &KnowledgeHit) -> Result<Option<String>, McpError> {
+    async fn hit_text(&self, hit: &KnowledgeHit, sources: &[(Uuid, common::Oid)]) -> Result<Option<String>, McpError> {
         match hit {
             KnowledgeHit::File(file) => {
-                let tip = match self.resolve_ref(file.repo_id, "").await {
-                    Ok(tip) => tip,
-                    Err(_) => return Ok(None),
-                };
-                let blob = self.git_backend.read_blob_at_path(file.repo_id, tip, &file.path).await
+                let Some((_, source_sha)) = sources.iter().find(|(id, _)| *id == file.repo_id.as_uuid()) else { return Ok(None) };
+                let blob = self.git_backend.read_blob_at_path(file.repo_id, source_sha.clone(), &file.path).await
                     .map_err(|e| McpError::internal_error(format!("failed to read {}: {e}", file.path), None))?;
                 Ok(blob.map(|bytes| String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_HIT_FILE_BYTES)]).into_owned()))
             }
@@ -215,10 +225,47 @@ impl AgentGateway {
         }
     }
 
+    async fn hit_matches_execution_source(&self, hit: &KnowledgeHit, sources: &[(Uuid, common::Oid)]) -> bool {
+        let Some((_, source_sha)) = sources.iter().find(|(id, _)| *id == hit.repo_id().as_uuid()) else { return false };
+        match hit {
+            KnowledgeHit::File(file) => self.indexed_blob_matches(file.repo_id, source_sha, &file.path, &file.blob_oid).await,
+            KnowledgeHit::Code(code) => self.indexed_blob_matches(code.repo_id, source_sha, &code.path, &code.blob_oid).await,
+            KnowledgeHit::Commit(commit) => self.commit_is_in_source(commit.repo_id, &commit.sha, source_sha).await,
+            KnowledgeHit::Specification(indexed) => indexed.source_sha == source_sha.as_str(),
+            KnowledgeHit::Architecture(indexed) => indexed.source_sha == source_sha.as_str(),
+            KnowledgeHit::Decision(decision) => match decision.commit_sha.as_deref() {
+                Some(sha) => self.commit_is_in_source(decision.repo_id, sha, source_sha).await,
+                None => false,
+            },
+            // The MR projection does not identify its target participant ref, so its source SHA cannot prove compatibility.
+            KnowledgeHit::MergeRequest(_) => false,
+        }
+    }
+
+    async fn indexed_blob_matches(&self, repo_id: RepoId, source_sha: &common::Oid, path: &str, indexed_oid: &str) -> bool {
+        let (parent, name) = path.rsplit_once('/').map_or(("", path), |(parent, name)| (parent, name));
+        let Ok(Some(entries)) = self.git_backend.list_tree(repo_id, source_sha.clone(), parent).await else { return false };
+        entries.iter().any(|entry| entry.name == name && !entry.is_dir && !entry.is_submodule && entry.oid.as_str() == indexed_oid)
+    }
+
+    async fn commit_is_in_source(&self, repo_id: RepoId, commit: &str, source_sha: &common::Oid) -> bool {
+        let Ok(commit) = common::Oid::new(commit.to_owned()) else { return false };
+        self.git_backend.merge_base(repo_id, commit.clone(), source_sha.clone(), None).await.is_ok_and(|base| base == commit)
+    }
+
     pub(crate) async fn compile_context_pack_impl(&self, params: CompileContextPackParams, parts: http::request::Parts) -> Result<Json<CompiledContextOutput>, McpError> {
         let (claims, kind) = self.authenticate_with_kind(&parts).await?;
         let repo_id = RepoId::new(params.repo_id);
         self.authorize_and_record(&parts, &claims, kind, ToolCall { repo_id, action: Action::Read, tool: "compile_context_pack", path: None, resource_ref: "" }).await?;
         self.compile_context_for_task(&claims, repo_id, params.agent_task_id, params.budget_tokens, params.hits_per_kind).await.map(Json)
     }
+}
+
+fn execution_sources(material: &serde_json::Value) -> Vec<(Uuid, common::Oid)> {
+    material.pointer("/authoritative/repositories").and_then(serde_json::Value::as_array).into_iter().flatten()
+        .filter_map(|entry| {
+            let id = entry.pointer("/repository/id")?.as_str().and_then(|id| Uuid::parse_str(id).ok())?;
+            let sha = entry.pointer("/repository/source_sha")?.as_str()?;
+            Some((id, common::Oid::new(sha.to_owned()).ok()?))
+        }).collect()
 }

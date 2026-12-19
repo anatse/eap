@@ -24,6 +24,23 @@
     }
 
     #[test]
+    fn retrieval_results_need_the_exact_execution_repository_ref_and_sha() {
+        let repo_id = Uuid::new_v4();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let result = |source_ref: &str, source_sha: &str| json!({
+            "source": { "repository_id": repo_id, "source_ref": source_ref, "source_sha": source_sha },
+            "evidence": { "text": "projection" }
+        });
+        let (kept, filtered) = AgentGateway::filter_retrieval_results(
+            vec![result("refs/heads/release/2.4", sha), result("refs/heads/main", sha), result("refs/heads/release/2.4", "ffffffffffffffffffffffffffffffffffffffff")],
+            &[json!({ "repository_id": repo_id, "source_ref": "refs/heads/release/2.4", "source_sha": sha })],
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().all(|item| item["reason"].as_str().is_some_and(|reason| reason.contains("pinned execution participant"))));
+    }
+
+    #[test]
     fn rejects_authoritative_entries_from_another_repository() {
         let repo_id = RepoId::new(Uuid::new_v4());
         let mut value = manifest(repo_id);
