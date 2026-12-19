@@ -732,6 +732,49 @@ async fn read_one_change(
     }, correction))
 }
 
+/// Imports only the change authorized by a merged proposal; the branch catalog is read-only.
+pub(crate) async fn import_line_proposal(
+    state: &crate::state::AppState,
+    repo_id: RepoId,
+    target_ref: &str,
+    slug: &str,
+    merge_oid: &Oid,
+) -> Result<Uuid, common::Error> {
+    if !spec::is_valid_slug(slug) {
+        return Err(common::Error::InvalidInput("invalid merged proposal slug".into()));
+    }
+    let deps = SpecImportDeps {
+        git_backend: state.git_backend.clone(),
+        system_repositories: state.system_repositories.clone(),
+        metadata: state.metadata.clone(),
+        model_catalog: state.model_catalog.clone(),
+        store: state.spec.as_ref().clone(),
+    };
+    let (system_id, _) = spec_scope(&deps, repo_id).await.map_err(common::Error::Other)?;
+    let system_id = system_id.ok_or_else(|| common::Error::Conflict("proposal repository is not a System SPEC repository".into()))?;
+    let directory = format!("{CHANGES_DIR_PATH}/{slug}");
+    let (change, correction) = read_one_change(
+        &deps, repo_id, merge_oid, slug, &directory, None, merge_oid.as_str(),
+    )
+    .await
+    .map_err(|error| match error {
+        ChangesReadError::Retry(detail) => common::Error::Unavailable(detail),
+        ChangesReadError::ParseFailed(detail) => common::Error::Conflict(detail),
+    })?;
+    if change.proposal.is_none() {
+        return Err(common::Error::Conflict("merged proposal has no proposal.md".into()));
+    }
+    let members = deps.system_repositories.list_for_system(common::OrgId::new(system_id)).await?;
+    if change.repository_ids.is_empty()
+        || change.repository_ids.iter().any(|repo| !members.iter().any(|member| member.repo_id.as_uuid() == *repo))
+    {
+        return Err(common::Error::Conflict("merged proposal scope must name repositories of its System".into()));
+    }
+    let corrections = correction.into_iter().map(|value| (slug.to_owned(), value)).collect();
+    deps.store.import_line_proposal(repo_id, system_id, target_ref, &change, &corrections).await?;
+    Ok(system_id)
+}
+
 /// **D14**: `SpecScope::System` (with that System's id) when `repo_id` is
 /// a `role = SPEC` member of some System in `system_repository` (9a-1);
 /// `SpecScope::Repository` (no System) otherwise. The partial unique

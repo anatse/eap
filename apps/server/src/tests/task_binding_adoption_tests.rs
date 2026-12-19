@@ -156,6 +156,16 @@ async fn merged_change(lines: impl Fn(&str, &str) -> Vec<Line>, scope_frontend: 
 
 /// The same with a third repository (`lines` gets its path too), in the scope or only in the System.
 pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Line>, scope_frontend: bool, scope_third: bool) -> MergedChange {
+    merged_change_for_target(lines, scope_frontend, scope_third, "main", false).await
+}
+
+async fn merged_change_for_target(
+    lines: impl Fn(&str, &str, &str) -> Vec<Line>,
+    scope_frontend: bool,
+    scope_third: bool,
+    target: &str,
+    inherited: bool,
+) -> MergedChange {
     let repo_root = tempfile::tempdir().unwrap();
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
@@ -187,6 +197,9 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
     let bare_url = state.storage.repo_dir(backend).to_string_lossy().into_owned();
     run_git(&["remote", "add", "origin", &bare_url], &checkout_path).await;
     run_git(&["push", "origin", "HEAD:refs/heads/main"], &checkout_path).await;
+    if target != "main" {
+        run_git(&["push", "origin", &format!("HEAD:refs/heads/{target}")], &checkout_path).await;
+    }
     let base_sha = rev_parse(&checkout_path, "HEAD").await;
 
     sqlx::query("INSERT INTO spec_source (repo_id, system_id, scope, source_sha) VALUES ($1, $2, 'SYSTEM', $3)")
@@ -203,8 +216,9 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
     if scope_third {
         repository_ids.push(third.as_uuid());
     }
+    let primary_slug = if inherited { format!("primary-{slug}") } else { slug.clone() };
     state.spec.replace_changes(backend, system_id.as_uuid(), &[spec::ParsedChangeInput {
-        slug: slug.clone(),
+        slug: primary_slug.clone(),
         title: Some("A change with bound lines".to_string()),
         proposal: Some("Each line names its repository".to_string()),
         created_from_sha: base_sha.clone(),
@@ -214,7 +228,7 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
         tasks,
     }]).await.unwrap();
     let spec_change_id: Uuid = sqlx::query_scalar("SELECT id FROM spec_change WHERE system_id = $1 AND slug = $2")
-        .bind(system_id.as_uuid()).bind(&slug).fetch_one(&pool).await.unwrap();
+        .bind(system_id.as_uuid()).bind(&primary_slug).fetch_one(&pool).await.unwrap();
 
     let intent_sha = "intent-version-1";
     let spec_sha = "spec-version-1";
@@ -229,10 +243,32 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
 
     let branch = format!("agent/proposal/{}/{}", session.id, slug);
     let base_oid = common::Oid::new(base_sha.clone()).unwrap();
-    let tree = state.git_backend.write_tree_with_files(backend, base_oid.clone(), &[git::FileOp::Write {
-        path: "openspec/changes/accepted/proposal.md".to_string(), mode: git::FileMode::Regular,
-        content: b"approved proposal\n".to_vec(),
-    }]).await.unwrap();
+    let artifact_paths = if inherited {
+        state.system_repositories.add(system_id, backend, metadata::SystemRepositoryRole::Spec).await.unwrap();
+        state.conversations.append_event(metadata::NewConversationEvent {
+            session_id: session.id,
+            client_event_id: "inherited-source:v1".into(),
+            kind: "provenance".into(),
+            actor_subject: "human-reviewer".into(),
+            payload: serde_json::json!({
+                "action": "inherited_source_pinned",
+                "target_ref": format!("refs/heads/{target}"),
+                "source_path": "openspec/changes/original/",
+                "source_sha": base_sha,
+            }),
+        }).await.unwrap();
+        vec![
+            (format!("openspec/changes/{slug}/proposal.md"), b"# Release proposal\n".to_vec()),
+            (format!("openspec/changes/{slug}/tasks.md"), b"- [ ] 2.1 Release work\n".to_vec()),
+            (format!("openspec/changes/{slug}/scope.yaml"), spec::render_scope_file(&[backend.as_uuid()]).into_bytes()),
+        ]
+    } else {
+        vec![("openspec/changes/accepted/proposal.md".to_owned(), b"approved proposal\n".to_vec())]
+    };
+    let files: Vec<_> = artifact_paths.iter().map(|(path, content)| git::FileOp::Write {
+        path: path.clone(), mode: git::FileMode::Regular, content: content.clone(),
+    }).collect();
+    let tree = state.git_backend.write_tree_with_files(backend, base_oid.clone(), &files).await.unwrap();
     let approved_commit = state.git_backend.create_commit(
         backend, tree, std::slice::from_ref(&base_oid),
         git::Signature { name: "human-reviewer".to_string(), email: "reviewer@example.invalid".to_string() },
@@ -243,7 +279,7 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
     ).await.unwrap();
     let merge_request_id = Uuid::new_v4();
     state.merge_requests.create(
-        merge_request_id, backend, "main", backend, &branch, "A change with bound lines", "", "human-reviewer", false, None,
+        merge_request_id, backend, target, backend, &branch, "A change with bound lines", "", "human-reviewer", false, None,
     ).await.unwrap();
     state.conversations.append_event(metadata::NewConversationEvent {
         session_id: session.id, client_event_id: "proposal-created".to_string(), kind: "provenance".to_string(),
@@ -251,7 +287,7 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
             "action": "proposal_created", "session_id": session.id, "branch": branch,
             "commit": approved_commit.to_string(), "merge_request_id": merge_request_id,
             "intent_sha": intent_sha, "spec_sha": spec_sha,
-            "artifact_paths": ["openspec/changes/accepted/proposal.md"]
+            "artifact_paths": artifact_paths.iter().map(|(path, _)| path).collect::<Vec<_>>()
         }),
     }).await.unwrap();
 
@@ -262,6 +298,69 @@ pub(super) async fn merged_change_of(lines: impl Fn(&str, &str, &str) -> Vec<Lin
     ).await;
     assert_eq!(merge_status, StatusCode::OK, "the normal merge route performs the proposal merge: {merge_response}");
     MergedChange { state, pool, system_id, backend, frontend, backend_path, frontend_path, third_path, third, slug, spec_change_id, merge_request_id, _repo_root: repo_root }
+}
+
+#[tokio::test]
+async fn a_release_proposal_does_not_adopt_the_primary_checklist_with_the_same_slug() {
+    let change = merged_change_for_target(
+        |backend, _, _| vec![line("1.1", "Primary work", Some(backend))],
+        false,
+        false,
+        "release/2.4",
+        false,
+    )
+    .await;
+
+    let error = crate::proposal_adoption::reconcile_merged_proposal(&change.state, change.merge_request_id)
+        .await
+        .expect_err("release proposal must not adopt a primary projection");
+    assert!(matches!(error, common::Error::Conflict(_)), "{error}");
+    assert_eq!(change.task_count().await, 0);
+    assert!(change.state.spec.get_execution_plan(change.spec_change_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_merged_inherited_proposal_imports_only_its_release_change() {
+    let change = merged_change_for_target(
+        |backend, _, _| vec![line("1.1", "Primary work", Some(backend))],
+        false,
+        false,
+        "release/2.4",
+        true,
+    )
+    .await;
+    let repo = change.backend;
+    let system = change.system_id.as_uuid();
+    let merge = change.state.merge_requests.get(change.merge_request_id).await.unwrap();
+    let merge_sha = merge.merge_commit_oid.unwrap().to_string();
+    let release = "refs/heads/release/2.4";
+
+    let queued: (Option<Uuid>, String) = sqlx::query_as(
+        "SELECT spec_change_id, state FROM proposal_adoption_work WHERE merge_request_id = $1",
+    ).bind(change.merge_request_id).fetch_one(&change.pool).await.unwrap();
+    let stored = change.state.spec.get_change_for_line(system, release, &change.slug).await.unwrap().expect("the merged release proposal is imported");
+    assert_eq!(stored.created_from_sha, merge_sha);
+    assert_eq!(stored.tasks[0].text, "Release work");
+    let entries = change.state.spec.get_changes_for_line(system, release).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let release_scope = change.state.spec.list_repository_changes_for_line(system, release, &change.slug).await.unwrap();
+    assert_eq!(release_scope.len(), 1);
+    assert_eq!(release_scope[0].repo_id, repo);
+    assert_ne!(release_scope[0].spec_change_id, change.spec_change_id);
+    assert_eq!(queued, (Some(release_scope[0].spec_change_id), "completed".into()));
+    sqlx::query("UPDATE proposal_adoption_work SET state = 'import_processing', lease_until = now() - interval '1 second' WHERE merge_request_id = $1")
+        .bind(change.merge_request_id).execute(&change.pool).await.unwrap();
+    crate::proposal_adoption::reconcile_all_merged_proposals(&change.state).await.unwrap();
+    let recovered: String = sqlx::query_scalar("SELECT state FROM proposal_adoption_work WHERE merge_request_id = $1")
+        .bind(change.merge_request_id).fetch_one(&change.pool).await.unwrap();
+    assert_eq!(recovered, "completed");
+    let retried = change.state.spec.list_repository_changes_for_line(system, release, &change.slug).await.unwrap();
+    assert_eq!(retried[0].spec_change_id, release_scope[0].spec_change_id);
+    assert!(change.state.spec.get_change(system, &change.slug).await.unwrap().is_none());
+    let primary = change.state.spec.get_change(system, &format!("primary-{}", change.slug)).await.unwrap().unwrap();
+    assert!(primary.tasks[0].text.starts_with("Primary work"));
+    assert_eq!(change.task_count().await, 0);
+    assert!(change.state.spec.get_execution_plan(release_scope[0].spec_change_id).await.unwrap().is_none());
 }
 
 /// REQ-TRB-002: each repository holds the lines that name it and no other.

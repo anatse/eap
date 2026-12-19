@@ -3373,29 +3373,59 @@ impl SpecStore {
         changes: &[ParsedChangeInput],
         corrections: &HashMap<String, serde_json::Value>,
     ) -> Result<()> {
+        self.project_changes(repo_id, system_id, "legacy", changes, corrections).await
+    }
+
+    /// Installs one accepted proposal without replaying the branch's inherited catalog.
+    pub async fn import_line_proposal(
+        &self,
+        repo_id: RepoId,
+        system_id: Uuid,
+        target_ref: &str,
+        change: &ParsedChangeInput,
+        corrections: &HashMap<String, serde_json::Value>,
+    ) -> Result<()> {
+        if !target_ref.starts_with("refs/heads/") {
+            return Err(Error::InvalidInput("a line proposal requires a full branch ref".into()));
+        }
+        self.project_changes(repo_id, system_id, target_ref, std::slice::from_ref(change), corrections).await
+    }
+
+    async fn project_changes(
+        &self,
+        repo_id: RepoId,
+        system_id: Uuid,
+        line_key: &str,
+        changes: &[ParsedChangeInput],
+        corrections: &HashMap<String, serde_json::Value>,
+    ) -> Result<()> {
         let mut tx = self.db_pool.begin().await.map_err(|e| Error::Other(format!("failed to start transaction: {e}")))?;
-        sqlx::query("INSERT INTO system_line(system_id, line_key) VALUES ($1, 'legacy') ON CONFLICT (system_id, line_key) DO NOTHING")
+        sqlx::query("INSERT INTO system_line(system_id, line_key) VALUES ($1, $2) ON CONFLICT (system_id, line_key) DO NOTHING")
             .bind(system_id)
+            .bind(line_key)
             .execute(&mut *tx)
             .await
-            .map_err(|e| Error::Other(format!("failed to ensure legacy change line: {e}")))?;
-        let legacy_line_id: Uuid = sqlx::query_scalar("SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy'")
+            .map_err(|e| Error::Other(format!("failed to ensure change line: {e}")))?;
+        let line_id: Uuid = sqlx::query_scalar("SELECT id FROM system_line WHERE system_id = $1 AND line_key = $2 FOR UPDATE")
             .bind(system_id)
+            .bind(line_key)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|e| Error::Other(format!("failed to resolve legacy change line: {e}")))?;
+            .map_err(|e| Error::Other(format!("failed to resolve change line: {e}")))?;
 
-        let slugs: Vec<String> = changes.iter().map(|change| change.slug.clone()).collect();
-        // Only changes that disappeared from Git are deleted. Existing rows
-        // keep their id, so repository_change foreign keys and execution
-        // status survive an unrelated edit in the spec repository.
-        sqlx::query("DELETE FROM spec_change WHERE repo_id = $1 AND line_id = $3 AND NOT (slug = ANY($2::text[]))")
-            .bind(repo_id.as_uuid())
-            .bind(&slugs)
-            .bind(legacy_line_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::Other(format!("failed to remove deleted changes: {e}")))?;
+        if line_key == "legacy" {
+            let slugs: Vec<String> = changes.iter().map(|change| change.slug.clone()).collect();
+            // Only changes that disappeared from Git are deleted. Existing rows
+            // keep their id, so repository_change foreign keys and execution
+            // status survive an unrelated edit in the spec repository.
+            sqlx::query("DELETE FROM spec_change WHERE repo_id = $1 AND line_id = $3 AND NOT (slug = ANY($2::text[]))")
+                .bind(repo_id.as_uuid())
+                .bind(&slugs)
+                .bind(line_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to remove deleted changes: {e}")))?;
+        }
 
         for change in changes {
             // `created_from_sha` says which commit this change's content came from. The importer
@@ -3405,13 +3435,22 @@ impl SpecStore {
             // previous commit unless the projection below actually changes.
             let stored: Option<StoredChangeHeader> = sqlx::query_as(
                 "SELECT id, repo_id, title, proposal, created_from_sha, archived_at FROM spec_change \
-                 WHERE system_id = $1 AND slug = $2 AND line_id = (SELECT id FROM system_line WHERE system_id = $1 AND line_key = 'legacy') FOR UPDATE",
+                 WHERE system_id = $1 AND slug = $2 AND line_id = $3 FOR UPDATE",
             )
             .bind(system_id)
             .bind(&change.slug)
+            .bind(line_id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to read the stored change {:?}: {e}", change.slug)))?;
+            if let Some(stored) = &stored
+                && line_key != "legacy"
+            {
+                if stored.repo_id != repo_id.as_uuid() || stored.created_from_sha != change.created_from_sha {
+                    return Err(Error::Conflict(format!("change {:?} already has an accepted proposal on {line_key}", change.slug)));
+                }
+                continue;
+            }
             let created_from_sha = match &stored {
                 Some(stored)
                     if stored.repo_id == repo_id.as_uuid()
@@ -3470,7 +3509,7 @@ impl SpecStore {
             )
             .bind(Uuid::new_v4())
             .bind(system_id)
-            .bind(legacy_line_id)
+            .bind(line_id)
             .bind(repo_id.as_uuid())
             .bind(&change.slug)
             .bind(&change.title)
@@ -3609,8 +3648,9 @@ impl SpecStore {
             }
         }
 
-        sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE spec_change_id IN (SELECT id FROM spec_change WHERE repo_id = $1) AND state = 'blocked'")
+        sqlx::query("UPDATE proposal_adoption_work SET state = 'pending', due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE spec_change_id IN (SELECT id FROM spec_change WHERE repo_id = $1 AND line_id = $2) AND state = 'blocked'")
             .bind(repo_id.as_uuid())
+            .bind(line_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Other(format!("failed to wake blocked proposal adoption work after spec import: {e}")))?;

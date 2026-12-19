@@ -8,31 +8,37 @@ use std::time::Duration;
 use uuid::Uuid;
 
 type ProposalRow = (
+    Option<Uuid>,
+    Option<Uuid>,
     Uuid,
-    Uuid,
+    Option<String>,
     Uuid,
     String,
-    Uuid,
-    String,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
     String,
     Option<String>,
+    String,
+    Option<serde_json::Value>,
 );
 
 /// Reconciles one MR if it is a merged conversation proposal. Non-proposal
 /// MRs are an ordinary no-op; callers can safely invoke this on every merge.
 pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> Result<(), Error> {
     let proposal: Option<ProposalRow> = sqlx::query_as(
-        "SELECT sc.system_id, sc.id, cs.repo_id, sc.slug, cs.id, cs.subject, \
+        "SELECT sc.system_id, sc.id, cs.repo_id, COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')), cs.id, cs.subject, \
                 ce.payload->>'branch', ce.payload->>'commit', ce.payload->>'intent_sha', \
-                ce.payload->>'spec_sha', mr.status, mr.merge_commit_oid \
+                ce.payload->>'spec_sha', mr.status, mr.merge_commit_oid, mr.target_branch, \
+                (SELECT pin.payload FROM conversation_event pin WHERE pin.session_id = cs.id \
+                    AND pin.kind = 'provenance' AND pin.client_event_id = 'inherited-source:v1' \
+                    AND pin.payload->>'action' = 'inherited_source_pinned') \
          FROM merge_request mr \
          JOIN conversation_event ce ON ce.payload->>'merge_request_id' = mr.id::text \
          JOIN conversation_session cs ON cs.id = ce.session_id \
-         JOIN spec_change sc ON sc.repo_id = cs.repo_id \
+         LEFT JOIN spec_change sc ON sc.repo_id = cs.repo_id \
+              AND sc.line_id = (SELECT id FROM system_line WHERE system_id = sc.system_id AND line_key = 'legacy') \
               AND sc.slug = COALESCE(ce.payload->>'change_slug', substring(ce.payload->>'branch' from '^agent/proposal/[^/]+/([^/]+)')) \
          WHERE mr.id = $1 AND ce.kind = 'provenance' \
            AND ce.payload->>'action' IN ('proposal_created', 'proposal_updated') \
@@ -62,6 +68,8 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
         spec_sha,
         mr_status,
         merge_commit,
+        target_branch,
+        inherited_source,
     )) = proposal
     else {
         return Ok(());
@@ -70,6 +78,27 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
         return Ok(());
     }
     let repo_id = RepoId::new(source_repo_uuid);
+    let Some(slug) = slug else {
+        return Ok(());
+    };
+    let target_ref = format!("refs/heads/{target_branch}");
+    if let Some(origin) = &inherited_source {
+        if origin["target_ref"].as_str() != Some(target_ref.as_str())
+            || origin["source_path"].as_str() == Some(format!("openspec/changes/{slug}/").as_str())
+        {
+            return Err(Error::Conflict("merged proposal disagrees with its pinned inherited source or target".into()));
+        }
+    } else {
+        // The ordinary coordinator still adopts from the legacy projection.
+        if state.git_backend.resolve_head(repo_id).await?.as_deref() != Some(target_branch.as_str()) {
+            return Err(Error::Conflict(format!(
+                "proposal queue is blocked: target {target_branch:?} requires line-aware adoption"
+            )));
+        }
+        if system_id.is_none() {
+            return Ok(());
+        }
+    }
     let branch = branch.ok_or_else(|| {
         Error::Conflict(format!(
             "proposal merge request {mr_id} has no recorded source branch"
@@ -129,20 +158,19 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
             "stored approved proposal commit is invalid: {error}"
         ))
     })?;
-    let merge_commit_hex = merge_commit.clone();
     let merge_oid = Oid::new(merge_commit).map_err(|error| {
         Error::Other(format!("stored proposal merge commit is invalid: {error}"))
     })?;
     let common_ancestor = state
         .git_backend
-        .merge_base(repo_id, approved_oid.clone(), merge_oid, None)
+        .merge_base(repo_id, approved_oid.clone(), merge_oid.clone(), None)
         .await?;
     if common_ancestor != approved_oid {
         return Err(Error::Conflict(format!(
             "proposal queue is blocked: approved commit {approved_commit} is not contained in merge request {mr_id}'s merge commit"
         )));
     }
-    if branch_deleted {
+    if branch_deleted || inherited_source.is_some() {
         let artifact_paths: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT ce.payload->'artifact_paths' FROM conversation_event ce \
              WHERE ce.payload->>'merge_request_id' = $1 AND ce.kind = 'provenance' AND ce.payload->>'action' = 'proposal_created' \
@@ -153,10 +181,12 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
         .await
         .map_err(|error| Error::Other(format!("failed to read the proposal's artifact list: {error}")))?
         .flatten();
-        let merge_at = Oid::new(merge_commit_hex.clone()).map_err(|error| Error::Other(format!("stored proposal merge commit is invalid: {error}")))?;
-        for path in artifact_paths.as_ref().and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str) {
+        let required = ["proposal.md", "tasks.md", "scope.yaml"].map(|name| format!("openspec/changes/{slug}/{name}"));
+        let recorded = artifact_paths.as_ref().and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str);
+        let required = required.iter().filter(|_| inherited_source.is_some()).map(String::as_str);
+        for path in recorded.chain(required) {
             let approved_blob = state.git_backend.read_blob_at_path(repo_id, approved_oid.clone(), path).await?;
-            let merged_blob = state.git_backend.read_blob_at_path(repo_id, merge_at.clone(), path).await?;
+            let merged_blob = state.git_backend.read_blob_at_path(repo_id, merge_oid.clone(), path).await?;
             if approved_blob != merged_blob {
                 return Err(Error::Conflict(format!(
                     "proposal queue is blocked: {path} in merge request {mr_id}'s merge commit is not what was approved"
@@ -164,6 +194,30 @@ pub(crate) async fn reconcile_merged_proposal(state: &AppState, mr_id: Uuid) -> 
             }
         }
     }
+
+    if inherited_source.is_some() {
+        // Release execution remains fenced until the line-aware adoption path is available.
+        let system_id = crate::spec_import::import_line_proposal(state, repo_id, &target_ref, &slug, &merge_oid).await?;
+        sqlx::query(
+            "UPDATE proposal_adoption_work work SET spec_change_id = sc.id FROM spec_change sc \
+             JOIN system_line line ON line.id = sc.line_id \
+             WHERE work.merge_request_id = $1 AND line.system_id = $2 AND line.line_key = $3 \
+               AND sc.repo_id = $4 AND sc.slug = $5 AND sc.created_from_sha = $6",
+        )
+        .bind(mr_id)
+        .bind(system_id)
+        .bind(&target_ref)
+        .bind(repo_id.as_uuid())
+        .bind(&slug)
+        .bind(merge_oid.as_str())
+        .execute(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to link imported proposal {mr_id}: {error}")))?;
+        return Ok(());
+    }
+    let (Some(system_id), Some(spec_change_id)) = (system_id, spec_change_id) else {
+        return Ok(());
+    };
 
     state
         .spec
@@ -284,17 +338,17 @@ pub(crate) fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
 pub(crate) async fn reconcile_all_merged_proposals(state: &AppState) -> Result<(), Error> {
     let now = chrono::Utc::now();
     let lease_until = now + chrono::Duration::from_std(WORK_LEASE).unwrap_or_else(|_| chrono::Duration::minutes(5));
-    let work: Vec<(Uuid, i32)> = sqlx::query_as(
+    let work: Vec<(Uuid, i32, bool)> = sqlx::query_as(
         "WITH due AS (\
              SELECT merge_request_id FROM proposal_adoption_work \
-             WHERE (state = 'pending' AND due_at <= $1) \
-                OR (state = 'processing' AND lease_until <= $1) \
+             WHERE (state IN ('pending', 'import_pending') AND due_at <= $1) \
+                OR (state IN ('processing', 'import_processing') AND lease_until <= $1) \
              ORDER BY due_at, merge_request_id \
              FOR UPDATE SKIP LOCKED LIMIT $3\
          ) UPDATE proposal_adoption_work work \
-           SET state = 'processing', lease_until = $2, attempts = work.attempts + 1, updated_at = $1 \
+           SET state = CASE WHEN work.state IN ('import_pending', 'import_processing') THEN 'import_processing' ELSE 'processing' END, lease_until = $2, attempts = work.attempts + 1, updated_at = $1 \
            FROM due WHERE work.merge_request_id = due.merge_request_id \
-           RETURNING work.merge_request_id, work.attempts",
+           RETURNING work.merge_request_id, work.attempts, work.state = 'import_processing'",
     )
     .bind(now)
     .bind(lease_until)
@@ -303,44 +357,52 @@ pub(crate) async fn reconcile_all_merged_proposals(state: &AppState) -> Result<(
     .await
     .map_err(|error| Error::Other(format!("failed to claim proposal adoption work: {error}")))?;
 
-    for (mr_id, attempts) in work {
-        process_claimed_work(state, mr_id, attempts).await?;
+    for (mr_id, attempts, importing) in work {
+        process_claimed_work(state, mr_id, attempts, importing).await?;
     }
     Ok(())
 }
 
 pub(crate) async fn process_queued_proposal(state: &AppState, mr_id: Uuid) -> Result<(), Error> {
-    let claimed: Option<i32> = sqlx::query_scalar(
-        "UPDATE proposal_adoption_work SET state = 'processing', lease_until = now() + interval '5 minutes', attempts = attempts + 1, updated_at = now() \
-         WHERE merge_request_id = $1 AND state = 'pending' AND due_at <= now() RETURNING attempts",
+    let claimed: Option<(i32, bool)> = sqlx::query_as(
+        "UPDATE proposal_adoption_work SET state = CASE WHEN state = 'import_pending' THEN 'import_processing' ELSE 'processing' END, lease_until = now() + interval '5 minutes', attempts = attempts + 1, updated_at = now() \
+         WHERE merge_request_id = $1 AND state IN ('pending', 'import_pending') AND due_at <= now() RETURNING attempts, state = 'import_processing'",
     )
     .bind(mr_id)
     .fetch_optional(&state.db_pool)
     .await
     .map_err(|error| Error::Other(format!("failed to claim proposal adoption work for {mr_id}: {error}")))?;
-    if let Some(attempts) = claimed {
-        process_claimed_work(state, mr_id, attempts).await?;
+    if let Some((attempts, importing)) = claimed {
+        process_claimed_work(state, mr_id, attempts, importing).await?;
     }
     Ok(())
 }
 
-async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32) -> Result<(), Error> {
+async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32, importing: bool) -> Result<(), Error> {
+    let (processing, pending, blocked) = if importing {
+        ("import_processing", "import_pending", "import_blocked")
+    } else {
+        ("processing", "pending", "blocked")
+    };
     match reconcile_merged_proposal(state, mr_id).await {
         Ok(()) => {
             sqlx::query(
-                "UPDATE proposal_adoption_work SET state = 'completed', lease_until = NULL, last_error = NULL, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+                "UPDATE proposal_adoption_work SET state = 'completed', lease_until = NULL, last_error = NULL, updated_at = now() WHERE merge_request_id = $1 AND state = $2",
             )
             .bind(mr_id)
+            .bind(processing)
             .execute(&state.db_pool)
             .await
             .map_err(|error| Error::Other(format!("failed to complete proposal adoption work for {mr_id}: {error}")))?;
         }
         Err(error) if is_waiting_for_state_change(&error) => {
             sqlx::query(
-                "UPDATE proposal_adoption_work SET state = 'blocked', lease_until = NULL, last_error = $2, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+                "UPDATE proposal_adoption_work SET state = $3, lease_until = NULL, last_error = $2, updated_at = now() WHERE merge_request_id = $1 AND state = $4",
             )
             .bind(mr_id)
             .bind(error.to_string())
+            .bind(blocked)
+            .bind(processing)
             .execute(&state.db_pool)
             .await
             .map_err(|store_error| Error::Other(format!("failed to hold proposal adoption work for {mr_id}: {store_error}")))?;
@@ -349,11 +411,13 @@ async fn process_claimed_work(state: &AppState, mr_id: Uuid, attempts: i32) -> R
         Err(error) => {
             let retry_at = chrono::Utc::now() + chrono::Duration::from_std(retry_delay(attempts)).unwrap_or_else(|_| chrono::Duration::minutes(15));
             sqlx::query(
-                "UPDATE proposal_adoption_work SET state = 'pending', due_at = $2, lease_until = NULL, last_error = $3, updated_at = now() WHERE merge_request_id = $1 AND state = 'processing'",
+                "UPDATE proposal_adoption_work SET state = $4, due_at = $2, lease_until = NULL, last_error = $3, updated_at = now() WHERE merge_request_id = $1 AND state = $5",
             )
             .bind(mr_id)
             .bind(retry_at)
             .bind(error.to_string())
+            .bind(pending)
+            .bind(processing)
             .execute(&state.db_pool)
             .await
             .map_err(|store_error| Error::Other(format!("failed to schedule proposal adoption retry for {mr_id}: {store_error}")))?;
