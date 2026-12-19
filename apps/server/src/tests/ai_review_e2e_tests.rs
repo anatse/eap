@@ -735,6 +735,15 @@ async fn a_fix_run_receives_a_failed_declared_check_on_its_exact_head() {
     sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true, auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
         .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
 
+    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
+    let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
+    let review = f.enqueue(generation, head.as_str()).await;
+    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { run_id, .. } if run_id == review));
+    crate::ai_review_fix::enqueue_published(&f.state, review).await.unwrap();
+    let fix_task: Option<Uuid> = sqlx::query_scalar("SELECT fix_task_id FROM ai_review_follow_up WHERE repo_id = $1 AND mr_id = $2")
+        .bind(f.repo.as_uuid()).bind(f.mr).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(fix_task, None, "a finding without proof must not create a fix task");
+
     let execution_id = Uuid::new_v4();
     let executions = metadata::PostgresValidationExecutionRepository::new(f.pool.clone());
     executions.reserve(metadata::NewValidationExecution {
@@ -762,19 +771,8 @@ async fn a_fix_run_receives_a_failed_declared_check_on_its_exact_head() {
     assert!(agentgw::review_evidence::declared_check_failures(
         &f.pool, f.repo, &f.head, registry, "a.rs",
     ).await.unwrap().is_empty(), "a failed check on an older head is not proof");
-    assert_eq!(
-        agentgw::review_evidence::declared_check_failures(
-            &f.pool, f.repo, &head.to_string(), registry, "a.rs",
-        ).await.unwrap(),
-        [execution_id],
-        "the exact failed declared check covering the finding path must be proof",
-    );
 
-    let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
-    let generation = rules.observe_title(f.repo, f.mr, true).await.unwrap().generation;
-    let review = f.enqueue(generation, head.as_str()).await;
-    assert!(matches!(f.drain().await, AiReviewDrainOutcome::Published { run_id, .. } if run_id == review));
-    crate::ai_review_fix::enqueue_published(&f.state, review).await.unwrap();
+    crate::ai_review_fix::reconcile(&f.state, None).await.unwrap();
     let task: Uuid = sqlx::query_scalar::<_, Option<Uuid>>("SELECT fix_task_id FROM ai_review_follow_up WHERE repo_id = $1 AND mr_id = $2")
         .bind(f.repo.as_uuid()).bind(f.mr).fetch_one(&f.pool).await.unwrap().unwrap();
     let task_row = f.state.agent_tasks.get(task).await.unwrap();
