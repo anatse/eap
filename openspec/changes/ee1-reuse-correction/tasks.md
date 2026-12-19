@@ -1,0 +1,15 @@
+# Задачи — коррекция интеграции run_required_acceptance
+
+Решения — design.md (D-1..D-5: компоненты EE-1 переиспользуются, новый механизм не создаётся). Перед каждой задачей: claim → Agent Run → красный тест на реальном entry point → зелёный → след (REQ-AWA). Красный тест обязан падать на текущем слитом коде.
+
+## 1. План на entry point
+
+- [ ] 1.1 `run_required_acceptance_impl` перед резервированием строит план через `VerificationPlanner`: reused (trusted passed на exact SHA, совместимая конфигурация), active (durable intent planned/queued/running), missing; при полном покрытии формирует acceptance evidence из acceptance projection без создания Job, ответ называет source execution и reused identities (Sonnet; без зависимостей; REQ-UVE-004, REQ-UVE-006; доказательство: red→green интеграционный тест на фактическом MCP entry point — после зелёного suite запрос приёмки даёт succeeded без нового execution record; ловушка: тест на моках planner'а вместо реального пути)
+- [ ] 1.2 Частичное покрытие: резервирование только недостающих tasks сценария; группировка недостающих в минимальный workload (Sonnet; зависит от 1.1; REQ-UVE-005; доказательство: red→green — при частичном пересечении исполняются только недостающие проверки, покрытые не перезапускаются; ловушка: запуск workload целиком при частичном пересечении)
+- [ ] 1.3 Дедупликация: workload identity intent по обязательствам (identities+конфигурация+SHA); два scenario keys с одинаковыми обязательствами — один intent; конкурентные запросы — одно физическое исполнение, второй запрос ожидает; повторный запрос идемпотентен (Sonnet; зависит от 1.1; REQ-UVE-007; доказательство: red→green конкурентный тест на реальном entry point — ровно один execution record; ловушка: идемпотентность по scenario_key/check_context)
+- [ ] 1.4 Fail-closed: failed/incomplete/ignored/skipped/zero-test/недостоверные результаты не дают положительного evidence; несовместимая конфигурация или другой SHA запрещают reuse (fallback — прежний путь с физическим исполнением); исторические records не переписываются (Sonnet; зависит от 1.1; REQ-UVE-009, REQ-UVE-010; доказательство: red→green сценарии из спеки на реальном пути; ловушка: reuse по совпадению имени теста без проверки manifest binding и конфигурации)
+
+## 2. Физическое подтверждение
+
+- [ ] 2.1 Повторный замер SDEL 2.2 на новом закреплённом кандидате после merge и deployment: 1 suite → 12 acceptance-запросов; замер физических Jobs/pods, компиляций, фактических test executions, времени, полноты покрытия; отчёт docs/ee/ по образцу ee1-acceptance-after-4.1.md (Sonnet; зависит от 1.1–1.4; REQ-UVE-006, REQ-UVE-007; доказательство: измеренные before/after из stored execution records, без synthetic evidence; ловушка: объявить экономию гарантированным эффектом)
+- [ ] 2.2 Реальный MR с SDEL-обязательствами через authoritative Merge Gate и MR UI: obligations satisfied из suite, zero acceptance pods; интерфейс показывает reused evidence и предотвращённые дубликаты согласованно с gate (Sonnet; зависит от 2.1; REQ-UVE-011, REQ-UVE-012; доказательство: физический прогон + сверка состояний MCP/server/UI; ловушка: отдельный независимый evaluator)

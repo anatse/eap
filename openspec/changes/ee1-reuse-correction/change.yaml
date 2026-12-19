@@ -1,0 +1,20 @@
+change_class: implementation_correction
+requirements:
+  - id: REQ-UVE-004
+    relation: corrects
+  - id: REQ-UVE-005
+    relation: corrects
+  - id: REQ-UVE-006
+    relation: corrects
+  - id: REQ-UVE-007
+    relation: corrects
+  - id: REQ-UVE-009
+    relation: corrects
+  - id: REQ-UVE-010
+    relation: corrects
+correction:
+  observed: "run_required_acceptance безусловно резервирует физическое исполнение: 12 acceptance pods на exact SHA 99510421d при полном покрытии suite f479359d, без reuse trusted results и без дедупликации одинаковых обязательств (4 повторных исполнения по identity)"
+  expected: "полное покрытие suite даёт acceptance evidence без нового Job; частичное покрытие исполняет только недостающее; конкурентные/повторные запросы с одинаковыми обязательствами дают один intent; reuse запрещён при несовместимой конфигурации или другом SHA"
+  reproduction: "docs/ee/ee1-acceptance-after-4.1.md; execution records f479359d и 12 acceptance executions на 99510421d (2026-12-19); путь crates/agentgw/src/tools/change_write.rs: run_validation_with_commands -> reserve_validation_execution без консультации VerificationPlanner"
+  scope: "crates/agentgw (run_required_acceptance path), crates/metadata (VerificationPlanner, verification results, acceptance projection); crates/spec при необходимости типизации; новый планировщик, реестр результатов и параллельный механизм приёмки не создаются"
+  verification: "red→green тесты фактического MCP entry point run_required_acceptance (полное покрытие — 0 новых Jobs; одинаковый binding — одно исполнение; частичное пересечение; конкурентные запросы; несовместимая конфигурация/другой SHA — reuse запрещён; failed/incomplete/ignored/zero-test — без положительного evidence), затем повторный физический замер SDEL 2.2 на новом кандидате и реальный MR через Merge Gate и MR UI"
