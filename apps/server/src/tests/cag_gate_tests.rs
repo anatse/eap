@@ -2133,6 +2133,80 @@ mod consolidation_archive_tests {
         .unwrap()
     }
 
+    async fn retarget_fixture_to_release(fx: &Fx) {
+        let release_ref = "refs/heads/release/2.4";
+        fx.state.git_backend.update_ref(
+            fx.repo_id,
+            release_ref,
+            common::Oid::new("0".repeat(40)).unwrap(),
+            fx.head.clone(),
+        ).await.unwrap();
+        let (system_id, slug, created_from_sha): (Uuid, String, String) = sqlx::query_as(
+            "SELECT sc.system_id, sc.slug, sc.created_from_sha FROM agent_provenance ap JOIN repository_change rc ON rc.id = ap.repository_change_id JOIN spec_change sc ON sc.id = rc.spec_change_id WHERE ap.merge_request_id = $1 ORDER BY ap.created_at DESC LIMIT 1",
+        ).bind(fx.mr_id).fetch_one(&fx.pool).await.unwrap();
+        let line_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO system_line (system_id, line_key) VALUES ($1, $2) RETURNING id",
+        ).bind(system_id).bind(release_ref).fetch_one(&fx.pool).await.unwrap();
+        let binding_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO system_line_binding_generation (line_id, repo_id, ref_name, observed_sha, is_current, continuity) VALUES ($1, $2, $3, $4, true, 'CONTINUOUS') RETURNING id",
+        ).bind(line_id).bind(fx.repo_id.as_uuid()).bind(release_ref).bind(fx.head.as_str()).fetch_one(&fx.pool).await.unwrap();
+        let spec_change_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO spec_change (id, system_id, repo_id, slug, created_from_sha, line_id) VALUES ($1, $2, $3, $4, $5, $6)",
+        ).bind(spec_change_id).bind(system_id).bind(fx.repo_id.as_uuid()).bind(slug).bind(created_from_sha).bind(line_id).execute(&fx.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at, target_ref, binding_generation_id) VALUES ($1, $2, $3, now(), $4, $5)",
+        ).bind(spec_change_id).bind(fx.repo_id.as_uuid()).bind(fx.main.as_str()).bind(release_ref).bind(binding_id).execute(&fx.pool).await.unwrap();
+        let repository_change_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO repository_change (id, spec_change_id, repo_id, status) VALUES ($1, $2, $3, 'IN_PROGRESS')",
+        ).bind(repository_change_id).bind(spec_change_id).bind(fx.repo_id.as_uuid()).execute(&fx.pool).await.unwrap();
+        sqlx::query("UPDATE agent_provenance SET repository_change_id = $2 WHERE merge_request_id = $1")
+            .bind(fx.mr_id).bind(repository_change_id).execute(&fx.pool).await.unwrap();
+        sqlx::query("UPDATE merge_request SET target_branch = 'release/2.4' WHERE id = $1")
+            .bind(fx.mr_id).execute(&fx.pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn traceability_push_on_mr_source_projects_its_target_line() {
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), Some(&canonical(&[alpha()]))).await;
+        retarget_fixture_to_release(&fx).await;
+        let deps = crate::spec_traceability::TraceabilityDeps {
+            db_pool: fx.pool.clone(),
+            git_backend: fx.state.git_backend.clone(),
+            check_runs: fx.state.check_runs.clone(),
+            branch_protection: fx.state.branch_protection.clone(),
+        };
+        crate::spec_traceability::run_and_publish(&deps, fx.repo_id, &fx.head, "agent/consolidation").await.unwrap();
+        let check = fx.state.check_runs.list_check_runs(fx.repo_id, &fx.head).await.unwrap()
+            .into_iter()
+            .find(|check| check.context == crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT)
+            .expect("traceability check exists");
+        assert_eq!(check.details["scope"]["repository_changes"], 1);
+    }
+
+    #[tokio::test]
+    async fn unbound_same_sha_evidence_does_not_satisfy_a_release_change() {
+        let canonical_spec = canonical(&[alpha()]);
+        let fx = fixture(&delta(&[alpha()]), None, Some(&delta(&[alpha()])), Some(&canonical_spec)).await;
+        record_evidence(&fx, &canonical_spec, &fx.head).await;
+        retarget_fixture_to_release(&fx).await;
+
+        let blockers = crate::spec_traceability::required_scenario_blockers(
+            &fx.pool,
+            fx.state.git_backend.as_ref(),
+            fx.state.check_runs.as_ref(),
+            fx.mr_id,
+            fx.repo_id,
+            &fx.head,
+            "release/2.4",
+        ).await.unwrap();
+        assert!(
+            blockers.iter().any(|reason| reason.contains("Alpha") && reason.contains("acceptance evidence")),
+            "unbound same-SHA evidence from another line must not authorize release: {blockers:?}",
+        );
+    }
+
     async fn record_evidence(fx: &Fx, canonical_spec: &str, sha: &common::Oid) {
         let parsed = spec::parse(CAP, canonical_spec).unwrap();
         let allocation = spec::scenario_identity::ScenarioAllocation::default();
