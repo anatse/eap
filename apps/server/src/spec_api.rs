@@ -2403,7 +2403,7 @@ async fn resolve_spec_change_snapshot_inputs(
             }
         };
         let tip = resolve_line_ref(state, repo_id, &target_ref).await?;
-        let sources = resolve_snapshot_sources(state, claims, system_id, repo_id, &tip, &target_ref).await?;
+        let sources = resolve_snapshot_sources(state, claims, repo_id, &tip, &target_ref).await?;
         inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string(), target_ref, sources });
     }
     Ok(inputs)
@@ -2412,7 +2412,6 @@ async fn resolve_spec_change_snapshot_inputs(
 async fn resolve_snapshot_sources(
     state: &AppState,
     claims: &auth::Claims,
-    system_id: OrgId,
     declaring_repo_id: RepoId,
     declaring_sha: &common::Oid,
     declaring_ref: &str,
@@ -2421,12 +2420,13 @@ async fn resolve_snapshot_sources(
     let Some(bytes) = bytes else { return Ok(Vec::new()); };
     let content = std::str::from_utf8(&bytes).map_err(|error| Box::new((StatusCode::CONFLICT, format!("architecture.yaml is not valid UTF-8: {error}")).into_response()))?;
     let model = architecture::parse(content).map_err(|error| Box::new((StatusCode::CONFLICT, format!("architecture.yaml cannot pin snapshot sources: {error}")).into_response()))?;
+    let source_org_id = state.metadata.get_repository(declaring_repo_id).await.map_err(error_response)?.org_id;
     let mut sources = Vec::new();
     for source in model.environments.iter().flat_map(|environment| &environment.sources) {
         let source_repo_id = match &source.repo {
             Some(path) => {
                 let path = RepoPath::new(path).map_err(|error| Box::new((StatusCode::CONFLICT, format!("invalid architecture source repository path: {error}")).into_response()))?;
-                state.metadata.resolve_path(path, Some(system_id.as_uuid())).await.map_err(error_response)?
+                state.metadata.resolve_path(path, Some(source_org_id)).await.map_err(error_response)?
             }
             None => declaring_repo_id,
         };

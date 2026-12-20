@@ -624,7 +624,7 @@ impl AgentGateway {
                 .map_err(|error| McpError::internal_error(format!("failed to resolve selected branch: {error}"), None))?
                 .into_iter().find(|reference| reference.name == target_ref).map(|reference| reference.target)
                 .ok_or_else(|| McpError::invalid_request(format!("selected branch {target_ref:?} does not exist in repository {repo_id}"), None))?;
-            let sources = self.resolve_snapshot_sources(repo_id, &sha, &target_ref, params.system_id, &params.slug, parts, claims, kind, tool).await?;
+            let sources = self.resolve_snapshot_sources(repo_id, &sha, &target_ref, &params.slug, parts, claims, kind, tool).await?;
             inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: sha.to_string(), target_ref, sources });
         }
         Ok(inputs)
@@ -635,7 +635,6 @@ impl AgentGateway {
         declaring_repo_id: RepoId,
         declaring_sha: &common::Oid,
         declaring_ref: &str,
-        system_id: Uuid,
         slug: &str,
         parts: &http::request::Parts,
         claims: &auth::Claims,
@@ -647,12 +646,14 @@ impl AgentGateway {
                 let Some(bytes) = bytes else { return Ok(Vec::new()); };
                 let content = std::str::from_utf8(&bytes).map_err(|error| McpError::invalid_request(format!("architecture.yaml is not valid UTF-8: {error}"), None))?;
                 let model = architecture::parse(content).map_err(|error| McpError::invalid_request(format!("architecture.yaml cannot pin snapshot sources: {error}"), None))?;
-                let mut sources = Vec::new();
+                let source_org_id = self.metadata.get_repository(declaring_repo_id).await
+            .map_err(|error| McpError::internal_error(format!("failed to resolve architecture repository organization: {error}"), None))?.org_id;
+        let mut sources = Vec::new();
                 for source in model.environments.iter().flat_map(|environment| &environment.sources) {
                     let source_repo_id = match &source.repo {
                         Some(path) => {
                             let path = common::RepoPath::new(path).map_err(|error| McpError::invalid_request(format!("invalid architecture source repository path: {error}"), None))?;
-                            self.metadata.resolve_path(path, Some(system_id)).await
+                            self.metadata.resolve_path(path, Some(source_org_id)).await
                                 .map_err(|error| McpError::invalid_request(format!("failed to resolve architecture source repository: {error}"), None))?
                         }
                         None => declaring_repo_id,
