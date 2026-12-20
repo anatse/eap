@@ -55,10 +55,9 @@ pub async fn for_merge_request(
     target_ref: &str,
     context: &str,
 ) -> Result<GateProjectionLookup> {
-    type ProjectionRow = (Uuid, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<serde_json::Value>, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>);
+    type ProjectionRow = (Uuid, Option<String>, Option<String>, Option<serde_json::Value>, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>);
     let rows: Vec<ProjectionRow> = sqlx::query_as(
-        "SELECT DISTINCT rc.id, sc.line_id, snapshot.binding_generation_id, \
-                projection.status, projection.conclusion, projection.details, projection.created_at, projection.updated_at \
+        "SELECT DISTINCT rc.id, projection.status, projection.conclusion, projection.details, projection.created_at, projection.updated_at \
          FROM agent_provenance ap \
          JOIN repository_change rc ON rc.id = ap.repository_change_id \
          JOIN spec_change sc ON sc.id = rc.spec_change_id \
@@ -81,31 +80,60 @@ pub async fn for_merge_request(
     if rows.is_empty() {
         return Ok(GateProjectionLookup { applicable: false, check: None });
     }
-    if rows.len() != 1 {
-        return Err(Error::Other(format!(
-            "MR {mr_id} has {} repository changes bound to {target_ref:?}; refusing ambiguous check projection",
-            rows.len()
-        )));
+    let mut projected = Vec::with_capacity(rows.len());
+    for (change_id, status, conclusion, details, created_at, updated_at) in rows {
+        let (Some(status), Some(conclusion), Some(details), Some(created_at), Some(updated_at)) =
+            (status, conclusion, details, created_at, updated_at)
+        else {
+            return Ok(GateProjectionLookup { applicable: true, check: None });
+        };
+        projected.push((
+            change_id,
+            metadata::CheckStatus::parse(&status)?,
+            metadata::CheckConclusion::parse(&conclusion)?,
+            details,
+            created_at,
+            updated_at,
+        ));
     }
-    let (_change_id, _line_id, _generation_id, status, conclusion, details, created_at, updated_at) =
-        rows.into_iter().next().ok_or_else(|| Error::Other("projection row disappeared".to_owned()))?;
-    let check = match (status, conclusion, details, created_at, updated_at) {
-        (Some(status), Some(conclusion), Some(details), Some(created_at), Some(updated_at)) => {
-            Some(metadata::CheckRun {
-                id: Uuid::new_v4(),
-                repo_id,
-                sha: sha.clone(),
-                context: context.to_owned(),
-                status: metadata::CheckStatus::parse(&status)?,
-                conclusion: Some(metadata::CheckConclusion::parse(&conclusion)?),
-                details,
-                target_url: None,
-                annotations: Vec::new(),
-                created_at,
-                updated_at,
-            })
-        }
-        _ => None,
+    let completed = projected.iter().all(|(_, status, _, _, _, _)| *status == metadata::CheckStatus::Completed);
+    let status = if completed {
+        metadata::CheckStatus::Completed
+    } else if projected.iter().any(|(_, status, _, _, _, _)| *status == metadata::CheckStatus::InProgress) {
+        metadata::CheckStatus::InProgress
+    } else {
+        metadata::CheckStatus::Queued
     };
-    Ok(GateProjectionLookup { applicable: true, check })
+    let conclusion = completed.then(|| {
+        if projected.iter().all(|(_, _, conclusion, _, _, _)| *conclusion == metadata::CheckConclusion::Success) {
+            metadata::CheckConclusion::Success
+        } else {
+            metadata::CheckConclusion::Failure
+        }
+    });
+    let created_at = projected.iter().map(|(_, _, _, _, created_at, _)| *created_at).min()
+        .ok_or_else(|| Error::Other("line-aware check projection set is empty".to_owned()))?;
+    let updated_at = projected.iter().map(|(_, _, _, _, _, updated_at)| *updated_at).max()
+        .ok_or_else(|| Error::Other("line-aware check projection set is empty".to_owned()))?;
+    let details = serde_json::json!({
+        "check": context,
+        "target_ref": target_ref,
+        "repository_changes": projected.iter().map(|(change_id, _, _, details, _, _)| {
+            serde_json::json!({ "repository_change_id": change_id, "details": details })
+        }).collect::<Vec<_>>(),
+    });
+    let check = metadata::CheckRun {
+        id: Uuid::new_v4(),
+        repo_id,
+        sha: sha.clone(),
+        context: context.to_owned(),
+        status,
+        conclusion,
+        details,
+        target_url: None,
+        annotations: Vec::new(),
+        created_at,
+        updated_at,
+    };
+    Ok(GateProjectionLookup { applicable: true, check: Some(check) })
 }
