@@ -2403,7 +2403,7 @@ async fn resolve_spec_change_snapshot_inputs(
             }
         };
         let tip = resolve_line_ref(state, repo_id, &target_ref).await?;
-        inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string(), target_ref });
+        inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string(), target_ref, sources: vec![] });
     }
     Ok(inputs)
 }

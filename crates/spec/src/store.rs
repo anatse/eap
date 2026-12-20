@@ -339,10 +339,18 @@ pub struct RepositoryChangeProgress {
 /// in a system-level change. The caller resolves `base_sha` from the real
 /// repository default branch; this crate stores the resulting fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSnapshotSourceInput {
+    pub repo_id: RepoId,
+    pub source_ref: String,
+    pub sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSnapshotInput {
     pub repo_id: RepoId,
     pub base_sha: String,
     pub target_ref: String,
+    pub sources: Vec<ChangeSnapshotSourceInput>,
 }
 
 /// One immutable baseline row for a system-level change (D16).
@@ -4056,6 +4064,24 @@ impl SpecStore {
             if stored != (input.base_sha.clone(), Some(input.target_ref.clone()), Some(generation_id)) {
                 return Err(Error::InvalidInput(format!("snapshot for repository {} is immutable and belongs to a different target", input.repo_id)));
             }
+            for source in &input.sources {
+                if source.source_ref.trim().is_empty() || source.sha.trim().is_empty() {
+                    return Err(Error::InvalidInput("snapshot source ref and sha must be non-empty".into()));
+                }
+                sqlx::query("INSERT INTO spec_change_snapshot_source (spec_change_id, declaring_repo_id, source_repo_id, source_ref, source_sha) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+                    .bind(spec_change_id).bind(input.repo_id.as_uuid()).bind(source.repo_id.as_uuid()).bind(&source.source_ref).bind(&source.sha)
+                    .execute(&mut *tx).await
+                    .map_err(|e| Error::Other(format!("failed to insert snapshot source for repository {}: {e}", input.repo_id)))?;
+            }
+            let stored_sources: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT source_repo_id, source_ref, source_sha FROM spec_change_snapshot_source WHERE spec_change_id = $1 AND declaring_repo_id = $2 ORDER BY source_repo_id, source_ref")
+                .bind(spec_change_id).bind(input.repo_id.as_uuid()).fetch_all(&mut *tx).await
+                .map_err(|e| Error::Other(format!("failed to verify snapshot sources for repository {}: {e}", input.repo_id)))?;
+            let mut expected_sources: Vec<(Uuid, String, String)> = input.sources.iter().map(|source| (source.repo_id.as_uuid(), source.source_ref.clone(), source.sha.clone())).collect();
+            expected_sources.sort();
+            expected_sources.dedup();
+            if stored_sources != expected_sources {
+                return Err(Error::InvalidInput(format!("snapshot sources for repository {} are immutable", input.repo_id)));
+            }
         }
 
         let rows: Vec<ChangeSnapshotRow> = sqlx::query_as(
@@ -4791,7 +4817,7 @@ mod tests {
         sqlx::query("UPDATE spec_change SET historical_target_state = 'CONFIRMED' WHERE system_id = $1 AND slug = 'snapshot-line'")
             .bind(system_id).execute(&store.db_pool).await.unwrap();
 
-        let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into() };
+        let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into(), sources: vec![] };
         let first = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
         let repeated = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
         assert_eq!(first, repeated, "retry must preserve the same immutable target and binding generation");
@@ -4841,7 +4867,7 @@ mod tests {
         assert_eq!(decisions, vec!["NEW_GENERATION", "RESTORE"]);
         assert_eq!(store.list_change_snapshots(system_id, "snapshot-line").await.unwrap()[0], first[0], "new generation must not rebind the immutable snapshot");
         assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[ChangeSnapshotInput {
-            repo_id, base_sha: "c".repeat(40), target_ref: "refs/heads/release/2.4".into(),
+            repo_id, base_sha: "c".repeat(40), target_ref: "refs/heads/release/2.4".into(), sources: vec![],
         }]).await.is_err(), "future target confirmation must not rewrite the original snapshot");
         assert_eq!(store.list_change_snapshots(system_id, "snapshot-line").await.unwrap()[0], first[0]);
     }

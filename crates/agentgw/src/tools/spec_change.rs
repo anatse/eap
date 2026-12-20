@@ -624,7 +624,7 @@ impl AgentGateway {
                 .map_err(|error| McpError::internal_error(format!("failed to resolve selected branch: {error}"), None))?
                 .into_iter().find(|reference| reference.name == target_ref).map(|reference| reference.target)
                 .ok_or_else(|| McpError::invalid_request(format!("selected branch {target_ref:?} does not exist in repository {repo_id}"), None))?;
-            inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: sha.to_string(), target_ref });
+            inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: sha.to_string(), target_ref, sources: vec![] });
         }
         Ok(inputs)
     }
