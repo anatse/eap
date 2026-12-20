@@ -100,7 +100,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use common::{Error, OrgId, RepoId};
+use common::{Error, OrgId, RepoId, RepoPath};
 use metadata::SystemRepositoryRole;
 use serde::{Deserialize, Serialize};
 use spec::{validate_allocation_count, validate_allocation_prefix, FindingKind, ProductProcessDiscoveryOutcome, ProductProcessDiscoverySource, SpecScope, StoredProductProcessExecution, StoredSpecs};
@@ -2403,9 +2403,62 @@ async fn resolve_spec_change_snapshot_inputs(
             }
         };
         let tip = resolve_line_ref(state, repo_id, &target_ref).await?;
-        inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string(), target_ref, sources: vec![] });
+        let sources = resolve_snapshot_sources(state, claims, system_id, repo_id, &tip, &target_ref).await?;
+        inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: tip.to_string(), target_ref, sources });
     }
     Ok(inputs)
+}
+
+async fn resolve_snapshot_sources(
+    state: &AppState,
+    claims: &auth::Claims,
+    system_id: OrgId,
+    declaring_repo_id: RepoId,
+    declaring_sha: &common::Oid,
+    declaring_ref: &str,
+) -> Result<Vec<spec::ChangeSnapshotSourceInput>, Box<Response>> {
+    let bytes = state.git_backend.read_blob_at_path(declaring_repo_id, declaring_sha.clone(), "architecture.yaml").await.map_err(error_response)?;
+    let Some(bytes) = bytes else { return Ok(Vec::new()); };
+    let content = std::str::from_utf8(&bytes).map_err(|error| Box::new((StatusCode::CONFLICT, format!("architecture.yaml is not valid UTF-8: {error}")).into_response()))?;
+    let model = architecture::parse(content).map_err(|error| Box::new((StatusCode::CONFLICT, format!("architecture.yaml cannot pin snapshot sources: {error}")).into_response()))?;
+    let mut sources = Vec::new();
+    for source in model.environments.iter().flat_map(|environment| &environment.sources) {
+        let source_repo_id = match &source.repo {
+            Some(path) => {
+                let path = RepoPath::new(path).map_err(|error| Box::new((StatusCode::CONFLICT, format!("invalid architecture source repository path: {error}")).into_response()))?;
+                state.metadata.resolve_path(path, Some(system_id.as_uuid())).await.map_err(error_response)?
+            }
+            None => declaring_repo_id,
+        };
+        if source_repo_id != declaring_repo_id {
+            state.authorizer.enforce(claims, Resource::Repository(source_repo_id), Action::Read).await.map_err(authn::forbidden)?;
+        }
+        let refs = state.git_backend.list_refs(source_repo_id).await.map_err(error_response)?;
+        let (source_ref, sha) = match &source.git_ref {
+            Some(requested) => {
+                let candidates = [format!("refs/heads/{requested}"), format!("refs/tags/{requested}"), requested.to_owned()];
+                if let Some(found) = candidates.iter().find_map(|candidate| refs.iter().find(|reference| &reference.name == candidate)) {
+                    (found.name.clone(), found.target.clone())
+                } else {
+                    let sha = common::Oid::new(requested.clone()).map_err(|_| Box::new((StatusCode::CONFLICT, format!("architecture source ref {requested:?} does not exist")).into_response()))?;
+                    (format!("sha:{sha}"), sha)
+                }
+            }
+            None if source_repo_id == declaring_repo_id => (declaring_ref.to_owned(), declaring_sha.clone()),
+            None => {
+                let head = state.git_backend.resolve_head(source_repo_id).await.map_err(error_response)?
+                    .ok_or_else(|| Box::new((StatusCode::CONFLICT, format!("architecture source repository {source_repo_id} has no default branch")).into_response()))?;
+                let branch = if head.starts_with("refs/heads/") { head } else { format!("refs/heads/{}", head.trim_start_matches("refs/heads/")) };
+                let found = refs.iter().find(|reference| reference.name == branch)
+                    .ok_or_else(|| Box::new((StatusCode::CONFLICT, format!("architecture source ref {branch:?} disappeared while snapshotting")).into_response()))?;
+                (found.name.clone(), found.target.clone())
+            }
+        };
+        sources.push(spec::ChangeSnapshotSourceInput { repo_id: source_repo_id, source_ref, sha: sha.to_string() });
+    }
+    sources.sort_by(|a, b| (a.repo_id, &a.source_ref, &a.sha).cmp(&(b.repo_id, &b.source_ref, &b.sha)));
+    sources.dedup();
+    Ok(sources)
 }
 
 pub async fn confirm_spec_change_target(
