@@ -32,6 +32,9 @@ use crate::verification_reuse::{reused_evidence_supported, TrustedExecution};
 pub struct RequiredCheck {
     pub identity: String,
     pub execution_config: Value,
+    /// The declared cargo-test invocation naming this identity; `None` falls
+    /// back to the execution config's `command` argv.
+    pub declared_command: Option<String>,
 }
 
 /// One workload in the plan: the identities it must execute and the ones it
@@ -187,17 +190,18 @@ impl VerificationPlanner {
         })
     }
 
-    /// EE-1 correction task 1.1 (REQ-UVE-004/006/008, design D-1/D-2): plan
-    /// the coverage of `checks` — each `execution_config` is
-    /// `{"command": <argv>}` — and decide whether the trusted results of
-    /// the general suite already cover every one of them on `candidate_sha`.
-    /// `Some` only when the plan holds nothing back and the acceptance
-    /// projection classifies the scenario `Satisfied`: then the newly
-    /// reserved identities become durable `executed` facts (no Job) and the
-    /// intent closes. `None` means the caller runs the physical path
-    /// unchanged (design D-4).
+    /// EE-1 correction tasks 1.1/1.2 (REQ-UVE-004/005/006/008, design
+    /// D-1/D-2): plan the coverage of `checks` — each check's execution
+    /// config is `{"command": <argv>}` — and classify which identities the
+    /// trusted results of the general suite already cover on `candidate_sha`.
+    /// Full coverage (`full: Some`) closes the plan's intents as `succeeded`
+    /// and marks every reserved identity `executed` (no Job); partial coverage
+    /// records the covered identities durably as `executed` and reports the
+    /// missing ones so the caller runs only those. `None` means the plan holds
+    /// something back (active foreign lease / reconciliation) or is empty:
+    /// the caller keeps the physical path unchanged (design D-4).
     #[allow(clippy::too_many_arguments)]
-    pub async fn covered_by_trusted_results(
+    pub async fn acceptance_coverage(
         &self,
         repo_id: &str,
         candidate_sha: &str,
@@ -206,7 +210,7 @@ impl VerificationPlanner {
         scenario: &str,
         normative_fingerprint: &str,
         retry_policy: RetryPolicy,
-    ) -> Result<Option<ReusableCoverage>, sqlx::Error> {
+    ) -> Result<Option<AcceptanceCoverage>, sqlx::Error> {
         let no_build_identity = build_identity_hash(repo_id, candidate_sha, "", "", &[], &Value::Null, &Value::Null);
         let plan = self.plan(repo_id, candidate_sha, &no_build_identity, checks, retry_policy).await?;
         let withheld = plan
@@ -219,46 +223,58 @@ impl VerificationPlanner {
         let mut results = Vec::new();
         let mut source_execution_ids = Vec::new();
         let mut reused_identities = Vec::new();
+        let mut missing_identities = Vec::new();
+        let mut covered_by_workload: Vec<(String, String, Vec<String>)> = Vec::new();
         for workload in &plan.workloads {
+            let mut covered_here = Vec::new();
             for identity in workload.reserved.iter().chain(&workload.reused) {
                 let config_hash = workload.execution_config_hash.clone();
-                let Some(check) = checks.iter().find(|check| check.identity == *identity && execution_config_hash(&check.execution_config) == config_hash) else {
+                let Some(check) = checks
+                    .iter()
+                    .find(|check| check.identity == *identity && execution_config_hash(&check.execution_config) == config_hash)
+                else {
                     return Ok(None);
                 };
-                let Ok(command) = serde_json::from_value::<Vec<String>>(check.execution_config["command"].clone()) else {
+                let Some(declared) = declared_command(check) else {
                     return Ok(None);
                 };
-                let declared = command.join(" ");
-                let Some((execution, manifest, attempt)) = trusted.iter().find_map(|execution| {
+                let matched = trusted.iter().find_map(|execution| {
                     if !reused_evidence_supported(execution, &declared, candidate_sha) {
                         return None;
                     }
                     let manifest = execution.manifest.as_ref()?;
                     let parsed: verification_results::Manifest = serde_json::from_value(manifest.manifest_json.clone()).ok()?;
-                    parsed
+                    let attempt = parsed
                         .results
                         .iter()
                         .find(|result| result.identity.contains(&*identity) && result.status == verification_results::Status::Passed)
-                        .map(|result| (execution, manifest, i32::try_from(result.attempt).unwrap_or(i32::MAX)))
-                }) else {
-                    return Ok(None);
-                };
-                let integrity = verification_results::verify_manifest_binding(&manifest.manifest_json, &manifest.manifest_sha256);
-                let parsed: verification_results::Manifest = serde_json::from_value(manifest.manifest_json.clone()).expect("checked by reused_evidence_supported");
-                results.push(TrustedResult {
-                    execution_id: execution.id.to_string(),
-                    test_identity: identity.clone(),
-                    candidate_sha: candidate_sha.to_owned(),
-                    config_hash,
-                    attempt,
-                    outcome: Outcome::Passed,
-                    tests_executed: Some(parsed.counts.executed),
-                    provenance_valid: integrity && manifest.provenance,
+                        .map(|result| i32::try_from(result.attempt).unwrap_or(i32::MAX))?;
+                    Some((execution, manifest, parsed, attempt))
                 });
-                if !source_execution_ids.contains(&execution.id) {
-                    source_execution_ids.push(execution.id);
+                match matched {
+                    Some((execution, manifest, parsed, attempt)) => {
+                        let integrity = verification_results::verify_manifest_binding(&manifest.manifest_json, &manifest.manifest_sha256);
+                        results.push(TrustedResult {
+                            execution_id: execution.id.to_string(),
+                            test_identity: identity.clone(),
+                            candidate_sha: candidate_sha.to_owned(),
+                            config_hash,
+                            attempt,
+                            outcome: Outcome::Passed,
+                            tests_executed: Some(parsed.counts.executed),
+                            provenance_valid: integrity && manifest.provenance,
+                        });
+                        if !source_execution_ids.contains(&execution.id) {
+                            source_execution_ids.push(execution.id);
+                        }
+                        reused_identities.push(identity.clone());
+                        covered_here.push(identity.clone());
+                    }
+                    None => missing_identities.push(identity.clone()),
                 }
-                reused_identities.push(identity.clone());
+            }
+            if !covered_here.is_empty() {
+                covered_by_workload.push((workload.workload_hash.clone(), workload.execution_config_hash.clone(), covered_here));
             }
         }
         let evidence = project_scenario(
@@ -266,21 +282,84 @@ impl VerificationPlanner {
                 scenario: scenario.to_owned(),
                 normative_fingerprint: normative_fingerprint.to_owned(),
                 candidate_sha: candidate_sha.to_owned(),
-                bindings: checks.iter().map(|check| Binding { test_identity: check.identity.clone(), config_hash: execution_config_hash(&check.execution_config) }).collect(),
+                bindings: checks
+                    .iter()
+                    .map(|check| Binding {
+                        test_identity: check.identity.clone(),
+                        config_hash: execution_config_hash(&check.execution_config),
+                    })
+                    .collect(),
             },
             &results,
             crate::acceptance_projection::RetryPolicy { max_attempts: retry_policy.max_attempts },
         );
-        if evidence.state != AcceptanceState::Satisfied {
-            return Ok(None);
+        if evidence.state == AcceptanceState::Satisfied && missing_identities.is_empty() {
+            for workload in &plan.workloads {
+                self.repo.mark_executed(&workload.workload_hash, &workload.execution_config_hash, &workload.reserved).await?;
+                let intent = self.repo.get(&workload.workload_hash).await?;
+                self.repo.transition(&workload.workload_hash, &["planned"], "succeeded", intent.attempt).await?;
+            }
+            return Ok(Some(AcceptanceCoverage {
+                full: Some(ReusableCoverage {
+                    source_execution_ids,
+                    reused_identities: reused_identities.clone(),
+                    evidence,
+                }),
+                reused_identities,
+                missing_identities,
+            }));
         }
-        for workload in &plan.workloads {
-            self.repo.mark_executed(&workload.workload_hash, &workload.execution_config_hash, &workload.reserved).await?;
-            let intent = self.repo.get(&workload.workload_hash).await?;
-            self.repo.transition(&workload.workload_hash, &["planned"], "succeeded", intent.attempt).await?;
+        // Partial (or no) coverage: the identities already proven by the
+        // trusted suite become durable `executed` facts; the missing ones stay
+        // reserved for the caller's physical workload of only what is missing.
+        for (workload_hash, config_hash, covered) in &covered_by_workload {
+            self.repo.mark_executed(workload_hash, config_hash, covered).await?;
         }
-        Ok(Some(ReusableCoverage { source_execution_ids, reused_identities, evidence }))
+        Ok(Some(AcceptanceCoverage {
+            full: None,
+            reused_identities,
+            missing_identities,
+        }))
     }
+
+    /// Full-coverage view of [`VerificationPlanner::acceptance_coverage`]:
+    /// `Some` only when every check is covered and the projection classified
+    /// the scenario `Satisfied`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn covered_by_trusted_results(
+        &self,
+        repo_id: &str,
+        candidate_sha: &str,
+        checks: &[RequiredCheck],
+        trusted: &[TrustedExecution],
+        scenario: &str,
+        normative_fingerprint: &str,
+        retry_policy: RetryPolicy,
+    ) -> Result<Option<ReusableCoverage>, sqlx::Error> {
+        Ok(self
+            .acceptance_coverage(repo_id, candidate_sha, checks, trusted, scenario, normative_fingerprint, retry_policy)
+            .await?
+            .and_then(|coverage| coverage.full))
+    }
+}
+
+fn declared_command(check: &RequiredCheck) -> Option<String> {
+    if let Some(command) = &check.declared_command {
+        return Some(command.clone());
+    }
+    let command = check.execution_config.get("command")?.clone();
+    serde_json::from_value::<Vec<String>>(command).ok().map(|argv| argv.join(" "))
+}
+
+/// The trusted-results classification of one acceptance plan (EE-1 correction
+/// task 1.2, REQ-UVE-005): which identities are reused and which are missing.
+/// `full` is present only when nothing is missing and the projection is
+/// satisfied — then the plan's intents are closed as `succeeded`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptanceCoverage {
+    pub full: Option<ReusableCoverage>,
+    pub reused_identities: Vec<String>,
+    pub missing_identities: Vec<String>,
 }
 
 /// The full-coverage answer of [`VerificationPlanner::covered_by_trusted_results`]:

@@ -26,6 +26,7 @@ mod planner_tests {
         RequiredCheck {
             identity: identity.to_string(),
             execution_config: json!({"image": image}),
+            declared_command: None,
         }
     }
 

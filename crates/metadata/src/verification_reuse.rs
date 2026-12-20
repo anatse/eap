@@ -186,6 +186,18 @@ fn same_command(argv: &[String], declared: &str) -> bool {
     argv.iter().map(String::as_str).eq(declared.iter().copied())
 }
 
+/// One declared cargo-test invocation of the execution record matches the
+/// declared command — either the record's argv is that very command or it is a
+/// shell compound task whose platform-enumerated invocations include it.
+fn execution_declares_command(trusted: &TrustedExecution, declared: &str) -> bool {
+    trusted.commands.iter().any(|argv| {
+        same_command(argv, declared)
+            || verification_results::enumeration_invocations(argv)
+                .iter()
+                .any(|invocation| same_command(&invocation.split_whitespace().map(str::to_owned).collect::<Vec<_>>(), declared))
+    })
+}
+
 /// REQ-UVE-006: may this succeeded execution's result stand in for a fresh
 /// execution of `declared_command` on `candidate_sha`? Stricter than
 /// [`execution_supports_test_based_evidence`], because reuse skips the run
@@ -199,7 +211,7 @@ pub fn reused_evidence_supported(
     candidate_sha: &str,
 ) -> bool {
     verification_results::is_cargo_test_command(declared_command)
-        && trusted.commands.iter().any(|argv| same_command(argv, declared_command))
+        && execution_declares_command(trusted, declared_command)
         && execution_supports_test_based_evidence(trusted, Some(declared_command), candidate_sha)
 }
 
