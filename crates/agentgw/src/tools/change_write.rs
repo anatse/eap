@@ -206,13 +206,15 @@ impl AgentGateway {
             "acceptance/{}/{}",
             evidence.scenario_key, evidence.verification_context
         );
-        // EE-1 correction task 1.1 (REQ-UVE-004/006, design D-1/D-2): when the
-        // general suite's trusted results already cover the declared tests on
+        // EE-1 correction tasks 1.1/1.2 (REQ-UVE-004/005/006, design D-1/D-2):
+        // when the general suite's trusted results cover every declared test on
         // this exact SHA, the acceptance evidence is formed from them and no
-        // Job is reserved. Anything short of full coverage takes the physical
-        // path below unchanged (design D-4).
-        if let Some(coverage) = self.reused_acceptance_coverage(repo_id, &sha, &evidence).await? {
-            return self.record_reused_acceptance(repo_id, sha, &check_context, &evidence, &coverage, &claims.subject, kind, &ProvenanceMeta {
+        // Job is reserved. With partial coverage only the missing tests are
+        // executed; anything the plan holds back takes the physical path
+        // unchanged (design D-4).
+        let coverage = self.reused_acceptance_coverage(repo_id, &sha, &commands, &evidence).await?;
+        if let Some(full) = coverage.as_ref().and_then(|coverage| coverage.full.as_ref()) {
+            return self.record_reused_acceptance(repo_id, sha, &check_context, &evidence, full, &claims.subject, kind, &ProvenanceMeta {
                 model_id: params.model_id.clone(),
                 session_id: Self::session_id_header(&parts),
                 prompt_hash: params.prompt_hash.clone(),
@@ -220,6 +222,13 @@ impl AgentGateway {
                 ..Default::default()
             }).await.map(Json);
         }
+        let commands = match coverage {
+            Some(coverage) if !coverage.reused_identities.is_empty() && !coverage.missing_identities.is_empty() => {
+                let missing = commands_with_missing_identities(&commands, &coverage.missing_identities);
+                if missing.is_empty() { commands } else { missing }
+            }
+            _ => commands,
+        };
         let meta = ProvenanceMeta {
             model_id: params.model_id.clone(),
             session_id: Self::session_id_header(&parts),
@@ -245,26 +254,19 @@ impl AgentGateway {
         .map(Json)
     }
 
-    /// The plan-backed reuse decision of `run_required_acceptance`: identities are the declared
-    /// command's test filters, the execution configuration is the declared command itself, and
-    /// `VerificationPlanner` owns the durable intent and reservations. `None` whenever the plan
-    /// is not fully covered by trusted results (design D-4: the caller then runs a Job).
+    /// The plan-backed reuse decision of `run_required_acceptance`: identities are the test
+    /// filters of the scenario's declared test invocations, the execution configuration is the
+    /// task command itself, and `VerificationPlanner` owns the durable intent and reservations.
+    /// `None` when there is nothing test-based to plan or the plan holds something back (design
+    /// D-4: the caller then runs the physical path unchanged).
     async fn reused_acceptance_coverage(
         &self,
         repo_id: RepoId,
         sha: &common::Oid,
+        commands: &[ValidationCommand],
         evidence: &AcceptanceEvidence,
-    ) -> Result<Option<metadata::verification_planner::ReusableCoverage>, McpError> {
-        let Some(declared) = evidence.command.as_deref().filter(|command| verification_results::is_cargo_test_command(command)) else {
-            return Ok(None);
-        };
-        let checks: Vec<metadata::verification_planner::RequiredCheck> = verification_results::declared_test_filters(declared)
-            .into_iter()
-            .map(|identity| metadata::verification_planner::RequiredCheck {
-                identity,
-                execution_config: serde_json::json!({ "command": declared.split_whitespace().collect::<Vec<_>>() }),
-            })
-            .collect();
+    ) -> Result<Option<metadata::verification_planner::AcceptanceCoverage>, McpError> {
+        let checks = acceptance_required_checks(commands, evidence);
         if checks.is_empty() {
             return Ok(None);
         }
@@ -272,7 +274,7 @@ impl AgentGateway {
             .await
             .map_err(|error| McpError::internal_error(format!("failed to read trusted verification results: {error}"), None))?;
         metadata::verification_planner::VerificationPlanner::new(self.db_pool.clone())
-            .covered_by_trusted_results(
+            .acceptance_coverage(
                 &repo_id.as_uuid().to_string(),
                 sha.as_str(),
                 &checks,
@@ -282,7 +284,7 @@ impl AgentGateway {
                 metadata::verification_identity::RetryPolicy { max_attempts: 1 },
             )
             .await
-            .map(|coverage| coverage.filter(|coverage| !coverage.source_execution_ids.is_empty()))
+            .map(|coverage| coverage.filter(|coverage| coverage.full.is_some() || !coverage.missing_identities.is_empty()))
             .map_err(|error| McpError::internal_error(format!("failed to plan acceptance coverage: {error}"), None))
     }
 
@@ -1467,6 +1469,86 @@ pub(crate) struct ReservedValidation {
     pub(crate) services: Vec<validation_services::ResolvedValidationService>,
     pub(crate) reservation: metadata::ValidationExecutionReservation,
     pub(crate) execution_repository: metadata::PostgresValidationExecutionRepository,
+}
+
+/// The required test identities of an acceptance scenario: every declared
+/// cargo-test invocation of its task dependency closure, keyed by the task
+/// command the execution record must declare for compatibility. Falls back to
+/// the verify comment's declared command when no task invocation enumerates.
+fn acceptance_required_checks(
+    commands: &[ValidationCommand],
+    evidence: &AcceptanceEvidence,
+) -> Vec<metadata::verification_planner::RequiredCheck> {
+    let mut checks: Vec<metadata::verification_planner::RequiredCheck> = Vec::new();
+    for command in commands {
+        let execution_config = serde_json::json!({ "command": command.command });
+        for invocation in verification_results::enumeration_invocations(&command.command) {
+            for identity in verification_results::declared_test_filters(&invocation) {
+                if !checks.iter().any(|check| check.identity == identity && check.execution_config == execution_config) {
+                    checks.push(metadata::verification_planner::RequiredCheck {
+                        identity,
+                        execution_config: execution_config.clone(),
+                        declared_command: Some(invocation.clone()),
+                    });
+                }
+            }
+        }
+    }
+    if checks.is_empty() {
+        if let Some(declared) = evidence.command.as_deref().filter(|command| verification_results::is_cargo_test_command(command)) {
+            let execution_config = serde_json::json!({ "command": declared.split_whitespace().collect::<Vec<_>>() });
+            for identity in verification_results::declared_test_filters(declared) {
+                checks.push(metadata::verification_planner::RequiredCheck {
+                    identity,
+                    execution_config: execution_config.clone(),
+                    declared_command: Some(declared.to_owned()),
+                });
+            }
+        }
+    }
+    checks
+}
+
+/// Trim a scenario's task commands to the still-missing test identities:
+/// covered tasks and covered `&&`-joined invocations of a compound task are
+/// removed, missing invocations keep their order and shell wrapper, and
+/// non-test dependency tasks stay with the missing workload.
+fn commands_with_missing_identities(commands: &[ValidationCommand], missing: &[String]) -> Vec<ValidationCommand> {
+    let missing: std::collections::HashSet<&str> = missing.iter().map(String::as_str).collect();
+    let mut kept = Vec::new();
+    for command in commands {
+        let mut command = command.clone();
+        let invocations = verification_results::enumeration_invocations(&command.command);
+        if invocations.is_empty() {
+            kept.push(command);
+            continue;
+        }
+        let missing_invocations: Vec<String> = invocations
+            .iter()
+            .filter(|invocation| {
+                verification_results::declared_test_filters(invocation)
+                    .iter()
+                    .any(|identity| missing.contains(identity.as_str()))
+            })
+            .cloned()
+            .collect();
+        if missing_invocations.is_empty() {
+            continue;
+        }
+        if missing_invocations.len() == invocations.len() {
+            kept.push(command);
+            continue;
+        }
+        if matches!(command.command.first().map(String::as_str), Some("sh") | Some("bash")) && command.command.len() >= 2 {
+            let mut argv = command.command[..command.command.len() - 1].to_vec();
+            argv.push(missing_invocations.join(" && "));
+            command.command = argv;
+            kept.push(command);
+        } else {
+            kept.push(command);
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
