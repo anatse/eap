@@ -4068,6 +4068,7 @@ impl SpecStore {
                 .bind(spec_change_id).bind(input.repo_id.as_uuid()).fetch_one(&mut *tx).await
                 .map_err(|e| Error::Other(format!("failed to verify source snapshot state for repository {}: {e}", input.repo_id)))?;
             if !sources_pinned {
+                // shortcut: pre-0277 snapshots stay unresolved until an owner-approved historical source backfill exists; current refs cannot prove their old SHAs.
                 return Err(Error::InvalidInput(format!("snapshot for repository {} predates pinned source provenance", input.repo_id)));
             }
             for source in &input.sources {
