@@ -572,7 +572,7 @@ pub(crate) async fn reopen_cancelled_task(conn: &mut sqlx::PgConnection, id: Uui
         "UPDATE agent_task
             SET status = CASE WHEN {unblocked} THEN 'open' ELSE 'blocked' END,
                 blocked_reason = CASE WHEN {unblocked} THEN NULL ELSE 'dependencies' END,
-                claimed_by = NULL, claimed_at = NULL, completed_at = NULL, updated_at = now()
+                claimed_by = NULL, claimed_at = NULL, completed_at = NULL, attempt_generation = attempt_generation + 1, updated_at = now()
           WHERE id = $1 RETURNING {TASK_COLUMNS}"
     );
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_one(&mut *conn).await.map_err(|e| Error::Other(e.to_string()))?;
@@ -1328,7 +1328,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
 
     async fn reopen_for_new_attempt(&self, id: Uuid) -> Result<AgentTask> {
         let query = format!(
-            "UPDATE agent_task SET status = 'open', blocked_reason = NULL, claimed_by = NULL, claimed_at = NULL, updated_at = now() \
+            "UPDATE agent_task SET status = 'open', blocked_reason = NULL, claimed_by = NULL, claimed_at = NULL, attempt_generation = attempt_generation + 1, updated_at = now() \
              WHERE id = $1 AND status = 'blocked' AND blocked_reason = 'clarification' RETURNING {TASK_COLUMNS}"
         );
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -1365,7 +1365,7 @@ impl AgentTaskRepository for PostgresAgentTaskRepository {
 
     async fn reopen_after_decomposition(&self, id: Uuid) -> Result<AgentTask> {
         let query = format!(
-            "UPDATE agent_task SET status = 'open', blocked_reason = NULL, updated_at = now() \
+            "UPDATE agent_task SET status = 'open', blocked_reason = NULL, attempt_generation = attempt_generation + 1, updated_at = now() \
              WHERE id = $1 AND status = 'blocked' AND blocked_reason = 'decomposition' RETURNING {TASK_COLUMNS}"
         );
         let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(query)).bind(id).fetch_optional(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
