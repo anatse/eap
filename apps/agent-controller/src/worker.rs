@@ -4526,39 +4526,52 @@ impl CodingStages<'_> {
     /// only the text of the reply is read, so a reply without a plan is `plan_invalid`.
     async fn plan_stage(&mut self) -> Result<StageFlow> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
-        let mut asked = self.messages.clone();
-        asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
-        self.record_stage_round();
-        self.checkpoint_before_model_request("before coding plan model request").await?;
-        let offered_tools = self.offered_tools();
-        let turn = match self.worker.managed_model_turn("coding-plan", &asked, &offered_tools, None).await {
-            Ok(turn) => turn,
-            Err(error) => {
-                self.reconcile_failed_model_round(&error).await?;
-                self.checkpoint_budget_refusal(&error).await?;
-                return Err(error);
+        let mut correction: Option<(String, String)> = None;
+        let mut problems = Vec::new();
+        for attempt in 0..=1 {
+            let mut asked = self.messages.clone();
+            asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
+            if let Some((reply, reason)) = correction.take() {
+                asked.push(json!({ "role": "assistant", "content": reply }));
+                asked.push(json!({ "role": "user", "content": format!("The previous reply was rejected because it did not contain a readable plan: {reason}. Reply now with ONLY the required JSON array. Do not call a tool or add prose.") }));
             }
-        };
-        accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
-        if !turn.text.is_empty() {
-            self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
-        }
-        let problems: Vec<PlanProblem> = match parse_plan(&turn.text) {
-            Err(problem) => vec![problem],
-            Ok(places) => {
-                let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.worker.scope_dirs).chain(&self.found_paths).cloned().collect();
-                let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
-                if problems.is_empty() {
-                    self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
-                    self.accepted_plan = Some(serde_json::to_value(&places)?);
-                    // The edit stage sees the plan the platform verified, not the model's raw reply.
-                    self.messages.push(json!({ "role": "assistant", "content": serde_json::to_string(&places)? }));
-                    self.messages.push(json!({ "role": "user", "content": "The platform checked this plan: every file and symbol exists inside the area found for the task. Carry it out place by place with workspace__edit_file, and change nothing outside these places." }));
-                    return Ok(StageFlow::Continue);
+            self.record_stage_round();
+            self.checkpoint_before_model_request("before coding plan model request").await?;
+            let offered_tools = self.offered_tools();
+            let turn = match self.worker.managed_model_turn("coding-plan", &asked, &offered_tools, None).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    self.reconcile_failed_model_round(&error).await?;
+                    self.checkpoint_budget_refusal(&error).await?;
+                    return Err(error);
                 }
-                problems
+            };
+            accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
+            if !turn.text.is_empty() {
+                self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
             }
-        };
+            problems = match parse_plan(&turn.text) {
+                Err(problem) => vec![problem],
+                Ok(places) => {
+                    let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.worker.scope_dirs).chain(&self.found_paths).cloned().collect();
+                    let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
+                    if problems.is_empty() {
+                        self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
+                        self.accepted_plan = Some(serde_json::to_value(&places)?);
+                        // The edit stage sees the plan the platform verified, not the model's raw reply.
+                        self.messages.push(json!({ "role": "assistant", "content": serde_json::to_string(&places)? }));
+                        self.messages.push(json!({ "role": "user", "content": "The platform checked this plan: every file and symbol exists inside the area found for the task. Carry it out place by place with workspace__edit_file, and change nothing outside these places." }));
+                        return Ok(StageFlow::Continue);
+                    }
+                    problems
+                }
+            };
+            if attempt == 0 && matches!(problems.as_slice(), [PlanProblem::Unreadable(_)]) {
+                correction = Some((turn.text, problems[0].to_string()));
+                continue;
+            }
+            break;
+        }
         // Only a plan whose every place checks out and that is merely too long says the task is too
         // big for one attempt (ACI27); an over-limit plan with any other problem is the model's.
         let too_large = match problems.as_slice() {
