@@ -7049,7 +7049,7 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    /// REQ-HTE-004 (task 4.4): a call the model writes in the reply to the plan request is not made, and a reply without a plan ends the attempt
+    /// REQ-HTE-004 (task 4.4): a call the model writes in the reply to the plan request is not made, and two replies without a plan end the attempt
     /// with `plan_invalid`, as when the request offered no tools.
     #[tokio::test]
     async fn a_call_written_in_the_reply_to_the_plan_request_is_not_made() {
