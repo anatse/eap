@@ -1728,8 +1728,7 @@ pub async fn run_and_publish(
         .bind(repo_id.as_uuid())
         .fetch_optional(&deps.db_pool)
         .await
-        .map_err(|error| common::Error::Other(format!("failed to resolve line-aware traceability target: {error}")))?
-        .flatten();
+        .map_err(|error| common::Error::Other(format!("failed to resolve line-aware traceability target: {error}")))?;
         let Some((Some(line_id), Some(target_ref), Some(binding_generation_id))) = target else {
             continue;
         };
