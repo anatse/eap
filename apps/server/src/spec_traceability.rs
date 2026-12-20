@@ -2529,7 +2529,7 @@ mod tests {
         let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
         let context = format!("acceptance/{key}/{verification_context}");
         let execution_id = Uuid::new_v4();
-        let trusted = vec![TrustedExecution { id: execution_id, context: context.clone(), manifest: None }];
+        let trusted = vec![TrustedExecution { id: execution_id, repository_change_id: None, context: context.clone(), manifest: None }];
         let contract = contract_for(verification_context, None);
         let check = completed_check(
             repo_id,
