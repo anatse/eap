@@ -7066,7 +7066,7 @@ mod tests {
         let error = run_stages(&plan_and_edit(), &mut host).await.unwrap_err();
 
         assert!(format!("{error:?}").contains("plan_invalid"), "{error:?}");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the plan was asked for");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "the unreadable plan gets one correction request");
         assert!(host.messages.iter().all(|message| message["role"] != "tool"), "the call was made: {:?}", host.messages);
         fs::remove_dir_all(workspace).unwrap();
     }
