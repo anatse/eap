@@ -2181,11 +2181,32 @@ mod consolidation_archive_tests {
             branch_protection: fx.state.branch_protection.clone(),
         };
         crate::spec_traceability::run_and_publish(&deps, fx.repo_id, &fx.head, "agent/consolidation").await.unwrap();
-        let check = fx.state.check_runs.list_check_runs(fx.repo_id, &fx.head).await.unwrap()
-            .into_iter()
-            .find(|check| check.context == crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT)
-            .expect("traceability check exists");
-        assert_eq!(check.details["scope"]["repository_changes"], 1);
+        let checks = fx.state.check_runs.list_check_runs(fx.repo_id, &fx.head).await.unwrap();
+        assert!(checks.iter().all(|check| check.context != crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT),
+            "release traceability must not overwrite a shared Check Run: {checks:?}");
+        let projection: (String, serde_json::Value) = sqlx::query_as(
+            "SELECT target_ref, details FROM repository_change_check_projection \
+             WHERE repo_id = $1 AND sha = $2 AND context = $3",
+        )
+        .bind(fx.repo_id.as_uuid())
+        .bind(fx.head.as_str())
+        .bind(crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(projection.0, "refs/heads/release/2.4");
+        assert_eq!(projection.1["target_ref"], "refs/heads/release/2.4");
+        let gate_projection = crate::line_check_projection::for_merge_request(
+            &fx.pool,
+            fx.mr_id,
+            fx.repo_id,
+            &fx.head,
+            "refs/heads/release/2.4",
+            crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT,
+        ).await.unwrap();
+        assert!(gate_projection.applicable);
+        let gate_check = gate_projection.check.expect("the target change projection is used by Merge Gate");
+        assert_eq!(gate_check.details["target_ref"], "refs/heads/release/2.4");
     }
 
     #[tokio::test]
