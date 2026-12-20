@@ -665,22 +665,33 @@ async fn required_review_uses_only_executed_scenario_failures_on_its_head() {
         crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
         Err(common::Error::Conflict(reason)) if reason.contains("exhausted its attempts")
     ));
+
+    f.state.agent_tasks.claim(task, "test-controller").await.unwrap();
+    let before_reopen = f.state.agent_tasks.get(task).await.unwrap().attempt_generation;
+    f.state.agent_tasks.block_for_decomposition(task).await.unwrap();
+    let reopened = f.state.agent_tasks.reopen_after_decomposition(task).await.unwrap();
+    assert_eq!(reopened.attempt_generation, before_reopen + 1, "a human reopen starts a fresh task attempt generation");
+    let fourth = attempt().await;
+    crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, fourth).await.unwrap();
+    fail(fourth).await;
+
     sqlx::query("UPDATE agent_run SET outcome = 'review_fix_no_progress' WHERE id = $1")
-        .bind(second).execute(&f.pool).await.unwrap();
+        .bind(fourth).execute(&f.pool).await.unwrap();
+    let fifth = attempt().await;
     assert!(matches!(
-        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, fifth).await,
         Err(common::Error::Conflict(reason)) if reason.contains("stopped without progress")
     ));
     sqlx::query("UPDATE agent_run SET outcome = NULL WHERE id = $1")
-        .bind(second).execute(&f.pool).await.unwrap();
-    for _ in 2..8 {
+        .bind(fourth).execute(&f.pool).await.unwrap();
+    for _ in 3..8 {
         let extra = attempt().await;
         sqlx::query("INSERT INTO ai_review_fix_attempt (agent_run_id, finding_comment_id) VALUES ($1, $2)")
             .bind(extra).bind(finding).execute(&f.pool).await.unwrap();
         fail(extra).await;
     }
     assert!(matches!(
-        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, third).await,
+        crate::ai_review_fix::bind_attempt(&f.state, f.repo, task, fifth).await,
         Err(common::Error::Conflict(reason)) if reason.contains("exhausted its fix budget")
     ));
 }
