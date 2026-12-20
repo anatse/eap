@@ -1699,7 +1699,7 @@ pub async fn run_and_publish(
     } else {
         CheckConclusion::Success
     };
-    deps.check_runs
+    let check = deps.check_runs
         .upsert_check_run(
             repo_id,
             sha,
@@ -1710,7 +1710,65 @@ pub async fn run_and_publish(
             None,
             &[],
         )
+        .await?;
+
+    // New SDC snapshots get an immutable, per-change result alongside the
+    // legacy Check Run. The shared Check Run key cannot distinguish lines
+    // whose commits happen to have the same SHA.
+    let projection_rules = deps.branch_protection.list_effective_rules(repo_id).await?;
+    for change in &changes {
+        let target: Option<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT sc.line_id, snapshot.target_ref, snapshot.binding_generation_id \
+             FROM repository_change rc \
+             JOIN spec_change sc ON sc.id = rc.spec_change_id \
+             LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = sc.id AND snapshot.repo_id = rc.repo_id \
+             WHERE rc.id = $1 AND rc.repo_id = $2",
+        )
+        .bind(change.repository_change_id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&deps.db_pool)
         .await
+        .map_err(|error| common::Error::Other(format!("failed to resolve line-aware traceability target: {error}")))?
+        .flatten();
+        let Some((Some(line_id), Some(target_ref), Some(binding_generation_id))) = target else {
+            continue;
+        };
+        let context_required = metadata::matching_rule(&projection_rules, &target_ref)
+            .is_some_and(|rule| rule.required_check_contexts.iter().any(|context| context == TRACEABILITY_CHECK_CONTEXT));
+        let incomplete = scenario_evidence_blocks_merge_gate(&change.scenario_evidence);
+        let projection_conclusion = if context_required && incomplete { "failure" } else { "success" };
+        let change_coverage = coverage_for_change(change);
+        let change_findings: Vec<_> = findings.iter()
+            .filter(|finding| finding.repository_change_id == change.repository_change_id)
+            .collect();
+        let projection_details = serde_json::json!({
+            "check": "spec-traceability",
+            "version": 1,
+            "repository_change_id": change.repository_change_id,
+            "spec_change_id": change.spec_change_id,
+            "line_id": line_id,
+            "target_ref": target_ref,
+            "binding_generation_id": binding_generation_id,
+            "sha": sha.as_str(),
+            "scenario_evidence_incomplete": incomplete,
+            "coverage": change_coverage,
+            "scenario_evidence": change.scenario_evidence,
+            "findings": change_findings,
+        });
+        crate::line_check_projection::upsert(
+            &deps.db_pool,
+            change.repository_change_id,
+            repo_id.as_uuid(),
+            line_id,
+            &target_ref,
+            binding_generation_id,
+            sha.as_str(),
+            TRACEABILITY_CHECK_CONTEXT,
+            projection_conclusion,
+            projection_details,
+        ).await?;
+    }
+    Ok(check)
 }
 
 #[cfg(test)]
