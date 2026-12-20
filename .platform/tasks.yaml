@@ -75,6 +75,12 @@ tasks:
     type: test
     contexts: [ci/review-follow-up]
     command: ["cargo", "test", "--locked", "-p", "test-support", "migration_registration_tests::every_changelog_on_disk_is_registered_exactly_once_in_changelog_master_xml"]
+  - id: sdc-liquibase-migration
+    type: test
+    contexts: [ci/sdc-liquibase-migration]
+    image: localhost:5000/agents/e2e-validation:2026-12-17-gnu
+    services: [postgres-vector]
+    command: ["sh", "scripts/verify-sdc-liquibase-migration.sh"]
   - id: validation-service-profiles
     type: test
     command: ["sh", "scripts/verify-validation-service-profiles.sh"]
