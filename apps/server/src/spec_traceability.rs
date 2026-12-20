@@ -1668,7 +1668,7 @@ pub async fn run_and_publish(
             .iter()
             .any(|context| context == TRACEABILITY_CHECK_CONTEXT)
     });
-    let scenario_evidence_blocks_merge_gate = scenario_evidence_incomplete && context_is_required;
+    let check_blocks_merge_gate = scenario_evidence_incomplete && context_is_required;
     let details = serde_json::json!({
         "check": "spec-traceability",
         "version": 2,
@@ -1677,7 +1677,7 @@ pub async fn run_and_publish(
             "required_scenarios": true,
             "blocking": scenario_evidence_incomplete,
         },
-        "blocking": scenario_evidence_blocks_merge_gate,
+        "blocking": check_blocks_merge_gate,
         "scope": {
             "repository_changes": changes.len(),
             "requirements": coverage.len(),
@@ -1694,7 +1694,7 @@ pub async fn run_and_publish(
     // Keep the check advisory when it is not named by branch protection, but
     // publish a failure for missing/failed/pending scenario evidence so the
     // existing Merge Gate blocks the MR when this context is required.
-    let conclusion = if scenario_evidence_blocks_merge_gate {
+    let conclusion = if check_blocks_merge_gate {
         CheckConclusion::Failure
     } else {
         CheckConclusion::Success
