@@ -2,7 +2,7 @@ use common::{Error, RepoId};
 use serde_json::Value;
 use uuid::Uuid;
 
-pub const SERVER_VERIFIED_CONTEXT: &str = "cag-stage-b-live";
+pub use metadata::verification_reuse::SERVER_VERIFIED_CONTEXT;
 
 #[derive(Debug, serde::Serialize)]
 pub struct ScenarioFailure {

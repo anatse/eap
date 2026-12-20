@@ -78,7 +78,7 @@ use super::*;
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 Ok(agentgw::ValidateProposedChangeOutput {
                     succeeded: true, outcome: "completed".into(), logs: "slow job done\n".into(), sandbox_profile: "isolated".into(),
-                    implementation_sha: None, check_context: None, evidence_url: None, task_id: None,
+                    implementation_sha: None, check_context: None, evidence_url: None, task_id: None, reused_identities: Vec::new(), source_execution_ids: Vec::new(),
                 })
             })
         }));
@@ -674,6 +674,8 @@ use super::*;
                     check_context: None,
                     evidence_url: None,
                     task_id: None,
+                    reused_identities: Vec::new(),
+                    source_execution_ids: Vec::new(),
                 })
             })
         }));

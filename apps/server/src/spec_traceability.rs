@@ -173,124 +173,11 @@ struct EvidenceLookup<'a> {
     trusted_executions: &'a [TrustedExecution],
 }
 
-/// The one acceptance context only the platform may produce (CAG Stage B, design D4). A
-/// repository task declaring the same context runs candidate-controlled code, so its
-/// execution must never satisfy this obligation: the evidence has to carry the server
-/// verifier's own producer marker, or it is not trusted at all.
-pub(crate) use agentgw::review_evidence::SERVER_VERIFIED_CONTEXT;
-
-/// Filters the succeeded executions of one SHA down to the ones whose producer is allowed to
-/// speak for the context they claim: a repository validation may attest a repository
-/// verification, while `SERVER_VERIFIED_CONTEXT` is reserved for the registered server
-/// verifier's own execution.
-/// The manifest task 1.2's trusted ingestion stored for one execution (EE-1
-/// migration 0272), as the Merge Gate reads it: first-class structured results
-/// that survive log truncation, integrity-bound to the execution record.
-#[derive(Clone, Debug)]
-pub(crate) struct TrustedExecutionManifest {
-    pub manifest_json: serde_json::Value,
-    pub manifest_sha256: String,
-    pub completeness: bool,
-    /// Recorded honestly; the trust policy (owner 2026-12-16 §2) accepts
-    /// in-process harness results under the declared verification policy
-    /// without demanding independent attestation.
-    #[allow(dead_code)]
-    pub authenticity: bool,
-    pub provenance: bool,
-}
-
-/// One succeeded validation execution the gate trusts, with whatever
-/// structured verification results were ingested for it.
-#[derive(Clone, Debug)]
-pub(crate) struct TrustedExecution {
-    pub id: Uuid,
-    pub repository_change_id: Option<Uuid>,
-    pub context: String,
-    pub manifest: Option<TrustedExecutionManifest>,
-}
-
-type TrustedExecutionRow = (
-    Uuid,
-    Option<Uuid>,
-    String,
-    Option<String>,
-    Option<TrustedExecutionManifest>,
-);
-
-/// Filters the succeeded executions of one SHA down to the ones whose producer is allowed to
-/// speak for the context they claim: a repository validation may attest a repository
-/// verification, while `SERVER_VERIFIED_CONTEXT` is reserved for the registered server
-/// verifier's own execution.
-fn trusted_executions_for(rows: Vec<TrustedExecutionRow>) -> Vec<TrustedExecution> {
-    rows.into_iter()
-        .filter(|(_, _, context, producer, _)| {
-            let reserved = context.ends_with(&format!("/{SERVER_VERIFIED_CONTEXT}"));
-            !reserved || producer.as_deref() == Some("platform_server_verifier")
-        })
-        .map(|(id, repository_change_id, context, _, manifest)| TrustedExecution {
-            id,
-            repository_change_id,
-            context,
-            manifest,
-        })
-        .collect()
-}
-
-/// REQ-UVE-009/010 (EE-1 task 1.3, the c06907bb correction): a test-based
-/// scenario's trusted execution must carry collected structured results that
-/// actually executed the expected tests — a green execution with zero tests,
-/// an incomplete manifest, conflicting outcomes of one identity or an invalid
-/// provenance never backs successful evidence. `authenticity` is honestly
-/// `false` for the in-process harness and accepted under the declared
-/// verification policy (owner trust policy 2026-12-16 §2); specialized
-/// non-test contracts keep their own rules and are not touched here.
-fn execution_supports_test_based_evidence(
-    trusted: &TrustedExecution,
-    declared_command: Option<&str>,
-    candidate_sha: &str,
-) -> bool {
-    let Some(command) = declared_command else {
-        return true;
-    };
-    if !verification_results::is_cargo_test_command(command) {
-        return true;
-    }
-    let Some(manifest) = &trusted.manifest else {
-        return false;
-    };
-    let integrity = verification_results::verify_manifest_binding(
-        &manifest.manifest_json,
-        &manifest.manifest_sha256,
-    );
-    let Ok(parsed) =
-        serde_json::from_value::<verification_results::Manifest>(manifest.manifest_json.clone())
-    else {
-        return false;
-    };
-    let filters = verification_results::declared_test_filters(command);
-    let identity_passed = |filter: &str| {
-        parsed.results.iter().any(|result| {
-            result.identity.contains(filter) && result.status == verification_results::Status::Passed
-        })
-    };
-    // REQ-UVE-010: conflicting outcomes of one identity in one attempt are
-    // fail-closed, never two independent successes.
-    let no_conflicts = parsed.results.iter().all(|result| {
-        parsed
-            .results
-            .iter()
-            .filter(|other| other.identity == result.identity && other.attempt == result.attempt)
-            .all(|other| other.status == result.status)
-    });
-    integrity
-        && manifest.completeness
-        && manifest.provenance
-        && parsed.candidate_sha == candidate_sha
-        && parsed.counts.executed > 0
-        && parsed.counts.failed == 0
-        && no_conflicts
-        && filters.iter().all(|filter| identity_passed(filter))
-}
+/// EE-1 correction task 1.1: the trusted executions, the test-based predicate and the
+/// reserved context live in `metadata::verification_reuse` -- the reuse path and this gate
+/// call the same functions, there is no second mirror of the predicate here.
+#[allow(unused_imports)]
+pub(crate) use metadata::verification_reuse::{execution_supports_test_based_evidence, TrustedExecution, TrustedExecutionManifest};
 
 fn build_scenario_evidence(
     requirement: &str,
@@ -357,25 +244,24 @@ fn build_scenario_evidence(
             // Trust (owner review §2): the details themselves are forgeable by any
             // check-run writer, so the claimed validation execution must exist as a
             // succeeded, server-internal record for this exact SHA and context.
-            && run
-                .details
-                .get("execution_id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| Uuid::parse_str(value).ok())
-                .is_some_and(|execution_id| {
-                    lookup
-                        .trusted_executions
-                        .iter()
-                        .any(|trusted| {
-                            trusted.id == execution_id
-                                && trusted.context == context
-                                && execution_supports_test_based_evidence(
-                                    trusted,
-                                    verification.command.as_deref(),
-                                    run.sha.as_str(),
-                                )
-                        })
-                })
+            && metadata::verification_reuse::check_run_cites_trusted_execution(
+                &run.details,
+                &context,
+                verification.command.as_deref(),
+                run.sha.as_str(),
+                &lookup.trusted_executions,
+            )
+            // A run that executed its own Job is held to the test-based
+            // predicate; a reused run's source executions are held to the stricter
+            // reuse predicate -- both in `metadata::verification_reuse`, once.
+            && lookup.trusted_executions.iter().any(|trusted| {
+                if run.details.get("reused").and_then(serde_json::Value::as_bool) == Some(true) {
+                    verification.command.as_deref().is_some_and(|command| metadata::verification_reuse::reused_evidence_supported(trusted, command, run.sha.as_str()))
+                } else {
+                    Some(trusted.id) == run.details.get("execution_id").and_then(serde_json::Value::as_str).and_then(|value| Uuid::parse_str(value).ok())
+                        && execution_supports_test_based_evidence(trusted, verification.command.as_deref(), run.sha.as_str())
+                }
+            })
     });
     let state = if check.is_some_and(|run| run.status != CheckStatus::Completed) {
         "pending"
@@ -513,47 +399,13 @@ pub async fn required_scenario_blockers(
     // EE-1 task 1.3 (REQ-UVE-009): the ingested structured results travel
     // with each trusted execution, so the gate can refuse evidence whose
     // execution never actually ran the expected tests.
-    let trusted_executions: Vec<TrustedExecution> = trusted_executions_for(sqlx::query_as::<_, (
-        Uuid,
-        Option<Uuid>,
-        String,
-        Option<String>,
-        Option<serde_json::Value>,
-        Option<String>,
-        Option<bool>,
-        Option<bool>,
-        Option<bool>,
-    )>(
-        "SELECT ve.id, ar.repository_change_id, ve.manifest->>'check_context', ve.manifest->'producer'->>'kind', \
-         vm.manifest, vm.manifest_sha256, vm.completeness, vm.authenticity, vm.provenance \
-         FROM validation_execution ve \
-         LEFT JOIN agent_run ar ON ar.id = ve.agent_run_id \
-         LEFT JOIN verification_manifest vm ON vm.execution_id = ve.id \
-         WHERE ve.repo_id = $1 AND ve.implementation_sha = $2 AND ve.status = 'succeeded'",
-    )
-    .bind(repo_id.as_uuid())
-    .bind(sha.as_str())
-    .fetch_all(db_pool)
-    .await
-    .map_err(|e| {
-        common::Error::Other(format!(
-            "failed to read validation executions for repo {repo_id}: {e}"
-        ))
-    })?
-    .into_iter()
-    .map(|(id, repository_change_id, context, producer, manifest, manifest_sha256, completeness, authenticity, provenance)| {
-        (
-            id,
-            repository_change_id,
-            context,
-            producer,
-            manifest.zip(manifest_sha256).zip(completeness).zip(authenticity).zip(provenance)
-                .map(|((((manifest_json, manifest_sha256), completeness), authenticity), provenance)| {
-                    TrustedExecutionManifest { manifest_json, manifest_sha256, completeness, authenticity, provenance }
-                }),
-        )
-    })
-    .collect());
+    let trusted_executions = metadata::verification_reuse::trusted_executions_for_sha(db_pool, repo_id.as_uuid(), sha.as_str())
+        .await
+        .map_err(|e| {
+            common::Error::Other(format!(
+                "failed to read validation executions for repo {repo_id}: {e}"
+            ))
+        })?;
     // Design D8: one slug resolving to more than one spec change (two Systems carrying the
     // same slug, both pinned to this merge request through this repository) is an ambiguous
     // binding — fail-closed, never an arbitrary pick of one baseline. The current schema
@@ -1341,47 +1193,13 @@ pub async fn run_and_publish(
     // EE-1 task 1.3 (REQ-UVE-009): the ingested structured results travel
     // with each trusted execution, so the gate can refuse evidence whose
     // execution never actually ran the expected tests.
-    let trusted_executions: Vec<TrustedExecution> = trusted_executions_for(sqlx::query_as::<_, (
-        Uuid,
-        Option<Uuid>,
-        String,
-        Option<String>,
-        Option<serde_json::Value>,
-        Option<String>,
-        Option<bool>,
-        Option<bool>,
-        Option<bool>,
-    )>(
-        "SELECT ve.id, ar.repository_change_id, ve.manifest->>'check_context', ve.manifest->'producer'->>'kind', \
-         vm.manifest, vm.manifest_sha256, vm.completeness, vm.authenticity, vm.provenance \
-         FROM validation_execution ve \
-         LEFT JOIN agent_run ar ON ar.id = ve.agent_run_id \
-         LEFT JOIN verification_manifest vm ON vm.execution_id = ve.id \
-         WHERE ve.repo_id = $1 AND ve.implementation_sha = $2 AND ve.status = 'succeeded'",
-    )
-    .bind(repo_id.as_uuid())
-    .bind(sha.as_str())
-    .fetch_all(&deps.db_pool)
-    .await
-    .map_err(|e| {
-        common::Error::Other(format!(
-            "failed to read validation executions for repo {repo_id}: {e}"
-        ))
-    })?
-    .into_iter()
-    .map(|(id, repository_change_id, context, producer, manifest, manifest_sha256, completeness, authenticity, provenance)| {
-        (
-            id,
-            repository_change_id,
-            context,
-            producer,
-            manifest.zip(manifest_sha256).zip(completeness).zip(authenticity).zip(provenance)
-                .map(|((((manifest_json, manifest_sha256), completeness), authenticity), provenance)| {
-                    TrustedExecutionManifest { manifest_json, manifest_sha256, completeness, authenticity, provenance }
-                }),
-        )
-    })
-    .collect());
+    let trusted_executions = metadata::verification_reuse::trusted_executions_for_sha(&deps.db_pool, repo_id.as_uuid(), sha.as_str())
+        .await
+        .map_err(|e| {
+            common::Error::Other(format!(
+                "failed to read validation executions for repo {repo_id}: {e}"
+            ))
+        })?;
     let target_ref = if branch.starts_with("refs/heads/") {
         branch.to_owned()
     } else {
@@ -1736,7 +1554,7 @@ mod tests {
         let id = Uuid::new_v4();
         (
             id,
-            vec![TrustedExecution { id, repository_change_id: None, context: context.to_string(), manifest: None }],
+            vec![TrustedExecution { id, repository_change_id: None, context: context.to_string(), commands: Vec::new(), manifest: None }],
         )
     }
 
@@ -1772,6 +1590,7 @@ mod tests {
             id,
             repository_change_id: None,
             context: context.to_string(),
+            commands: Vec::new(),
             manifest: Some(TrustedExecutionManifest {
                 manifest_json,
                 manifest_sha256,
@@ -2491,7 +2310,7 @@ mod tests {
         let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
         let context = format!("acceptance/{key}/{verification_context}");
         let execution_id = Uuid::new_v4();
-        let trusted = vec![TrustedExecution { id: execution_id, repository_change_id: None, context: context.clone(), manifest: None }];
+        let trusted = vec![TrustedExecution { id: execution_id, repository_change_id: None, context: context.clone(), commands: Vec::new(), manifest: None }];
         let check = completed_check(
             repo_id,
             &sha,
@@ -2529,7 +2348,7 @@ mod tests {
         let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
         let context = format!("acceptance/{key}/{verification_context}");
         let execution_id = Uuid::new_v4();
-        let trusted = vec![TrustedExecution { id: execution_id, repository_change_id: None, context: context.clone(), manifest: None }];
+        let trusted = vec![TrustedExecution { id: execution_id, repository_change_id: None, context: context.clone(), commands: Vec::new(), manifest: None }];
         let contract = contract_for(verification_context, None);
         let check = completed_check(
             repo_id,

@@ -5104,6 +5104,7 @@ dependencies = [
  "test-support",
  "tokio",
  "uuid",
+ "verification-results",
 ]
 
 [[package]]

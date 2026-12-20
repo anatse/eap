@@ -151,6 +151,8 @@ impl AgentGateway {
                     check_context: None,
                     evidence_url: None,
                     task_id: None,
+                    reused_identities: Vec::new(),
+                    source_execution_ids: Vec::new(),
                 });
             }
         }
@@ -355,6 +357,8 @@ impl AgentGateway {
             check_context: None,
             evidence_url: None,
             task_id: None,
+            reused_identities: Vec::new(),
+            source_execution_ids: Vec::new(),
         })
     }
 }

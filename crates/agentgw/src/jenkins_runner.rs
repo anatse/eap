@@ -233,6 +233,8 @@ pub async fn run_validation_job_jenkins(
         check_context: None,
         evidence_url: None,
         task_id: None,
+        reused_identities: Vec::new(),
+        source_execution_ids: Vec::new(),
     })
 }
 

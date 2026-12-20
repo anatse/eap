@@ -206,6 +206,20 @@ impl AgentGateway {
             "acceptance/{}/{}",
             evidence.scenario_key, evidence.verification_context
         );
+        // EE-1 correction task 1.1 (REQ-UVE-004/006, design D-1/D-2): when the
+        // general suite's trusted results already cover the declared tests on
+        // this exact SHA, the acceptance evidence is formed from them and no
+        // Job is reserved. Anything short of full coverage takes the physical
+        // path below unchanged (design D-4).
+        if let Some(coverage) = self.reused_acceptance_coverage(repo_id, &sha, &evidence).await? {
+            return self.record_reused_acceptance(repo_id, sha, &check_context, &evidence, &coverage, &claims.subject, kind, &ProvenanceMeta {
+                model_id: params.model_id.clone(),
+                session_id: Self::session_id_header(&parts),
+                prompt_hash: params.prompt_hash.clone(),
+                agent_run_id: params.agent_run_id,
+                ..Default::default()
+            }).await.map(Json);
+        }
         let meta = ProvenanceMeta {
             model_id: params.model_id.clone(),
             session_id: Self::session_id_header(&parts),
@@ -229,6 +243,99 @@ impl AgentGateway {
         )
         .await
         .map(Json)
+    }
+
+    /// The plan-backed reuse decision of `run_required_acceptance`: identities are the declared
+    /// command's test filters, the execution configuration is the declared command itself, and
+    /// `VerificationPlanner` owns the durable intent and reservations. `None` whenever the plan
+    /// is not fully covered by trusted results (design D-4: the caller then runs a Job).
+    async fn reused_acceptance_coverage(
+        &self,
+        repo_id: RepoId,
+        sha: &common::Oid,
+        evidence: &AcceptanceEvidence,
+    ) -> Result<Option<metadata::verification_planner::ReusableCoverage>, McpError> {
+        let Some(declared) = evidence.command.as_deref().filter(|command| verification_results::is_cargo_test_command(command)) else {
+            return Ok(None);
+        };
+        let checks: Vec<metadata::verification_planner::RequiredCheck> = verification_results::declared_test_filters(declared)
+            .into_iter()
+            .map(|identity| metadata::verification_planner::RequiredCheck {
+                identity,
+                execution_config: serde_json::json!({ "command": declared.split_whitespace().collect::<Vec<_>>() }),
+            })
+            .collect();
+        if checks.is_empty() {
+            return Ok(None);
+        }
+        let trusted = metadata::verification_reuse::trusted_executions_for_sha(&self.db_pool, repo_id.as_uuid(), sha.as_str())
+            .await
+            .map_err(|error| McpError::internal_error(format!("failed to read trusted verification results: {error}"), None))?;
+        metadata::verification_planner::VerificationPlanner::new(self.db_pool.clone())
+            .covered_by_trusted_results(
+                &repo_id.as_uuid().to_string(),
+                sha.as_str(),
+                &checks,
+                &trusted,
+                &evidence.canonical_scenario_id,
+                &evidence.scenario_fingerprint,
+                metadata::verification_identity::RetryPolicy { max_attempts: 1 },
+            )
+            .await
+            .map(|coverage| coverage.filter(|coverage| !coverage.source_execution_ids.is_empty()))
+            .map_err(|error| McpError::internal_error(format!("failed to plan acceptance coverage: {error}"), None))
+    }
+
+    /// The success half of `run_required_acceptance` with no execution of its own: the same
+    /// `acceptance/<scenario_key>/<context>` Check Run the physical path writes, bound to the
+    /// same scenario identity, citing the suite executions it reuses — the Merge Gate verifies
+    /// those citations against the server-internal records exactly as it does a run's own.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_reused_acceptance(
+        &self,
+        repo_id: RepoId,
+        sha: common::Oid,
+        check_context: &str,
+        evidence: &AcceptanceEvidence,
+        coverage: &metadata::verification_planner::ReusableCoverage,
+        subject: &str,
+        kind: auth::pat::TokenKind,
+        meta: &ProvenanceMeta,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        let source = coverage.source_execution_ids[0];
+        let target_url = validation_target_url(repo_id, source);
+        let details = serde_json::json!({
+            "outcome": "completed",
+            "implementation_sha": sha.to_string(),
+            "requirement_id": evidence.requirement_id,
+            "scenario_key": evidence.scenario_key,
+            "canonical_scenario_id": evidence.canonical_scenario_id,
+            "scenario_fingerprint": evidence.scenario_fingerprint,
+            "verification_context": evidence.verification_context,
+            "command": evidence.command,
+            "task_id": evidence.task_id,
+            "execution_id": source,
+            "reused": true,
+            "source_execution_ids": coverage.source_execution_ids,
+            "reused_identities": coverage.reused_identities,
+            "acceptance_projection": coverage.evidence,
+        });
+        if let Err(error) = self.check_runs.upsert_check_run(repo_id, &sha, check_context, CheckStatus::Completed, Some(CheckConclusion::Success), details, Some(&target_url), &[]).await {
+            tracing::error!(%error, %repo_id, %sha, context = check_context, "failed to record the reused acceptance Check Run");
+        }
+        self.record_provenance(repo_id, subject, kind, "run_required_acceptance", sha.as_str(), Some("completed"), meta).await;
+        Ok(ValidateProposedChangeOutput {
+            succeeded: true,
+            outcome: "completed".into(),
+            logs: format!("reused {} passed test identit{} from trusted suite execution(s) {} on {}; no Job was created\n", coverage.reused_identities.len(), if coverage.reused_identities.len() == 1 { "y" } else { "ies" }, coverage.source_execution_ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "), sha),
+            sandbox_profile: self.agent_run_sandbox_profile(meta.agent_run_id).await?,
+            implementation_sha: Some(sha.to_string()),
+            check_context: Some(check_context.to_owned()),
+            evidence_url: Some(target_url),
+            task_id: Some(evidence.task_id.clone()),
+            reused_identities: coverage.reused_identities.clone(),
+            source_execution_ids: coverage.source_execution_ids.clone(),
+        })
     }
 
     pub(crate) async fn validate_proposed_change_impl(&self, params: ValidateProposedChangeParams, parts: http::request::Parts) -> Result<Json<ValidateProposedChangeOutput>, McpError> {
@@ -538,6 +645,23 @@ impl AgentGateway {
         .await
     }
 
+    /// The risk-policy sandbox profile recorded with the Agent Run behind a validation.
+    pub(crate) async fn agent_run_sandbox_profile(&self, agent_run_id: Option<Uuid>) -> Result<String, McpError> {
+        if let Some(agent_run_id) = agent_run_id {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT decision->>'sandbox_profile' FROM agent_run_policy_decision WHERE agent_run_id = $1",
+            )
+            .bind(agent_run_id)
+            .fetch_optional(&self.db_pool)
+            .await
+            .map_err(|e| McpError::internal_error(format!("failed to load Agent Run sandbox profile: {e}"), None))?
+            .flatten()
+            .ok_or_else(|| McpError::internal_error("Agent Run has no persisted sandbox profile", None))
+        } else {
+            Ok("isolated".to_string())
+        }
+    }
+
     /// Everything a validation needs before any Job exists: the image and service admission, the commands, the manifest and the
     /// durable reservation (REQ-VAL-001). Shared by the synchronous tools, which then run the Job inline, and by the asynchronous
     /// start, which leaves a `queued` execution for the dispatcher.
@@ -560,19 +684,7 @@ impl AgentGateway {
         if !image_is_allowed(image, &self.image_allowlist) {
             return Err(McpError::invalid_request(format!("image {image:?} is not on the configured validation image allowlist"), None));
         }
-        let sandbox_profile = if let Some(agent_run_id) = meta.agent_run_id {
-            sqlx::query_scalar::<_, Option<String>>(
-                "SELECT decision->>'sandbox_profile' FROM agent_run_policy_decision WHERE agent_run_id = $1",
-            )
-            .bind(agent_run_id)
-            .fetch_optional(&self.db_pool)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to load Agent Run sandbox profile: {e}"), None))?
-            .flatten()
-            .ok_or_else(|| McpError::internal_error("Agent Run has no persisted sandbox profile", None))?
-        } else {
-            "isolated".to_string()
-        };
+        let sandbox_profile = self.agent_run_sandbox_profile(meta.agent_run_id).await?;
         // NF-1: refuse a second concurrent validation for this same principal before doing any real work (minting a credential).
         // Held by the caller for the rest of its call via RAII; the asynchronous start holds none, its limit is the durable quota.
         let validation_slot = if hold_slot {

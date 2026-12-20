@@ -84,6 +84,13 @@ pub struct ValidateProposedChangeOutput {
     /// Repository task selected by the required scenario declaration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// EE-1 correction task 1.1 (REQ-UVE-006): set only when the acceptance
+    /// reused the general suite's trusted results — the test identities it
+    /// covered and the executions it cites; no Job ran.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub reused_identities: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub source_execution_ids: Vec<uuid::Uuid>,
 }
 
 /// NF-23: one file operation inside a `propose_file_change` call.
