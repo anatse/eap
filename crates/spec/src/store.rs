@@ -4041,8 +4041,8 @@ impl SpecStore {
                 }
             };
             sqlx::query(
-                "INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at, target_ref, binding_generation_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6) \
+                "INSERT INTO spec_change_snapshot (spec_change_id, repo_id, base_sha, taken_at, target_ref, binding_generation_id, sources_pinned) \
+                 VALUES ($1, $2, $3, $4, $5, $6, TRUE) \
                  ON CONFLICT (spec_change_id, repo_id) DO NOTHING",
             )
             .bind(spec_change_id)
@@ -4063,6 +4063,12 @@ impl SpecStore {
                 .map_err(|e| Error::Other(format!("failed to verify immutable snapshot for repository {}: {e}", input.repo_id)))?;
             if stored != (input.base_sha.clone(), Some(input.target_ref.clone()), Some(generation_id)) {
                 return Err(Error::InvalidInput(format!("snapshot for repository {} is immutable and belongs to a different target", input.repo_id)));
+            }
+            let sources_pinned: bool = sqlx::query_scalar("SELECT sources_pinned FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2")
+                .bind(spec_change_id).bind(input.repo_id.as_uuid()).fetch_one(&mut *tx).await
+                .map_err(|e| Error::Other(format!("failed to verify source snapshot state for repository {}: {e}", input.repo_id)))?;
+            if !sources_pinned {
+                return Err(Error::InvalidInput(format!("snapshot for repository {} predates pinned source provenance", input.repo_id)));
             }
             for source in &input.sources {
                 if source.source_ref.trim().is_empty() || source.sha.trim().is_empty() {

@@ -1,6 +1,7 @@
 --liquibase formatted sql
 -- SDC 4.1: pin architecture/deployment inputs with the participant snapshot.
 --changeset ai-author:0277-sdc-snapshot-sources splitStatements:true
+ALTER TABLE spec_change_snapshot ADD COLUMN sources_pinned BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE TABLE spec_change_snapshot_source (
     spec_change_id UUID NOT NULL,
     declaring_repo_id UUID NOT NULL,
