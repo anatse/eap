@@ -55,7 +55,7 @@ pub async fn for_merge_request(
     target_ref: &str,
     context: &str,
 ) -> Result<GateProjectionLookup> {
-    type ProjectionRow = (Uuid, Uuid, Uuid, Option<String>, Option<String>, Option<serde_json::Value>, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>);
+    type ProjectionRow = (Uuid, Option<Uuid>, Option<Uuid>, Option<String>, Option<String>, Option<serde_json::Value>, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>);
     let rows: Vec<ProjectionRow> = sqlx::query_as(
         "SELECT DISTINCT rc.id, sc.line_id, snapshot.binding_generation_id, \
                 projection.status, projection.conclusion, projection.details, projection.created_at, projection.updated_at \
