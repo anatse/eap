@@ -1668,16 +1668,16 @@ fn acceptance_required_checks(
             }
         }
     }
-    if checks.is_empty() {
-        if let Some(declared) = evidence.command.as_deref().filter(|command| verification_results::is_cargo_test_command(command)) {
-            let execution_config = serde_json::json!({ "command": declared.split_whitespace().collect::<Vec<_>>() });
-            for identity in verification_results::declared_test_filters(declared) {
-                checks.push(metadata::verification_planner::RequiredCheck {
-                    identity,
-                    execution_config: execution_config.clone(),
-                    declared_command: Some(declared.to_owned()),
-                });
-            }
+    if checks.is_empty()
+        && let Some(declared) = evidence.command.as_deref().filter(|command| verification_results::is_cargo_test_command(command))
+    {
+        let execution_config = serde_json::json!({ "command": declared.split_whitespace().collect::<Vec<_>>() });
+        for identity in verification_results::declared_test_filters(declared) {
+            checks.push(metadata::verification_planner::RequiredCheck {
+                identity,
+                execution_config: execution_config.clone(),
+                declared_command: Some(declared.to_owned()),
+            });
         }
     }
     checks
