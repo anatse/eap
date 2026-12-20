@@ -1337,7 +1337,7 @@ pub async fn run_and_publish(
     repo_id: RepoId,
     sha: &Oid,
     branch: &str,
-) -> Result<CheckRun> {
+) -> Result<Option<CheckRun>> {
     // EE-1 task 1.3 (REQ-UVE-009): the ingested structured results travel
     // with each trusted execution, so the gate can refuse evidence whose
     // execution never actually ran the expected tests.
@@ -1699,28 +1699,17 @@ pub async fn run_and_publish(
     } else {
         CheckConclusion::Success
     };
-    let check = deps.check_runs
-        .upsert_check_run(
-            repo_id,
-            sha,
-            TRACEABILITY_CHECK_CONTEXT,
-            CheckStatus::Completed,
-            Some(conclusion),
-            details,
-            None,
-            &[],
-        )
-        .await?;
-
     // New SDC snapshots get an immutable, per-change result alongside the
     // legacy Check Run. The shared Check Run key cannot distinguish lines
     // whose commits happen to have the same SHA.
     let projection_rules = deps.branch_protection.list_effective_rules(repo_id).await?;
+    let mut has_release_projection = false;
     for change in &changes {
-        let target: Option<(Option<Uuid>, Option<String>, Option<Uuid>)> = sqlx::query_as(
-            "SELECT sc.line_id, snapshot.target_ref, snapshot.binding_generation_id \
+        let target: Option<(Option<Uuid>, Option<String>, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT sc.line_id, line.line_key, snapshot.target_ref, snapshot.binding_generation_id \
              FROM repository_change rc \
              JOIN spec_change sc ON sc.id = rc.spec_change_id \
+             LEFT JOIN system_line line ON line.id = sc.line_id \
              LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = sc.id AND snapshot.repo_id = rc.repo_id \
              WHERE rc.id = $1 AND rc.repo_id = $2",
         )
@@ -1729,9 +1718,10 @@ pub async fn run_and_publish(
         .fetch_optional(&deps.db_pool)
         .await
         .map_err(|error| common::Error::Other(format!("failed to resolve line-aware traceability target: {error}")))?;
-        let Some((Some(line_id), Some(target_ref), Some(binding_generation_id))) = target else {
+        let Some((Some(line_id), Some(line_key), Some(target_ref), Some(binding_generation_id))) = target else {
             continue;
         };
+        has_release_projection |= !matches!(line_key.as_str(), "main" | "legacy");
         let context_required = metadata::matching_rule(&projection_rules, &target_ref)
             .is_some_and(|rule| rule.required_check_contexts.iter().any(|context| context == TRACEABILITY_CHECK_CONTEXT));
         let incomplete = scenario_evidence_blocks_merge_gate(&change.scenario_evidence);
@@ -1767,7 +1757,22 @@ pub async fn run_and_publish(
             projection_details,
         ).await?;
     }
-    Ok(check)
+    if has_release_projection {
+        return Ok(None);
+    }
+    let check = deps.check_runs
+        .upsert_check_run(
+            repo_id,
+            sha,
+            TRACEABILITY_CHECK_CONTEXT,
+            CheckStatus::Completed,
+            Some(conclusion),
+            details,
+            None,
+            &[],
+        )
+        .await?;
+    Ok(Some(check))
 }
 
 #[cfg(test)]
