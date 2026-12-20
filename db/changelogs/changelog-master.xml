@@ -306,5 +306,6 @@
     <include file="0273-pslc-intake.sql" relativeToChangelogFile="true"/>
     <include file="0274-sdc-proposal-import-work.sql" relativeToChangelogFile="true"/>
     <include file="0275-sdc-run-execution-plan.sql" relativeToChangelogFile="true"/>
+    <include file="0276-sdc-line-check-projection.sql" relativeToChangelogFile="true"/>
     <include file="0276-ai-review-fix-attempt-generation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

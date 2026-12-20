@@ -1125,10 +1125,26 @@ pub(crate) async fn evaluate_merge_gate_for(
     let required_check_contexts = matched_rule
         .map(|rule| rule.required_check_contexts.as_slice())
         .unwrap_or(&[]);
-    let checks = state
+    let mut checks = state
         .check_runs
         .list_check_runs(mr.source_repo_id, &source_tip_for_gate)
         .await?;
+    if required_check_contexts.iter().any(|context| context == crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT) {
+        let projection = crate::line_check_projection::for_merge_request(
+            &state.db_pool,
+            mr.id,
+            mr.source_repo_id,
+            &source_tip_for_gate,
+            &target_ref_name_for_gate,
+            crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT,
+        ).await?;
+        if projection.applicable {
+            checks.retain(|check| check.context != crate::spec_traceability::TRACEABILITY_CHECK_CONTEXT);
+            if let Some(check) = projection.check {
+                checks.push(check);
+            }
+        }
+    }
     let ai_required = required_check_contexts
         .iter()
         .any(|context| context == ai_review_check::REQUIRED_CONTEXT);
