@@ -2,7 +2,7 @@
 
 -- SDC 4.1: retain acceptance/conformance results for the exact change and
 -- target binding. The legacy Check Run key intentionally remains unchanged.
---changeset ai-author:0276-sdc-line-check-projection splitStatements:false
+--changeset ai-author:0276-sdc-line-check-projection splitStatements:true
 CREATE TABLE repository_change_check_projection (
     repository_change_id UUID NOT NULL REFERENCES repository_change(id) ON DELETE CASCADE,
     repo_id UUID NOT NULL REFERENCES repository(id) ON DELETE CASCADE,
