@@ -4075,7 +4075,7 @@ impl SpecStore {
                 return Err(Error::InvalidInput(format!("snapshot for repository {} predates pinned source provenance", input.repo_id)));
             }
             for source in &input.sources {
-                if source.environment_name.trim().is_empty() || source.layer_index < 0 || source.path.trim().is_empty() || source.source_ref.trim().is_empty() || source.sha.trim().is_empty() {
+                if source.environment_name.trim().is_empty() || source.layer_index < 0 || source.path.trim().is_empty() || source.source_ref.trim().is_empty() || common::Oid::new(source.sha.clone()).is_err() {
                     return Err(Error::InvalidInput("snapshot source ref and sha must be non-empty".into()));
                 }
                 sqlx::query("INSERT INTO spec_change_snapshot_source (spec_change_id, declaring_repo_id, environment_name, layer_index, path, source_repo_id, source_ref, source_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING")
