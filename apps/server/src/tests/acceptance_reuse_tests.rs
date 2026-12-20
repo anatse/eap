@@ -181,7 +181,7 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
     for (identity, status) in &case.results {
         sqlx::query(
             "INSERT INTO verification_result (execution_id, identity, attempt, package, target, status, manifest_sha256) \
-             VALUES ($1, $2, 1, 'acc', 'lib', $3, $4)",
+             VALUES ($1, $2, 1, 'acc', 'lib', $3, $4) ON CONFLICT (execution_id, identity, attempt) DO NOTHING",
         )
         .bind(suite_execution_id)
         .bind(identity)
@@ -665,4 +665,246 @@ async fn expired_foreign_lease_blocks_redispatch_until_reconciliation() {
     )
     .bind(&foreign_workload).fetch_one(&f.pool).await.unwrap();
     assert_eq!(state, "reserved", "the expired reservation must stay withheld until reconciliation");
+}
+
+/// EE-1 correction task 1.4 (REQ-UVE-009): a suite result that is not a pass
+/// for the declared identity — ignored, failed, incomplete, zero-test,
+/// conflicting, on another SHA, behind an incompatible configuration or a
+/// tampered manifest — never stands in as positive acceptance evidence: the
+/// request falls back to the physical path (design D-4).
+async fn reuse_fixture_with_suite_manifest(filter: &str, mut manifest_overrides: serde_json::Value, results: Vec<(&str, &str)>) -> ReuseFixture {
+    // Reservation rows are keyed by (identity, config) without the repo, so
+    // every case needs its own declared identity.
+    let spec_text = format!("## ADDED Requirements\n\n### Requirement: Один тест закрывает сценарий\n<!-- id: REQ-ACC-006 -->\n\nТолько пройденный результат объявленной проверки даёт положительное evidence.\n\n#### Scenario: Только пройденный тест\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-one; command=cargo test --locked -p acc --lib {filter} -->\n- **WHEN** suite не выполнил объявленный тест успешно\n- **THEN** acceptance не создаёт положительное evidence\n");
+    let tasks_yaml = format!("tasks:\n  - id: acc-one\n    type: test\n    contexts: [ci/acc-one]\n    command: [\"cargo\", \"test\", \"--locked\", \"-p\", \"acc\", \"--lib\", \"{filter}\"]\n");
+    let mut f = acceptance_reuse_fixture(ReuseCase {
+        spec_text: &spec_text,
+        tasks_yaml: &tasks_yaml,
+        suite_commands: serde_json::json!([{"id": "acc-one", "command": ["cargo", "test", "--locked", "-p", "acc", "--lib", filter]}]),
+        results,
+        requirement_id: "REQ-ACC-006",
+        verification_context: "ci/acc-one",
+        gate: None,
+    }).await;
+    // Patch the suite execution's ingested manifest with the overrides.
+    if manifest_overrides.is_object() {
+        let mut manifest: serde_json::Value = sqlx::query_scalar("SELECT manifest FROM verification_manifest WHERE execution_id = $1")
+            .bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+        if let Some(over) = manifest_overrides.as_object_mut() {
+            if let Some(results_override) = over.remove("results") {
+                manifest["results"] = results_override;
+            }
+            for (key, value) in over {
+                manifest[key.as_str()] = value.clone();
+            }
+        }
+        let manifest_sha256 = verification_results::manifest_digest(&manifest);
+        sqlx::query("UPDATE verification_manifest SET manifest = $1, manifest_sha256 = $2 WHERE execution_id = $3")
+            .bind(&manifest).bind(&manifest_sha256).bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+        // The verification_result rows are the durable attempt record; keep
+        // them in sync with the overridden statuses (same trusted store).
+        sqlx::query("DELETE FROM verification_result WHERE execution_id = $1").bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+        if let Some(rows) = manifest["results"].as_array() {
+            for row in rows {
+                sqlx::query("INSERT INTO verification_result (execution_id, identity, attempt, package, target, status, manifest_sha256) VALUES ($1, $2, $3, 'acc', 'lib', $4, $5) ON CONFLICT (execution_id, identity, attempt) DO NOTHING")
+                    .bind(f.suite_execution_id)
+                    .bind(row["identity"].as_str().unwrap_or(""))
+                    .bind(row["attempt"].as_i64().unwrap_or(1))
+                    .bind(row["status"].as_str().unwrap_or("passed"))
+                    .bind(&manifest_sha256)
+                    .execute(&f.pool).await.unwrap();
+            }
+        }
+        let _ = &mut f;
+    }
+    f
+}
+
+/// Fail-closed matrix (REQ-UVE-009/010): each scenario must NOT reuse — the
+/// request takes the physical path and the answer carries no reuse-backed
+/// positive evidence.
+#[tokio::test]
+async fn non_passed_suite_results_never_back_acceptance_evidence() {
+    struct Case {
+        name: &'static str,
+        filter: &'static str,
+        overrides: serde_json::Value,
+        completeness: Option<bool>,
+        results: Vec<(&'static str, &'static str)>,
+    }
+    let cases = vec![
+        // An ignored exact result may not be covered by a passing substring sibling.
+        Case {
+            name: "ignored exact identity",
+            filter: "acc::tests::one_ignored",
+            completeness: None,
+            overrides: serde_json::json!({
+                "results": [
+                    {"identity": "acc::tests::one_ignored", "status": "ignored", "attempt": 1, "package": "acc", "target": "lib", "duration_ms": 1},
+                    {"identity": "acc::tests::one_ignored_extra", "status": "passed", "attempt": 1, "package": "acc", "target": "lib", "duration_ms": 1}
+                ],
+                "expected_identities": ["acc::tests::one_ignored", "acc::tests::one_ignored_extra"],
+                "counts": {"passed": 1, "failed": 0, "ignored": 1, "executed": 1}
+            }),
+            results: vec![("acc::tests::one_ignored", "ignored"), ("acc::tests::one_ignored_extra", "passed")],
+        },
+        Case {
+            name: "failed identity",
+            filter: "acc::tests::one_failed",
+            completeness: None,
+            overrides: serde_json::json!({
+                "counts": {"passed": 0, "failed": 1, "ignored": 0, "executed": 1}
+            }),
+            results: vec![("acc::tests::one_failed", "failed")],
+        },
+        Case {
+            name: "incomplete manifest",
+            filter: "acc::tests::one_incomplete",
+            overrides: serde_json::Value::Null,
+            completeness: Some(false),
+            results: vec![("acc::tests::one_incomplete", "passed")],
+        },
+        Case {
+            name: "zero-test manifest",
+            filter: "acc::tests::one_zero",
+            completeness: None,
+            overrides: serde_json::json!({
+                "results": [],
+                "expected_identities": [],
+                "counts": {"passed": 0, "failed": 0, "ignored": 0, "executed": 0},
+                "zero_executed": true
+            }),
+            results: vec![],
+        },
+        Case {
+            name: "conflicting attempts",
+            filter: "acc::tests::one_conflict",
+            completeness: None,
+            overrides: serde_json::json!({
+                "results": [
+                    {"identity": "acc::tests::one_conflict", "status": "passed", "attempt": 1, "package": "acc", "target": "lib", "duration_ms": 1},
+                    {"identity": "acc::tests::one_conflict", "status": "failed", "attempt": 1, "package": "acc", "target": "lib", "duration_ms": 1}
+                ],
+                "counts": {"passed": 1, "failed": 1, "ignored": 0, "executed": 2}
+            }),
+            results: vec![("acc::tests::one_conflict", "passed"), ("acc::tests::one_conflict", "failed")],
+        },
+    ];
+    for case in &cases {
+        let f = reuse_fixture_with_suite_manifest(case.filter, case.overrides.clone(), case.results.clone()).await;
+        if let Some(completeness) = case.completeness {
+            sqlx::query("UPDATE verification_manifest SET completeness = $1 WHERE execution_id = $2")
+                .bind(completeness).bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+        }
+        let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
+        let structured = &out["result"]["structuredContent"];
+        let reused = structured["reused_identities"].as_array().map(|a| !a.is_empty()).unwrap_or(false)
+            || structured["source_execution_ids"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+        assert!(
+            !reused,
+            "case {:?}: a non-passed suite result must not back positive acceptance evidence: {out}",
+            case.name
+        );
+        let dispatched = f.jobs.lock().unwrap();
+        let dispatched_len = dispatched.len();
+        drop(dispatched);
+        assert_eq!(dispatched_len, 1, "case {:?}: without trusted reuse the physical path must run: {out}", case.name);
+    }
+}
+
+/// REQ-UVE-010 / design D-4: an execution record of another SHA, or one whose
+/// declared configuration is incompatible with the scenario's, never stands
+/// in; and the authoritative Merge Gate shares the same verdict (a fabricated
+/// `reused` Check Run citing such an execution stays blocked).
+#[tokio::test]
+async fn foreign_sha_and_incompatible_configuration_never_reuse() {
+    // Another SHA: rewrite the suite execution record to a different commit.
+    let f = reuse_fixture_with_suite_manifest("acc::tests::one_foreign", serde_json::Value::Null, vec![("acc::tests::one_foreign", "passed")]).await;
+    let other_sha = "a".repeat(40);
+    sqlx::query("UPDATE verification_manifest SET candidate_sha = $1 WHERE execution_id = $2")
+        .bind(&other_sha).bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE verification_manifest SET manifest = jsonb_set(manifest, '{candidate_sha}', to_jsonb($1::text)) WHERE execution_id = $2")
+        .bind(&other_sha).bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+    let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
+    let structured = &out["result"]["structuredContent"];
+    assert!(
+        structured["source_execution_ids"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+        "another SHA's execution must not be reused: {out}"
+    );
+
+    // Incompatible configuration: the same identity, but the record's declared
+    // command carries an extra target — not the scenario's declared invocation.
+    let f = reuse_fixture_with_suite_manifest("acc::tests::one_incompat", serde_json::Value::Null, vec![("acc::tests::one_incompat", "passed")]).await;
+    sqlx::query("UPDATE validation_execution SET manifest = jsonb_set(manifest, '{commands}', $1::jsonb) WHERE id = $2")
+        .bind(serde_json::json!([{"id": "acc-one", "command": ["cargo", "test", "--locked", "-p", "acc", "--lib", "--nocapture", "acc::tests::one_incompat"]}]))
+        .bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+    let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request).await;
+    let structured = &out["result"]["structuredContent"];
+    assert!(
+        structured["source_execution_ids"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+        "an incompatible configuration must not be reused: {out}"
+    );
+}
+
+/// REQ-UVE-009 (single logic, design D-5): the authoritative Merge Gate and
+/// the acceptance reuse decision share one predicate — when a suite manifest
+/// stops supporting the reuse predicate, a previously accepted reused Check
+/// Run turns into a gate blocker on the very same stored facts.
+#[tokio::test]
+async fn merge_gate_shares_the_reuse_verdict_with_acceptance() {
+    let f = reuse_fixture_with_suite_manifest("acc::tests::one_gate", serde_json::Value::Null, vec![("acc::tests::one_gate", "passed")]).await;
+    let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
+    assert!(
+        out["result"]["structuredContent"]["succeeded"].as_bool().unwrap_or(false),
+        "a genuinely passed suite result must back the acceptance: {out}"
+    );
+    let blockers = spec_traceability::required_scenario_blockers(
+        &f.pool, f.state.git_backend.as_ref(), f.state.check_runs.as_ref(), f.mr_id, f.repo_id, &f.candidate, "main",
+    ).await.unwrap();
+    assert!(blockers.is_empty(), "the gate must accept honest reused evidence: {blockers:?}");
+
+    // The stored facts change: the manifest no longer supports test-based
+    // evidence (incomplete collection). No historical record is rewritten —
+    // but the gate's verdict must flip on the same predicate acceptance used.
+    sqlx::query("UPDATE verification_manifest SET completeness = false WHERE execution_id = $1")
+        .bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+    let blockers = spec_traceability::required_scenario_blockers(
+        &f.pool, f.state.git_backend.as_ref(), f.state.check_runs.as_ref(), f.mr_id, f.repo_id, &f.candidate, "main",
+    ).await.unwrap();
+    assert!(
+        !blockers.is_empty(),
+        "the gate must refuse reuse-backed evidence once the shared predicate refuses it: {blockers:?}"
+    );
+}
+
+/// REQ-UVE-010: historical records are never rewritten — a second store for
+/// the same execution with a different manifest is a reported conflict, and
+/// the original binding stays untouched.
+#[tokio::test]
+async fn historical_verification_records_are_never_rewritten() {
+    let f = reuse_fixture_with_suite_manifest("acc::tests::one_hist", serde_json::Value::Null, vec![("acc::tests::one_hist", "passed")]).await;
+    let (original_sha256,): (String,) = sqlx::query_as("SELECT manifest_sha256 FROM verification_manifest WHERE execution_id = $1")
+        .bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+    let (original_results,): (i64,) = sqlx::query_as("SELECT count(*) FROM verification_result WHERE execution_id = $1")
+        .bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+
+    let repository = metadata::PostgresValidationExecutionRepository::new(f.pool.clone());
+    let row = metadata::VerificationManifestRow {
+        execution_id: f.suite_execution_id,
+        candidate_sha: f.sha.clone(),
+        manifest: serde_json::json!({"results": [{"identity": "acc::tests::one_hist", "status": "failed", "attempt": 1}]}),
+        manifest_sha256: "b".repeat(64),
+        completeness: true,
+        authenticity: false,
+        provenance: true,
+        independence_residual: String::new(),
+    };
+    let outcome = repository.store_verification_manifest(&row).await.unwrap();
+    assert_eq!(outcome, metadata::VerificationStoreOutcome::Conflict, "a different manifest for a stored execution is a conflict");
+    let (sha256,): (String,) = sqlx::query_as("SELECT manifest_sha256 FROM verification_manifest WHERE execution_id = $1")
+        .bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(sha256, original_sha256, "the stored manifest binding must stay untouched");
+    let (results,): (i64,) = sqlx::query_as("SELECT count(*) FROM verification_result WHERE execution_id = $1")
+        .bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(results, original_results, "collected results are never overwritten");
 }
