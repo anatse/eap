@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-LIQUIBASE_URL=${LIQUIBASE_URL:-jdbc:postgresql://127.0.0.1:5432/platform}
-LIQUIBASE_USERNAME=${LIQUIBASE_USERNAME:-platform}
-LIQUIBASE_PASSWORD=${LIQUIBASE_PASSWORD:-platform}
+LIQUIBASE_URL=${LIQUIBASE_URL:-jdbc:postgresql://127.0.0.1:5432/postgres}
+LIQUIBASE_USERNAME=${LIQUIBASE_USERNAME:-validation}
+LIQUIBASE_PASSWORD=${LIQUIBASE_PASSWORD:-}
 CHANGELOG=db/changelogs/changelog-master.xml
 
 liquibase --changelog-file="$CHANGELOG" --url="$LIQUIBASE_URL" \
