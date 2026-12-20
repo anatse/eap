@@ -654,7 +654,7 @@ impl AgentGateway {
                     let source_repo_id = match &source.repo {
                         Some(path) => {
                             let path = common::RepoPath::new(path).map_err(|error| McpError::invalid_request(format!("invalid architecture source repository path: {error}"), None))?;
-                            self.metadata.resolve_path(path, Some(source_org_id)).await
+                            self.metadata.resolve_path(path, source_org_id).await
                                 .map_err(|error| McpError::invalid_request(format!("failed to resolve architecture source repository: {error}"), None))?
                         }
                         None => declaring_repo_id,
@@ -688,7 +688,7 @@ impl AgentGateway {
                     sources.push(spec::ChangeSnapshotSourceInput { environment_name: environment.name.clone(), layer_index: layer_index as i32, path: source.path.clone(), repo_id: source_repo_id, source_ref, sha: source_sha.to_string() });
                     }
                 }
-                sources.sort_by(|a, b| (&a.environment_name, a.layer_index, &a.path, a.repo_id, &a.source_ref, &a.sha).cmp(&(&b.environment_name, b.layer_index, &b.path, b.repo_id, b.source_ref, &b.sha)));
+                sources.sort_by(|a, b| (&a.environment_name, a.layer_index, &a.path, a.repo_id.to_string(), &a.source_ref, &a.sha).cmp(&(&b.environment_name, b.layer_index, &b.path, b.repo_id.to_string(), &b.source_ref, &b.sha)));
                 Ok(sources)
     }
 
