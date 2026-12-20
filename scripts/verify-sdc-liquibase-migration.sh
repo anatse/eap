@@ -11,6 +11,7 @@ liquibase --changelog-file="$CHANGELOG" --url="$LIQUIBASE_URL" \
 
 result=$(liquibase --changelog-file="$CHANGELOG" --url="$LIQUIBASE_URL" \
   --username="$LIQUIBASE_USERNAME" --password="$LIQUIBASE_PASSWORD" \
-  execute-sql --sql="SELECT to_regclass('public.repository_change_check_projection'), to_regclass('public.spec_change_snapshot_source')")
+  execute-sql --sql="SELECT to_regclass('public.repository_change_check_projection'), to_regclass('public.spec_change_snapshot_source'), EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'spec_change_snapshot' AND column_name = 'sources_pinned')")
 printf '%s\n' "$result" | grep -q repository_change_check_projection
 printf '%s\n' "$result" | grep -q spec_change_snapshot_source
+printf '%s\n' "$result" | grep -q true
