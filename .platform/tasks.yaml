@@ -78,7 +78,6 @@ tasks:
   - id: sdc-liquibase-migration
     type: test
     contexts: [ci/sdc-liquibase-migration]
-    image: localhost:5000/agents/e2e-validation:2026-12-17-gnu
     services: [postgres-vector]
     command: ["sh", "scripts/verify-sdc-liquibase-migration.sh"]
   - id: validation-service-profiles
