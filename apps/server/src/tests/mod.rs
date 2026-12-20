@@ -23,6 +23,7 @@ mod cors_tests;
 mod agent_runs_tests;
 mod agent_task_lifecycle;
 mod agent_tasks_tests;
+mod acceptance_reuse_tests;
 mod checks_review_tests;
 mod code_intelligence_tests;
 mod conversations_tests;
