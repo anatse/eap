@@ -7,6 +7,9 @@ struct ReuseCase<'a> {
     results: Vec<(&'a str, &'a str)>,
     requirement_id: &'a str,
     verification_context: &'a str,
+    /// Task 1.3: when set, every dispatched Job waits until the gate opens —
+    /// lets a test pin the interleaving of concurrent acceptance requests.
+    gate: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 struct ReuseFixture {
@@ -32,19 +35,55 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
     let addr = listener.local_addr().unwrap();
     let mut state = authz_test_state(repo_root.path(), format!("http://127.0.0.1:{}", addr.port())).await;
 
-    // The validation Job, without a cluster: record every dispatch so the
-    // assertion can see whether the acceptance request reserved a physical
-    // execution at all.
+    // The validation Job, without a cluster: record every dispatch and emit a
+    // log the platform ingestion honestly trusts (enumeration markers bound to
+    // the declared invocations + matching per-test outcomes), so a physical
+    // execution lands the same trusted facts a real runner would produce.
     let jobs: Arc<std::sync::Mutex<Vec<(String, Vec<Vec<String>>)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = jobs.clone();
+    let gate = case.gate.clone();
     state.validation_job_runner = Some(Arc::new(move |sha: String, _image: String, commands: Vec<agentgw::ValidationCommand>| {
-        let commands: Vec<Vec<String>> = commands.into_iter().map(|command| command.command).collect();
-        seen.lock().unwrap().push((sha, commands.clone()));
+        // Task ids for the enumeration markers, in dispatch order.
+        let tasks: Vec<(String, Vec<String>)> = commands
+            .iter()
+            .map(|command| (command.id.clone(), command.command.clone()))
+            .collect();
+        let argvs: Vec<Vec<String>> = tasks.iter().map(|(_, argv)| argv.clone()).collect();
+        seen.lock().unwrap().push((sha.clone(), argvs));
+        let mut logs = String::new();
+        let mut passed = 0u64;
+        for (id, argv) in &tasks {
+            logs += &format!("TASK_RESULT id={id} status=started\n");
+            for (seq, invocation) in verification_results::enumeration_invocations(argv).into_iter().enumerate() {
+                let filters = verification_results::declared_test_filters(&invocation);
+                logs += &format!("VERIFICATION_LIST_BEGIN task={id} seq={seq}\n");
+                for identity in &filters {
+                    logs += &format!("{identity}: test\n");
+                }
+                logs += &format!("VERIFICATION_LIST_END task={id} seq={seq}\n");
+                for identity in &filters {
+                    logs += &format!("test {identity} ... ok\n");
+                    passed += 1;
+                }
+            }
+            logs += &format!("test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n");
+            logs += &format!("TASK_RESULT id={id} status=success exit_code=0 ts=1\n");
+        }
+        let gate = gate.clone();
         Box::pin(async move {
+            if let Some(mut gate) = gate {
+                // Hold the execution `running` until the test opens the gate,
+                // so concurrent requests meet a live durable owner.
+                while !*gate.borrow_and_update() {
+                    if gate.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
             Ok(agentgw::ValidateProposedChangeOutput {
                 succeeded: true,
                 outcome: "completed".into(),
-                logs: "running 1 test\ntest acc::tests::the_one ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n".into(),
+                logs,
                 sandbox_profile: "isolated".into(),
                 implementation_sha: None,
                 check_context: None,
@@ -275,6 +314,7 @@ async fn run_required_acceptance_with_full_suite_coverage_creates_no_job() {
         results: vec![("acc::tests::the_one", "passed")],
         requirement_id: "REQ-ACC-001",
         verification_context: "ci/acc-one",
+        gate: None,
     }).await;
 
     let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
@@ -346,6 +386,7 @@ async fn run_required_acceptance_with_partial_suite_coverage_runs_only_missing_t
         results: vec![("acc::tests::first", "passed")],
         requirement_id: "REQ-ACC-002",
         verification_context: "ci/acc-two",
+        gate: None,
     }).await;
 
     let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request).await;
@@ -357,4 +398,271 @@ async fn run_required_acceptance_with_partial_suite_coverage_runs_only_missing_t
     let rendered = commands[0].join(" ");
     assert!(rendered.contains(reported), "the missing test must be executed: {rendered}");
     assert!(!rendered.contains("acc::tests::first"), "the test already passed by the suite must not be rerun: {rendered}");
+}
+
+/// A second agent (own subject and run) on the fixture's repository, so a
+/// test can drive genuinely concurrent acceptance requests from two
+/// principals — the shape the 4.1 measurement actually saw.
+async fn extra_agent(f: &ReuseFixture, name: &str) -> (String, String, serde_json::Value) {
+    let subject = Uuid::new_v4().to_string();
+    let run_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO agent_run (id, repo_id, subject, token_kind, harness, status) VALUES ($1, $2, $3, 'agent', 'opencode', 'created')")
+        .bind(run_id).bind(f.repo_id.as_uuid()).bind(&subject).execute(&f.pool).await.unwrap();
+    let facts = serde_json::json!({
+        "repository_count": 1, "file_count": 0, "sensitive_path_count": 0, "changes_security": false,
+        "changes_infrastructure": false, "changes_public_api": false, "changes_shared_dependency": false,
+        "protected_branch": false, "required_check_count": 0, "contains_deletion": false,
+        "contains_binary": false, "changes_permission_mode": false
+    });
+    let decision = serde_json::json!({
+        "policy_version": "test", "risk_class": "MEDIUM", "allow": true, "human_gate_required": false,
+        "reasons": [], "allowed_tools": [], "allowed_path_globs": [], "sandbox_profile": "isolated",
+        "budget_profile": "default", "required_checks": []
+    });
+    sqlx::query("INSERT INTO agent_run_policy_decision (id, agent_run_id, policy_version, risk_class, facts, decision) VALUES ($1, $2, 3, 'MEDIUM', $3, $4)")
+        .bind(Uuid::new_v4()).bind(run_id).bind(&facts).bind(&decision).execute(&f.pool).await.unwrap();
+    let agent = format!("Bearer {}", auth::pat::create_agent_scoped(
+        &f.pool, &subject, name, None,
+        auth::pat::AgentScope { repo_ids: Some(vec![f.repo_id]), path_globs: None, tool_allowlist: None, agent_run_id: Some(run_id), mcp_connections: None },
+    ).await.unwrap().token);
+    let mut request = f.request.clone();
+    request["agent_run_id"] = serde_json::json!(run_id);
+    // A separate MCP session: two concurrent tools/calls sharing one session
+    // would reuse the same JSON-RPC id and their responses would collide.
+    let session = mcp_initialize(&f.app).await;
+    (agent, session, request)
+}
+
+async fn wait_for_dispatch(jobs: &std::sync::Mutex<Vec<(String, Vec<Vec<String>>)>>, expected: usize) {
+    for _ in 0..200 {
+        {
+            let dispatched = jobs.lock().unwrap();
+            if dispatched.len() >= expected {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("expected {expected} dispatched Job(s), got none in time");
+}
+
+fn scenario_keys(spec_text: &str, requirement_id: &str) -> Vec<String> {
+    let capability = spec::parse("acc-cap", spec_text).unwrap();
+    let requirement = capability.requirements.iter().find(|r| r.id.as_str() == requirement_id).unwrap();
+    requirement
+        .scenarios
+        .iter()
+        .map(|scenario| spec::scenario_key(requirement_id, &requirement.text, &scenario.name, &scenario.text))
+        .collect()
+}
+
+async fn check_run(f: &ReuseFixture, context: &str) -> (String, String, serde_json::Value) {
+    sqlx::query_as(
+        "SELECT status, conclusion, details_json FROM mr_status_check WHERE repo_id = $1 AND sha = $2 AND context = $3",
+    )
+    .bind(f.repo_id.as_uuid()).bind(&f.sha).bind(context).fetch_one(&f.pool).await.unwrap()
+}
+
+/// EE-1 correction task 1.3 (D-3, REQ-UVE-007): two concurrent acceptance
+/// requests with identical test obligations — different scenario keys, two
+/// principals — share ONE physical execution. The second request waits on the
+/// durable owner instead of dispatching a second Job, and both check
+/// contexts end up citing the same execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_acceptance_requests_with_identical_obligations_share_one_execution() {
+    let spec_text = "## ADDED Requirements\n\n### Requirement: Одинаковые обязательства\n<!-- id: REQ-ACC-003 -->\n\nДва сценария с одинаковыми обязательствами дают одно физическое исполнение.\n\n#### Scenario: Первый запрос\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-one; command=cargo test --locked -p acc --lib acc::tests::dup_one -->\n- **WHEN** первый запрос объявляет приёмку\n- **THEN** обязательства исполняются один раз\n\n#### Scenario: Второй запрос\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-one; command=cargo test --locked -p acc --lib acc::tests::dup_one -->\n- **WHEN** второй запрос объявляет ту же приёмку\n- **THEN** он переиспользует исполнение первого\n";
+    let tasks_yaml = "tasks:\n  - id: acc-one\n    type: test\n    contexts: [ci/acc-one]\n    command: [\"cargo\", \"test\", \"--locked\", \"-p\", \"acc\", \"--lib\", \"acc::tests::dup_one\"]\n";
+    let f = acceptance_reuse_fixture(ReuseCase {
+        spec_text,
+        tasks_yaml,
+        // The suite covers a different test: the obligation is not pre-covered.
+        suite_commands: serde_json::json!([{"id": "acc-other", "command": ["cargo", "test", "--locked", "-p", "acc", "--lib", "acc::tests::other"]}]),
+        results: vec![("acc::tests::other", "passed")],
+        requirement_id: "REQ-ACC-003",
+        verification_context: "ci/acc-one",
+        gate: None,
+    }).await;
+    let keys = scenario_keys(spec_text, "REQ-ACC-003");
+    assert_eq!(keys.len(), 2);
+    let (agent_b, session_b, request_b) = extra_agent(&f, "second acceptance agent").await;
+    let mut request_a = f.request.clone();
+    request_a["scenario_key"] = serde_json::json!(keys[0]);
+    let mut request_b = request_b;
+    request_b["scenario_key"] = serde_json::json!(keys[1]);
+
+    let fa = async {
+        let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", request_a).await;
+        out
+    };
+    let fb = async {
+        let out = mcp_call_tool(&f.app, &session_b, Some(&agent_b), "run_required_acceptance", request_b).await;
+        out
+    };
+    let (out_a, out_b) = tokio::join!(fa, fb);
+    for (name, out) in [("a", &out_a), ("b", &out_b)] {
+        assert!(
+            out["result"]["structuredContent"]["succeeded"].as_bool().unwrap_or(false),
+            "concurrent request {name} must succeed on the shared execution: {out}"
+        );
+    }
+
+    // Exactly one physical execution record and at most one dispatch.
+    let dispatched = f.jobs.lock().unwrap();
+    assert!(dispatched.len() <= 1, "identical obligations must not dispatch two Jobs: {dispatched:?}");
+    drop(dispatched);
+    let (executions,): (i64,) = sqlx::query_as("SELECT count(*) FROM validation_execution WHERE repo_id = $1 AND id <> $2")
+        .bind(f.repo_id.as_uuid()).bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(executions, 1, "concurrent identical acceptance requests must share one execution record");
+
+    // Both check contexts cite the same execution with a success conclusion.
+    let mut cited = Vec::new();
+    for key in &keys {
+        let context = format!("acceptance/{key}/ci/acc-one");
+        let check = check_run(&f, &context).await;
+        assert_eq!((check.0.as_str(), check.1.as_str()), ("completed", "success"), "context {context}: {}", check.2);
+        cited.push(check.2["execution_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(cited[0], cited[1], "both requests must cite the same shared execution: {cited:?}");
+}
+
+/// EE-1 correction task 1.3 (REQ-UVE-007): while the durable owner of a
+/// workload is executing (intent `queued`, live lease), a concurrent
+/// acceptance request with overlapping obligations withholds the held
+/// identities, dispatches nothing of its own, and reuses the owner's landed
+/// trusted results through durable ownership.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_acceptance_request_withholds_held_identities_and_reuses_the_owner() {
+    let spec_text = "## ADDED Requirements\n\n### Requirement: Пересекающиеся обязательства\n<!-- id: REQ-ACC-004 -->\n\nПока владелец обязательств исполняется, пересекающийся запрос не диспетчеризует их повторно.\n\n#### Scenario: Владелец проверки\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-ov; command=cargo test --locked -p acc --lib acc::tests::ov_one acc::tests::ov_two -->\n- **WHEN** первый запрос исполняет проверки\n- **THEN** они остаются за ним\n\n#### Scenario: Пересекающийся запрос\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-ov; command=cargo test --locked -p acc --lib acc::tests::ov_one acc::tests::ov_two -->\n- **WHEN** второй запрос объявляет те же проверки\n- **THEN** он переиспользует исполнение владельца\n";
+    let tasks_yaml = "tasks:\n  - id: acc-ov\n    type: test\n    contexts: [ci/acc-ov]\n    command: [\"cargo\", \"test\", \"--locked\", \"-p\", \"acc\", \"--lib\", \"acc::tests::ov_one\", \"acc::tests::ov_two\"]\n";
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let f = acceptance_reuse_fixture(ReuseCase {
+        spec_text,
+        tasks_yaml,
+        suite_commands: serde_json::json!([{"id": "acc-other", "command": ["cargo", "test", "--locked", "-p", "acc", "--lib", "acc::tests::other"]}]),
+        results: vec![("acc::tests::other", "passed")],
+        requirement_id: "REQ-ACC-004",
+        verification_context: "ci/acc-ov",
+        gate: Some(gate_rx),
+    }).await;
+    let keys = scenario_keys(spec_text, "REQ-ACC-004");
+    let (agent_b, session_b, mut request_b) = extra_agent(&f, "overlapping acceptance agent").await;
+    let mut request_a = f.request.clone();
+    request_a["scenario_key"] = serde_json::json!(keys[0]);
+    request_b["scenario_key"] = serde_json::json!(keys[1]);
+
+    // The owner starts first; the gate holds its Job `running`, so a live
+    // durable owner exists while the overlapping request plans.
+    let app = f.app.clone();
+    let session = f.session.clone();
+    let agent_a = f.agent.clone();
+    let owner = tokio::spawn(async move {
+        mcp_call_tool(&app, &session, Some(&agent_a), "run_required_acceptance", request_a).await
+    });
+    wait_for_dispatch(&f.jobs, 1).await;
+
+    // Give the overlapping request time to reach its held/waiting state while
+    // the owner is still running, then open the gate.
+    let overlapping = tokio::spawn({
+        let app = f.app.clone();
+        let session_b = session_b.clone();
+        async move { mcp_call_tool(&app, &session_b, Some(&agent_b), "run_required_acceptance", request_b).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    gate_tx.send(true).unwrap();
+    let (owned, overlapping) = (owner.await.unwrap(), overlapping.await.unwrap());
+    for (name, out) in [("owner", &owned), ("overlap", &overlapping)] {
+        assert!(
+            out["result"]["structuredContent"]["succeeded"].as_bool().unwrap_or(false),
+            "request {name} must succeed: {out}"
+        );
+    }
+
+    // Exactly one physical execution: the owner's. The overlapping request
+    // dispatched nothing and cites the owner's execution.
+    let dispatched = f.jobs.lock().unwrap();
+    assert_eq!(dispatched.len(), 1, "the held identities must not be re-dispatched: {dispatched:?}");
+    drop(dispatched);
+    let (executions,): (i64,) = sqlx::query_as("SELECT count(*) FROM validation_execution WHERE repo_id = $1 AND id <> $2")
+        .bind(f.repo_id.as_uuid()).bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(executions, 1, "one durable owner means one execution record");
+    let overlap_execution = overlapping["result"]["structuredContent"]["source_execution_ids"][0].as_str().unwrap().to_owned();
+    let (exec_id,): (Uuid,) = sqlx::query_as("SELECT id FROM validation_execution WHERE repo_id = $1 AND id <> $2")
+        .bind(f.repo_id.as_uuid()).bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(overlap_execution, exec_id.to_string(), "the overlapping request must cite the owner's execution: {overlapping}");
+    let owner_context = format!("acceptance/{}/ci/acc-ov", keys[0]);
+    let check = check_run(&f, &owner_context).await;
+    assert_eq!((check.0.as_str(), check.1.as_str()), ("completed", "success"), "owner check run: {}", check.2);
+
+    // Both identities are durable `executed` facts of the one workload.
+    let (reserved,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM verification_identity_reservation WHERE workload_hash IN (SELECT workload_hash FROM verification_workload_intent WHERE repo_id = $1 AND candidate_sha = $2) AND state <> 'executed'",
+    )
+    .bind(f.repo_id.as_uuid()).bind(&f.sha).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(reserved, 0, "every obligation must be a durable executed fact");
+}
+
+/// EE-1 correction task 1.3 (REQ-UVE-007): an expired foreign lease never
+/// allows re-dispatch by itself — without reconciliation the request fails
+/// closed and dispatches nothing.
+#[tokio::test]
+async fn expired_foreign_lease_blocks_redispatch_until_reconciliation() {
+    let spec_text = "## ADDED Requirements\n\n### Requirement: Истёкший lease\n<!-- id: REQ-ACC-005 -->\n\nИстечение чужого lease само по себе не разрешает повторную диспетчеризацию.\n\n#### Scenario: Владелец потерян\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-one; command=cargo test --locked -p acc --lib acc::tests::exp_one -->\n- **WHEN** чужой lease на обязательство истёк без reconciliation\n- **THEN** запрос не диспетчеризует исполнение\n";
+    let tasks_yaml = "tasks:\n  - id: acc-one\n    type: test\n    contexts: [ci/acc-one]\n    command: [\"cargo\", \"test\", \"--locked\", \"-p\", \"acc\", \"--lib\", \"acc::tests::exp_one\"]\n";
+    let f = acceptance_reuse_fixture(ReuseCase {
+        spec_text,
+        tasks_yaml,
+        suite_commands: serde_json::json!([{"id": "acc-other", "command": ["cargo", "test", "--locked", "-p", "acc", "--lib", "acc::tests::other"]}]),
+        results: vec![("acc::tests::other", "passed")],
+        requirement_id: "REQ-ACC-005",
+        verification_context: "ci/acc-one",
+        gate: None,
+    }).await;
+
+    // A foreign workload owns the obligation, its lease has expired, and no
+    // reconciliation happened: the outcome of the old execution is unknown.
+    let config_hash = metadata::verification_identity::execution_config_hash(
+        &serde_json::json!({"command": ["cargo", "test", "--locked", "-p", "acc", "--lib", "acc::tests::exp_one"]}),
+    );
+    // A real workload hash: the column carries a hash check constraint.
+    let foreign_workload = metadata::verification_identity::workload_identity_hash(
+        &f.sha, &["acc::tests::exp_one".to_owned()], &config_hash,
+    );
+    sqlx::query(
+        "INSERT INTO verification_workload_intent (workload_hash, repo_id, candidate_sha, test_identities, execution_config, execution_config_hash, build_identity_hash, state) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'lost')",
+    )
+    .bind(&foreign_workload).bind(f.repo_id.as_uuid()).bind(&f.sha)
+    .bind(serde_json::json!(["acc::tests::exp_one"]))
+    .bind(serde_json::json!({"command": ["cargo", "test", "--locked", "-p", "acc", "--lib", "acc::tests::exp_one"]}))
+    .bind(&config_hash)
+    .bind("0".repeat(64))
+    .execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO verification_identity_reservation (identity, config_hash, workload_hash, state, lease_expires_at) \
+         VALUES ('acc::tests::exp_one', $1, $2, 'reserved', $3)",
+    )
+    .bind(&config_hash).bind(&foreign_workload)
+    .bind(chrono::Utc::now() - chrono::Duration::seconds(3600))
+    .execute(&f.pool).await.unwrap();
+
+    let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
+    assert!(
+        out["result"]["structuredContent"]["succeeded"].as_bool().unwrap_or(false) == false && out["error"] != serde_json::Value::Null,
+        "an unreconciled expired lease must fail closed: {out}"
+    );
+
+    // Nothing was dispatched and no execution was created.
+    let dispatched = f.jobs.lock().unwrap();
+    assert!(dispatched.is_empty(), "an expired lease must not be re-dispatched: {dispatched:?}");
+    drop(dispatched);
+    let (executions,): (i64,) = sqlx::query_as("SELECT count(*) FROM validation_execution WHERE repo_id = $1 AND id <> $2")
+        .bind(f.repo_id.as_uuid()).bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(executions, 0, "an expired lease must not create an execution record");
+
+    // The reservation is still withheld: only reconciliation frees it.
+    let (state,): (String,) = sqlx::query_as(
+        "SELECT r.state FROM verification_identity_reservation r WHERE r.workload_hash = $1",
+    )
+    .bind(&foreign_workload).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(state, "reserved", "the expired reservation must stay withheld until reconciliation");
 }

@@ -212,7 +212,7 @@ impl PostgresValidationExecutionRepository {
         let mut tx = self.pool.begin().await.map_err(db_error)?;
 
         if let Some(existing) = find_by_key(&mut tx, input.repo_id, &input.subject, &input.idempotency_key).await? {
-            return finish_existing(tx, existing, &input, &manifest_sha256).await;
+            return finish_existing(tx, existing, &input, &manifest_sha256, true).await;
         }
 
         sqlx::query(
@@ -261,7 +261,7 @@ impl PostgresValidationExecutionRepository {
 
         if reserved.is_none() {
             if let Some(existing) = find_by_key(&mut tx, input.repo_id, &input.subject, &input.idempotency_key).await? {
-                return finish_existing(tx, existing, &input, &manifest_sha256).await;
+                return finish_existing(tx, existing, &input, &manifest_sha256, true).await;
             }
             return Err(Error::Conflict(format!(
                 "validation execution quota reached for principal {:?}",
@@ -273,7 +273,7 @@ impl PostgresValidationExecutionRepository {
             "INSERT INTO validation_execution \
              (id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, deadline_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             ON CONFLICT (repo_id, subject, idempotency_key) DO NOTHING \
+             ON CONFLICT DO NOTHING \
              RETURNING id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at",
         )
         .bind(input.id)
@@ -303,10 +303,15 @@ impl PostgresValidationExecutionRepository {
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-        let existing = find_by_key(&mut tx, input.repo_id, &input.subject, &input.idempotency_key)
+        // EE-1 task 1.3: the reservation may collide on the deterministic
+        // workload execution id of another principal, not on this principal's
+        // idempotency key — either way it is the same durable execution.
+        let existing = find_by_id(&mut tx, input.id)
             .await?
+            .or(find_by_key(&mut tx, input.repo_id, &input.subject, &input.idempotency_key).await?)
             .ok_or_else(|| Error::Other("idempotent validation execution disappeared during reservation".into()))?;
-        finish_existing(tx, existing, &input, &manifest_sha256).await
+        let workload_deduplicated = existing.subject != input.subject;
+        finish_existing(tx, existing, &input, &manifest_sha256, !workload_deduplicated).await
     }
 
     /// Claim one known execution under the cluster-wide validation dispatch limit.
@@ -758,6 +763,20 @@ impl PostgresValidationExecutionRepository {
     }
 }
 
+async fn find_by_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<Option<ExecutionRow>> {
+    let row = sqlx::query_as(
+        "SELECT id, repo_id, subject, agent_run_id, implementation_sha, manifest, manifest_sha256, idempotency_key, runner, status, stage, current_task_id, created_at, deadline_at          FROM validation_execution WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(row)
+}
+
 async fn find_by_key(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     repo_id: RepoId,
@@ -781,11 +800,16 @@ async fn finish_existing(
     existing: ExecutionRow,
     input: &NewValidationExecution,
     manifest_sha256: &str,
+    strict_manifest: bool,
 ) -> Result<ValidationExecutionReservation> {
     // Rows stored before the canonical hash hold the hash of the manifest in its insertion order; their stored manifest is compared by
     // its canonical form, so the same manifest redelivered in another key order is not a conflict. Stored hashes are not rewritten.
     let same_manifest = existing.manifest_sha256 == manifest_sha256 || evidence::canonical_json_sha256(&existing.manifest) == manifest_sha256;
-    if existing.implementation_sha != input.implementation_sha || !same_manifest {
+    // EE-1 task 1.3: a workload-deduplicated reservation (`strict_manifest`
+    // false) binds to the same SHA by construction — the manifests of two
+    // principals differ in their own check context, and that is not a
+    // conflict, it is the shared physical execution.
+    if existing.implementation_sha != input.implementation_sha || (strict_manifest && !same_manifest) {
         return Err(Error::Conflict("idempotency key is already bound to a different validation manifest".into()));
     }
     tx.commit().await.map_err(db_error)?;

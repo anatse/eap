@@ -117,6 +117,10 @@ impl VerificationPlanner {
             // as awaiting_reconciliation from the reservation.
             let config = group_checks[0].execution_config.clone();
             let intent_state = self.repo.get(&workload_hash).await.ok().map(|intent| intent.state);
+            // Task 1.3 (REQ-UVE-007): a queued/running intent means an active
+            // durable execution of this exact workload already exists — its
+            // identities are withheld from re-dispatch until it lands.
+            let intent_active = matches!(intent_state.as_deref(), Some("queued") | Some("running"));
             if matches!(intent_state.as_deref(), Some("lost") | Some("unknown")) {
                 // REQ-UVE-007: an unknown outcome belongs to reconciliation,
                 // not to a blind replan. The plan neither reopens the intent
@@ -173,10 +177,17 @@ impl VerificationPlanner {
 
             total_reserved += reservation.reserved.len();
 
+            let mut reserved = reservation.reserved;
+            if intent_active {
+                // The workload is already being executed durably: report its
+                // identities as held (REQ-UVE-007), never as newly runnable.
+                held_by_another.append(&mut reserved);
+            }
+
             workloads.push(WorkloadPlan {
                 workload_hash,
                 execution_config_hash: config_hash,
-                reserved: reservation.reserved,
+                reserved,
                 reused,
                 held_by_another,
                 awaiting_reconciliation: reservation.awaiting_reconciliation,
@@ -190,6 +201,23 @@ impl VerificationPlanner {
         })
     }
 
+    /// Task 1.3: fenced CAS transitions for the workloads of an acceptance
+    /// dispatch — `planned → queued` before the physical Job, and
+    /// `queued/running → succeeded|failed` after it. A stale holder or a
+    /// concurrent takeover is refused by the attempt guard, never overwritten.
+    pub async fn transition_workloads(&self, workload_hashes: &[String], from_states: &[&str], to: &str) -> usize {
+        let mut advanced = 0;
+        for workload_hash in workload_hashes {
+            let Ok(intent) = self.repo.get(workload_hash).await else {
+                continue;
+            };
+            if self.repo.transition(workload_hash, from_states, to, intent.attempt).await.unwrap_or(false) {
+                advanced += 1;
+            }
+        }
+        advanced
+    }
+
     /// EE-1 correction tasks 1.1/1.2 (REQ-UVE-004/005/006/008, design
     /// D-1/D-2): plan the coverage of `checks` — each check's execution
     /// config is `{"command": <argv>}` — and classify which identities the
@@ -197,9 +225,12 @@ impl VerificationPlanner {
     /// Full coverage (`full: Some`) closes the plan's intents as `succeeded`
     /// and marks every reserved identity `executed` (no Job); partial coverage
     /// records the covered identities durably as `executed` and reports the
-    /// missing ones so the caller runs only those. `None` means the plan holds
-    /// something back (active foreign lease / reconciliation) or is empty:
-    /// the caller keeps the physical path unchanged (design D-4).
+    /// missing ones so the caller runs only those. Identities held by an
+    /// active foreign workload or awaiting reconciliation (REQ-UVE-007) come
+    /// back in `held_identities`: the caller never re-dispatches them, it
+    /// waits for their durable owner (task 1.3) or reconciles first. `None`
+    /// means the plan is empty (nothing test-based) or internally
+    /// inconsistent: the caller keeps the physical path unchanged (D-4).
     #[allow(clippy::too_many_arguments)]
     pub async fn acceptance_coverage(
         &self,
@@ -213,13 +244,17 @@ impl VerificationPlanner {
     ) -> Result<Option<AcceptanceCoverage>, sqlx::Error> {
         let no_build_identity = build_identity_hash(repo_id, candidate_sha, "", "", &[], &Value::Null, &Value::Null);
         let plan = self.plan(repo_id, candidate_sha, &no_build_identity, checks, retry_policy).await?;
-        let withheld = plan
-            .workloads
-            .iter()
-            .any(|workload| !workload.held_by_another.is_empty() || !workload.awaiting_reconciliation.is_empty());
-        if withheld || plan.workloads.is_empty() {
+        if plan.workloads.is_empty() {
             return Ok(None);
         }
+        // Task 1.3 (REQ-UVE-007): identities held by an active foreign
+        // workload, or whose foreign lease expired without reconciliation,
+        // are reported — never silently taken over and never re-dispatched.
+        let held_identities: Vec<String> = plan
+            .workloads
+            .iter()
+            .flat_map(|workload| workload.held_by_another.iter().chain(&workload.awaiting_reconciliation).cloned())
+            .collect();
         let mut results = Vec::new();
         let mut source_execution_ids = Vec::new();
         let mut reused_identities = Vec::new();
@@ -293,11 +328,11 @@ impl VerificationPlanner {
             &results,
             crate::acceptance_projection::RetryPolicy { max_attempts: retry_policy.max_attempts },
         );
-        if evidence.state == AcceptanceState::Satisfied && missing_identities.is_empty() {
+        if evidence.state == AcceptanceState::Satisfied && missing_identities.is_empty() && held_identities.is_empty() {
             for workload in &plan.workloads {
                 self.repo.mark_executed(&workload.workload_hash, &workload.execution_config_hash, &workload.reserved).await?;
                 let intent = self.repo.get(&workload.workload_hash).await?;
-                self.repo.transition(&workload.workload_hash, &["planned"], "succeeded", intent.attempt).await?;
+                self.repo.transition(&workload.workload_hash, &["planned", "queued", "running"], "succeeded", intent.attempt).await?;
             }
             return Ok(Some(AcceptanceCoverage {
                 full: Some(ReusableCoverage {
@@ -307,6 +342,7 @@ impl VerificationPlanner {
                 }),
                 reused_identities,
                 missing_identities,
+                held_identities,
             }));
         }
         // Partial (or no) coverage: the identities already proven by the
@@ -319,6 +355,7 @@ impl VerificationPlanner {
             full: None,
             reused_identities,
             missing_identities,
+            held_identities,
         }))
     }
 
@@ -360,6 +397,9 @@ pub struct AcceptanceCoverage {
     pub full: Option<ReusableCoverage>,
     pub reused_identities: Vec<String>,
     pub missing_identities: Vec<String>,
+    /// Identities held by an active foreign workload or awaiting
+    /// reconciliation (REQ-UVE-007): reported, never re-dispatched here.
+    pub held_identities: Vec<String>,
 }
 
 /// The full-coverage answer of [`VerificationPlanner::covered_by_trusted_results`]:
