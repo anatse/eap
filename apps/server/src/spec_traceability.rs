@@ -1704,8 +1704,9 @@ pub async fn run_and_publish(
     // whose commits happen to have the same SHA.
     let projection_rules = deps.branch_protection.list_effective_rules(repo_id).await?;
     let mut has_release_projection = false;
+    type LineProjectionTarget = (Option<Uuid>, Option<String>, Option<String>, Option<Uuid>);
     for change in &changes {
-        let target: Option<(Option<Uuid>, Option<String>, Option<String>, Option<Uuid>)> = sqlx::query_as(
+        let target: Option<LineProjectionTarget> = sqlx::query_as(
             "SELECT sc.line_id, line.line_key, snapshot.target_ref, snapshot.binding_generation_id \
              FROM repository_change rc \
              JOIN spec_change sc ON sc.id = rc.spec_change_id \
