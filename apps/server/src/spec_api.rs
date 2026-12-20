@@ -2361,7 +2361,7 @@ pub async fn preview_spec_change_snapshot(
             "slug": slug,
             "line_key": line_key,
             "targets": inputs.into_iter().map(|input| serde_json::json!({
-                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha, "sources": input.sources.iter().map(|source| serde_json::json!({"repo_id": source.repo_id.as_uuid(), "ref": source.source_ref, "sha": source.sha})).collect::<Vec<_>>()
+                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha, "sources": input.sources.iter().map(|source| serde_json::json!({"environment": source.environment_name, "layer_index": source.layer_index, "path": source.path, "repo_id": source.repo_id.as_uuid(), "ref": source.source_ref, "sha": source.sha})).collect::<Vec<_>>()
             })).collect::<Vec<_>>()
         })).into_response(),
         Err(response) => *response,
@@ -2422,7 +2422,8 @@ async fn resolve_snapshot_sources(
     let model = architecture::parse(content).map_err(|error| Box::new((StatusCode::CONFLICT, format!("architecture.yaml cannot pin snapshot sources: {error}")).into_response()))?;
     let source_org_id = state.metadata.get_repository(declaring_repo_id).await.map_err(error_response)?.org_id;
     let mut sources = Vec::new();
-    for source in model.environments.iter().flat_map(|environment| &environment.sources) {
+    for environment in &model.environments {
+        for (layer_index, source) in environment.sources.iter().enumerate() {
         let source_repo_id = match &source.repo {
             Some(path) => {
                 let path = RepoPath::new(path).map_err(|error| Box::new((StatusCode::CONFLICT, format!("invalid architecture source repository path: {error}")).into_response()))?;
@@ -2454,10 +2455,10 @@ async fn resolve_snapshot_sources(
                 (found.name.clone(), found.target.clone())
             }
         };
-        sources.push(spec::ChangeSnapshotSourceInput { repo_id: source_repo_id, source_ref, sha: sha.to_string() });
+        sources.push(spec::ChangeSnapshotSourceInput { environment_name: environment.name.clone(), layer_index: layer_index as i32, path: source.path.clone(), repo_id: source_repo_id, source_ref, sha: sha.to_string() });
+        }
     }
-    sources.sort_by(|a, b| (a.repo_id, &a.source_ref, &a.sha).cmp(&(b.repo_id, &b.source_ref, &b.sha)));
-    sources.dedup();
+    sources.sort_by(|a, b| (&a.environment_name, a.layer_index, &a.path, a.repo_id, &a.source_ref, &a.sha).cmp(&(&b.environment_name, b.layer_index, &b.path, b.repo_id, &b.source_ref, &b.sha)));
     Ok(sources)
 }
 
