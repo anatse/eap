@@ -11,5 +11,6 @@ liquibase --changelog-file="$CHANGELOG" --url="$LIQUIBASE_URL" \
 
 result=$(liquibase --changelog-file="$CHANGELOG" --url="$LIQUIBASE_URL" \
   --username="$LIQUIBASE_USERNAME" --password="$LIQUIBASE_PASSWORD" \
-  execute-sql --sql="SELECT to_regclass('public.repository_change_check_projection')")
+  execute-sql --sql="SELECT to_regclass('public.repository_change_check_projection'), to_regclass('public.spec_change_snapshot_source')")
 printf '%s\n' "$result" | grep -q repository_change_check_projection
+printf '%s\n' "$result" | grep -q spec_change_snapshot_source
