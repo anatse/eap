@@ -340,6 +340,9 @@ pub struct RepositoryChangeProgress {
 /// repository default branch; this crate stores the resulting fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSnapshotSourceInput {
+    pub environment_name: String,
+    pub layer_index: i32,
+    pub path: String,
     pub repo_id: RepoId,
     pub source_ref: String,
     pub sha: String,
@@ -4072,20 +4075,19 @@ impl SpecStore {
                 return Err(Error::InvalidInput(format!("snapshot for repository {} predates pinned source provenance", input.repo_id)));
             }
             for source in &input.sources {
-                if source.source_ref.trim().is_empty() || source.sha.trim().is_empty() {
+                if source.environment_name.trim().is_empty() || source.layer_index < 0 || source.path.trim().is_empty() || source.source_ref.trim().is_empty() || source.sha.trim().is_empty() {
                     return Err(Error::InvalidInput("snapshot source ref and sha must be non-empty".into()));
                 }
-                sqlx::query("INSERT INTO spec_change_snapshot_source (spec_change_id, declaring_repo_id, source_repo_id, source_ref, source_sha) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING")
-                    .bind(spec_change_id).bind(input.repo_id.as_uuid()).bind(source.repo_id.as_uuid()).bind(&source.source_ref).bind(&source.sha)
+                sqlx::query("INSERT INTO spec_change_snapshot_source (spec_change_id, declaring_repo_id, environment_name, layer_index, path, source_repo_id, source_ref, source_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING")
+                    .bind(spec_change_id).bind(input.repo_id.as_uuid()).bind(&source.environment_name).bind(source.layer_index).bind(&source.path).bind(source.repo_id.as_uuid()).bind(&source.source_ref).bind(&source.sha)
                     .execute(&mut *tx).await
                     .map_err(|e| Error::Other(format!("failed to insert snapshot source for repository {}: {e}", input.repo_id)))?;
             }
-            let stored_sources: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT source_repo_id, source_ref, source_sha FROM spec_change_snapshot_source WHERE spec_change_id = $1 AND declaring_repo_id = $2 ORDER BY source_repo_id, source_ref")
+            let stored_sources: Vec<(String, i32, String, Uuid, String, String)> = sqlx::query_as("SELECT environment_name, layer_index, path, source_repo_id, source_ref, source_sha FROM spec_change_snapshot_source WHERE spec_change_id = $1 AND declaring_repo_id = $2 ORDER BY environment_name, layer_index")
                 .bind(spec_change_id).bind(input.repo_id.as_uuid()).fetch_all(&mut *tx).await
                 .map_err(|e| Error::Other(format!("failed to verify snapshot sources for repository {}: {e}", input.repo_id)))?;
-            let mut expected_sources: Vec<(Uuid, String, String)> = input.sources.iter().map(|source| (source.repo_id.as_uuid(), source.source_ref.clone(), source.sha.clone())).collect();
+            let mut expected_sources: Vec<(String, i32, String, Uuid, String, String)> = input.sources.iter().map(|source| (source.environment_name.clone(), source.layer_index, source.path.clone(), source.repo_id.as_uuid(), source.source_ref.clone(), source.sha.clone())).collect();
             expected_sources.sort();
-            expected_sources.dedup();
             if stored_sources != expected_sources {
                 return Err(Error::InvalidInput(format!("snapshot sources for repository {} are immutable", input.repo_id)));
             }
@@ -4824,15 +4826,15 @@ mod tests {
         sqlx::query("UPDATE spec_change SET historical_target_state = 'CONFIRMED' WHERE system_id = $1 AND slug = 'snapshot-line'")
             .bind(system_id).execute(&store.db_pool).await.unwrap();
 
-        let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into(), sources: vec![ChangeSnapshotSourceInput { repo_id, source_ref: "refs/heads/source".into(), sha: "d".repeat(40) }] };
+        let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into(), sources: vec![ChangeSnapshotSourceInput { environment_name: "prod".into(), layer_index: 0, path: "deploy".into(), repo_id, source_ref: "refs/heads/source".into(), sha: "d".repeat(40) }] };
         let first = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
         let repeated = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
         assert_eq!(first, repeated, "retry must preserve the same immutable target and binding generation");
         assert_eq!(first[0].target_ref.as_deref(), Some("refs/heads/master"));
         assert!(first[0].binding_generation_id.is_some());
-        let stored_sources: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT source_repo_id, source_ref, source_sha FROM spec_change_snapshot_source WHERE spec_change_id = $1 AND declaring_repo_id = $2")
+        let stored_sources: Vec<(String, i32, String, Uuid, String, String)> = sqlx::query_as("SELECT environment_name, layer_index, path, source_repo_id, source_ref, source_sha FROM spec_change_snapshot_source WHERE spec_change_id = $1 AND declaring_repo_id = $2")
             .bind(first[0].spec_change_id).bind(repo_id.as_uuid()).fetch_all(&store.db_pool).await.unwrap();
-        assert_eq!(stored_sources, vec![(repo_id.as_uuid(), "refs/heads/source".into(), "d".repeat(40))]);
+        assert_eq!(stored_sources, vec![("prod".into(), 0, "deploy".into(), repo_id.as_uuid(), "refs/heads/source".into(), "d".repeat(40))]);
         sqlx::query("UPDATE spec_change_snapshot SET sources_pinned = FALSE WHERE spec_change_id = $1 AND repo_id = $2")
             .bind(first[0].spec_change_id).bind(repo_id.as_uuid()).execute(&store.db_pool).await.unwrap();
         assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.is_err(), "a legacy snapshot cannot acquire newly resolved source SHAs on retry");
