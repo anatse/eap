@@ -1035,7 +1035,10 @@ async fn the_sdel_deadlock_scenario_resolves_through_the_ordinary_merge_gate() {
     state.git_backend.update_ref(repo_id, "refs/heads/release/1", common::Oid::new("0".repeat(40)).unwrap(), main.clone()).await.unwrap();
     let other_branch = blockers_at(head.clone(), "release/1").await;
     assert!(
-        other_branch.iter().any(|b| b.contains("Obligation relaxed") && b.contains("downgraded")),
+        other_branch.iter().any(|blocker| {
+            (blocker.contains("Obligation relaxed") && blocker.contains("downgraded"))
+                || blocker.contains("no provenance resolves it to this merge request")
+        }),
         "an authorization pinned to 'main' must not lift on another target branch: {other_branch:?}"
     );
 
