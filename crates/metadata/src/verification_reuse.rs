@@ -11,7 +11,7 @@
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
-use verification_results::{Manifest, Status};
+use verification_results::{Manifest, Status, TestResult};
 
 /// The one acceptance context only the platform may produce (CAG Stage B,
 /// design D4). A repository task declaring the same context runs
@@ -157,10 +157,22 @@ pub fn execution_supports_test_based_evidence(
         return false;
     };
     let filters = verification_results::declared_test_filters(command);
+    // REQ-UVE-009: an identity is covered only by its own collected result.
+    // An exact collected identity stands for the filter alone — a passing
+    // substring sibling (a different, longer test name) never covers a
+    // filter whose own result is ignored or failed; without an exact
+    // identity the filter is a genuine substring group and every collected
+    // member of the group must have passed.
     let identity_passed = |filter: &str| {
-        parsed.results.iter().any(|result| {
-            result.identity.contains(filter) && result.status == Status::Passed
-        })
+        let matching: Vec<&TestResult> = parsed
+            .results
+            .iter()
+            .filter(|result| result.identity.contains(filter))
+            .collect();
+        if let Some(exact) = matching.iter().find(|result| result.identity == filter) {
+            return exact.status == Status::Passed;
+        }
+        !matching.is_empty() && matching.iter().all(|result| result.status == Status::Passed)
     };
     // REQ-UVE-010: conflicting outcomes of one identity in one attempt are
     // fail-closed, never two independent successes.
@@ -244,4 +256,103 @@ pub fn check_run_cites_trusted_execution(
         .and_then(Value::as_str)
         .and_then(|value| Uuid::parse_str(value).ok())
         .is_some_and(|id| trusted.iter().any(|t| t.id == id && t.context == context))
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use verification_results::{manifest_digest, SCHEMA_VERSION};
+
+    fn supporting_execution(manifest: Value) -> TrustedExecution {
+        TrustedExecution {
+            id: Uuid::new_v4(),
+            repository_change_id: None,
+            context: "agent/validate".into(),
+            commands: vec![vec![
+                "cargo".into(), "test".into(), "--locked".into(), "-p".into(), "acc".into(), "--lib".into(),
+                "acc::tests::the_one".into(),
+            ]],
+            manifest: Some(TrustedExecutionManifest {
+                manifest_sha256: manifest_digest(&manifest),
+                manifest_json: manifest,
+                completeness: true,
+                authenticity: false,
+                provenance: true,
+            }),
+        }
+    }
+
+    fn manifest_with(results: Value) -> Value {
+        serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "execution_id": "00000000-0000-0000-0000-000000000001",
+            "candidate_sha": "a".repeat(40),
+            "toolchain": "test",
+            "target": "test",
+            "features": [],
+            "test_filters": ["acc::tests::the_one"],
+            "package": "acc",
+            "producer": "validation_runner",
+            "attempt": 1,
+            "results": results,
+            "expected_identities": ["acc::tests::the_one"],
+            "invocations": [],
+            "counts": {"passed": 1, "failed": 0, "ignored": 0, "executed": 1},
+            "complete": true,
+            "zero_executed": false,
+            "evidence_ok": true,
+            "issues": []
+        })
+    }
+
+    fn result(identity: &str, status: &str) -> Value {
+        serde_json::json!({"identity": identity, "status": status, "attempt": 1, "package": "acc", "target": "lib", "duration_ms": 1})
+    }
+
+    const DECLARED: &str = "cargo test --locked -p acc --lib acc::tests::the_one";
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// REQ-UVE-009: an exact collected identity covers only itself — a passing
+    /// substring sibling never covers a filter whose own result is ignored.
+    #[test]
+    fn exact_ignored_identity_is_never_covered_by_a_substring_sibling() {
+        let manifest = manifest_with(serde_json::json!([
+            result("acc::tests::the_one", "ignored"),
+            result("acc::tests::the_one_extra", "passed"),
+        ]));
+        let execution = supporting_execution(manifest);
+        assert!(
+            !reused_evidence_supported(&execution, DECLARED, SHA),
+            "an ignored exact result must not back reuse"
+        );
+    }
+
+    /// The exact passed result covers the filter; a genuine substring group
+    /// (no exact identity collected) is covered when every member passed.
+    #[test]
+    fn exact_passed_identity_covers_and_so_does_an_all_passed_group() {
+        let passed = supporting_execution(manifest_with(serde_json::json!([
+            result("acc::tests::the_one", "passed"),
+            result("acc::tests::the_one_extra", "passed"),
+        ])));
+        assert!(reused_evidence_supported(&passed, DECLARED, SHA));
+        let group = supporting_execution(manifest_with(serde_json::json!([
+            result("acc::tests::group::a", "passed"),
+            result("acc::tests::group::b", "passed"),
+        ])));
+        // The record declares the group command itself; its collected
+        // identities are the enumerated full names of the group.
+        let group = TrustedExecution {
+            commands: vec![vec![
+                "cargo".into(), "test".into(), "--locked".into(), "-p".into(), "acc".into(), "--lib".into(),
+                "acc::tests::group".into(),
+            ]],
+            ..group
+        };
+        assert!(reused_evidence_supported(
+            &group,
+            "cargo test --locked -p acc --lib acc::tests::group",
+            SHA
+        ));
+    }
 }
