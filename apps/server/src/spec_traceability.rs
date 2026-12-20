@@ -204,23 +204,35 @@ pub(crate) struct TrustedExecutionManifest {
 #[derive(Clone, Debug)]
 pub(crate) struct TrustedExecution {
     pub id: Uuid,
+    pub repository_change_id: Option<Uuid>,
     pub context: String,
     pub manifest: Option<TrustedExecutionManifest>,
 }
+
+type TrustedExecutionRow = (
+    Uuid,
+    Option<Uuid>,
+    String,
+    Option<String>,
+    Option<TrustedExecutionManifest>,
+);
 
 /// Filters the succeeded executions of one SHA down to the ones whose producer is allowed to
 /// speak for the context they claim: a repository validation may attest a repository
 /// verification, while `SERVER_VERIFIED_CONTEXT` is reserved for the registered server
 /// verifier's own execution.
-fn trusted_executions_for(
-    rows: Vec<(Uuid, String, Option<String>, Option<TrustedExecutionManifest>)>,
-) -> Vec<TrustedExecution> {
+fn trusted_executions_for(rows: Vec<TrustedExecutionRow>) -> Vec<TrustedExecution> {
     rows.into_iter()
-        .filter(|(_, context, producer, _)| {
+        .filter(|(_, _, context, producer, _)| {
             let reserved = context.ends_with(&format!("/{SERVER_VERIFIED_CONTEXT}"));
             !reserved || producer.as_deref() == Some("platform_server_verifier")
         })
-        .map(|(id, context, _, manifest)| TrustedExecution { id, context, manifest })
+        .map(|(id, repository_change_id, context, _, manifest)| TrustedExecution {
+            id,
+            repository_change_id,
+            context,
+            manifest,
+        })
         .collect()
 }
 
@@ -416,17 +428,34 @@ pub async fn required_scenario_blockers(
     // own provenance (`propose_file_change` records it) keeps the binding alive; an
     // ambiguous slug→change resolution stays fail-closed below. Historical provenance
     // rows are read, never rewritten.
-    let slugs: Vec<(String, Uuid, Option<String>)> = sqlx::query_as(
-        "SELECT DISTINCT sc.slug, sc.id, sc.created_from_sha \
+    let target_ref = if target_branch.starts_with("refs/heads/") {
+        target_branch.to_owned()
+    } else {
+        format!("refs/heads/{target_branch}")
+    };
+    let default_ref = git_backend
+        .resolve_head(repo_id)
+        .await?
+        .map(|branch| {
+            if branch.starts_with("refs/heads/") { branch } else { format!("refs/heads/{branch}") }
+        })
+        .unwrap_or_default();
+    let slugs: Vec<(String, Uuid, Option<String>, Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT sc.slug, sc.id, sc.created_from_sha, rc.id, COALESCE(line.line_key, 'legacy') \
          FROM agent_provenance ap \
          JOIN repository_change rc ON rc.id = ap.repository_change_id \
          JOIN spec_change sc ON sc.id = rc.spec_change_id \
+         LEFT JOIN system_line line ON line.id = sc.line_id \
+         LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = sc.id AND snapshot.repo_id = rc.repo_id \
          WHERE rc.repo_id = $2 AND (ap.merge_request_id = $1 OR ap.commit_sha = $3) \
+           AND (snapshot.target_ref = $4 OR ($5 AND snapshot.target_ref IS NULL AND line.line_key IN ('main', 'legacy'))) \
          ORDER BY sc.slug",
     )
     .bind(mr_id)
     .bind(repo_id.as_uuid())
     .bind(sha.as_str())
+    .bind(&target_ref)
+    .bind(target_ref == default_ref)
     .fetch_all(db_pool)
     .await
     .map_err(|e| {
@@ -486,6 +515,7 @@ pub async fn required_scenario_blockers(
     // execution never actually ran the expected tests.
     let trusted_executions: Vec<TrustedExecution> = trusted_executions_for(sqlx::query_as::<_, (
         Uuid,
+        Option<Uuid>,
         String,
         Option<String>,
         Option<serde_json::Value>,
@@ -494,9 +524,10 @@ pub async fn required_scenario_blockers(
         Option<bool>,
         Option<bool>,
     )>(
-        "SELECT ve.id, ve.manifest->>'check_context', ve.manifest->'producer'->>'kind', \
+        "SELECT ve.id, ar.repository_change_id, ve.manifest->>'check_context', ve.manifest->'producer'->>'kind', \
          vm.manifest, vm.manifest_sha256, vm.completeness, vm.authenticity, vm.provenance \
          FROM validation_execution ve \
+         LEFT JOIN agent_run ar ON ar.id = ve.agent_run_id \
          LEFT JOIN verification_manifest vm ON vm.execution_id = ve.id \
          WHERE ve.repo_id = $1 AND ve.implementation_sha = $2 AND ve.status = 'succeeded'",
     )
@@ -510,9 +541,10 @@ pub async fn required_scenario_blockers(
         ))
     })?
     .into_iter()
-    .map(|(id, context, producer, manifest, manifest_sha256, completeness, authenticity, provenance)| {
+    .map(|(id, repository_change_id, context, producer, manifest, manifest_sha256, completeness, authenticity, provenance)| {
         (
             id,
+            repository_change_id,
             context,
             producer,
             manifest.zip(manifest_sha256).zip(completeness).zip(authenticity).zip(provenance)
@@ -530,7 +562,7 @@ pub async fn required_scenario_blockers(
     // silently pick a baseline if it becomes reachable.
     let mut slug_changes: std::collections::HashMap<&str, std::collections::BTreeSet<Uuid>> =
         std::collections::HashMap::new();
-    for (slug, spec_change_id, _) in &slugs {
+    for (slug, spec_change_id, _, _, _) in &slugs {
         slug_changes
             .entry(slug.as_str())
             .or_default()
@@ -590,7 +622,7 @@ pub async fn required_scenario_blockers(
             }
         }
     }
-    for (slug, spec_change_id, created_from_sha) in slugs {
+    for (slug, spec_change_id, created_from_sha, repository_change_id, line_key) in slugs {
         if ambiguous_slugs.contains(&slug) {
             continue;
         }
@@ -961,6 +993,15 @@ pub async fn required_scenario_blockers(
 
         // Evidence (task 2.1 behaviour unchanged): every candidate required scenario needs
         // its acceptance evidence on the pinned head.
+        let require_change_binding = !matches!(line_key.as_str(), "main" | "legacy");
+        let change_executions: Vec<_> = trusted_executions
+            .iter()
+            .filter(|execution| {
+                execution.repository_change_id == Some(repository_change_id)
+                    || (!require_change_binding && execution.repository_change_id.is_none())
+            })
+            .cloned()
+            .collect();
         for req in &candidate_requirements {
             for scenario in &req.scenarios {
                 if !spec::scenario_requires_verification(&scenario.text) {
@@ -987,7 +1028,7 @@ pub async fn required_scenario_blockers(
                             historical: &history,
                             candidate_sha: sha,
                             allocation: &allocation,
-                            trusted_executions: &trusted_executions,
+                            trusted_executions: &change_executions,
                         },
                     );
                     if evidence.state != "passed" {
@@ -1302,6 +1343,7 @@ pub async fn run_and_publish(
     // execution never actually ran the expected tests.
     let trusted_executions: Vec<TrustedExecution> = trusted_executions_for(sqlx::query_as::<_, (
         Uuid,
+        Option<Uuid>,
         String,
         Option<String>,
         Option<serde_json::Value>,
@@ -1310,9 +1352,10 @@ pub async fn run_and_publish(
         Option<bool>,
         Option<bool>,
     )>(
-        "SELECT ve.id, ve.manifest->>'check_context', ve.manifest->'producer'->>'kind', \
+        "SELECT ve.id, ar.repository_change_id, ve.manifest->>'check_context', ve.manifest->'producer'->>'kind', \
          vm.manifest, vm.manifest_sha256, vm.completeness, vm.authenticity, vm.provenance \
          FROM validation_execution ve \
+         LEFT JOIN agent_run ar ON ar.id = ve.agent_run_id \
          LEFT JOIN verification_manifest vm ON vm.execution_id = ve.id \
          WHERE ve.repo_id = $1 AND ve.implementation_sha = $2 AND ve.status = 'succeeded'",
     )
@@ -1326,9 +1369,10 @@ pub async fn run_and_publish(
         ))
     })?
     .into_iter()
-    .map(|(id, context, producer, manifest, manifest_sha256, completeness, authenticity, provenance)| {
+    .map(|(id, repository_change_id, context, producer, manifest, manifest_sha256, completeness, authenticity, provenance)| {
         (
             id,
+            repository_change_id,
             context,
             producer,
             manifest.zip(manifest_sha256).zip(completeness).zip(authenticity).zip(provenance)
@@ -1338,15 +1382,42 @@ pub async fn run_and_publish(
         )
     })
     .collect());
-    type ChangeRow = (Uuid, Uuid, String, String);
+    let target_ref = if branch.starts_with("refs/heads/") {
+        branch.to_owned()
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    let default_ref = deps
+        .git_backend
+        .resolve_head(repo_id)
+        .await?
+        .map(|branch| {
+            if branch.starts_with("refs/heads/") { branch } else { format!("refs/heads/{branch}") }
+        })
+        .unwrap_or_default();
+    type ChangeRow = (Uuid, Uuid, String, String, String);
     let rows: Vec<ChangeRow> = sqlx::query_as(
-        "SELECT rc.id, rc.spec_change_id, sc.slug, rc.status \
+        "SELECT rc.id, rc.spec_change_id, sc.slug, rc.status, COALESCE(line.line_key, 'legacy') \
          FROM repository_change rc \
          JOIN spec_change sc ON sc.id = rc.spec_change_id \
+         LEFT JOIN system_line line ON line.id = sc.line_id \
+         LEFT JOIN spec_change_snapshot snapshot ON snapshot.spec_change_id = sc.id AND snapshot.repo_id = rc.repo_id \
          WHERE rc.repo_id = $1 \
+           AND (snapshot.target_ref = $2 \
+                OR EXISTS (SELECT 1 FROM agent_provenance ap \
+                           JOIN merge_request mr ON mr.id = ap.merge_request_id \
+                           WHERE ap.repository_change_id = rc.id \
+                             AND mr.status = 'open' \
+                             AND mr.source_repo_id = rc.repo_id \
+                             AND mr.source_branch = $4 \
+                             AND snapshot.target_ref = 'refs/heads/' || mr.target_branch) \
+                OR ($3 AND snapshot.target_ref IS NULL AND line.line_key IN ('main', 'legacy'))) \
          ORDER BY sc.slug, rc.id",
     )
     .bind(repo_id.as_uuid())
+    .bind(&target_ref)
+    .bind(target_ref == default_ref)
+    .bind(branch.trim_start_matches("refs/heads/"))
     .fetch_all(&deps.db_pool)
     .await
     .map_err(|e| {
@@ -1370,7 +1441,16 @@ pub async fn run_and_publish(
         .check_runs
         .list_check_runs_by_context_prefix(repo_id, "acceptance/")
         .await?;
-    for (repository_change_id, spec_change_id, slug, status) in rows {
+    for (repository_change_id, spec_change_id, slug, status, line_key) in rows {
+        let change_executions: Vec<_> = trusted_executions
+            .iter()
+            .filter(|execution| {
+                execution.repository_change_id == Some(repository_change_id)
+                    || (matches!(line_key.as_str(), "main" | "legacy")
+                        && execution.repository_change_id.is_none())
+            })
+            .cloned()
+            .collect();
         let requirements: Vec<(String, String)> = sqlx::query_as(
             "SELECT requirement_key, operation FROM spec_change_delta \
              WHERE spec_change_id = $1 ORDER BY position",
@@ -1472,7 +1552,7 @@ pub async fn run_and_publish(
                                 historical: &historical_acceptance_checks,
                                 candidate_sha: sha,
                                 allocation: &allocation,
-                                trusted_executions: &trusted_executions,
+                                trusted_executions: &change_executions,
                             },
                         ));
                     }
@@ -1656,7 +1736,7 @@ mod tests {
         let id = Uuid::new_v4();
         (
             id,
-            vec![TrustedExecution { id, context: context.to_string(), manifest: None }],
+            vec![TrustedExecution { id, repository_change_id: None, context: context.to_string(), manifest: None }],
         )
     }
 
@@ -1690,6 +1770,7 @@ mod tests {
         let manifest_sha256 = verification_results::manifest_digest(&manifest_json);
         TrustedExecution {
             id,
+            repository_change_id: None,
             context: context.to_string(),
             manifest: Some(TrustedExecutionManifest {
                 manifest_json,
@@ -2410,7 +2491,7 @@ mod tests {
         let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
         let context = format!("acceptance/{key}/{verification_context}");
         let execution_id = Uuid::new_v4();
-        let trusted = vec![TrustedExecution { id: execution_id, context: context.clone(), manifest: None }];
+        let trusted = vec![TrustedExecution { id: execution_id, repository_change_id: None, context: context.clone(), manifest: None }];
         let check = completed_check(
             repo_id,
             &sha,
@@ -2448,7 +2529,7 @@ mod tests {
         let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
         let context = format!("acceptance/{key}/{verification_context}");
         let execution_id = Uuid::new_v4();
-        let trusted = vec![TrustedExecution { id: execution_id, context: context.clone(), manifest: None }];
+        let trusted = vec![TrustedExecution { id: execution_id, repository_change_id: None, context: context.clone(), manifest: None }];
         let contract = contract_for(verification_context, None);
         let check = completed_check(
             repo_id,
