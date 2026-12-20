@@ -326,8 +326,8 @@ pub(crate) async fn bind_attempt(
     let mut tx = metadata::ref_lock::acquire(&state.db_pool, repo.as_uuid())
         .await
         .map_err(db_error)?;
-    let mr_id = sqlx::query_scalar::<_, Uuid>(
-        "SELECT follow_up.mr_id
+    let (mr_id, attempt_generation): (Uuid, i64) = sqlx::query_as(
+        "SELECT follow_up.mr_id, task.attempt_generation
          FROM agent_task task JOIN agent_run worker
             ON worker.agent_task_id = task.id AND worker.repo_id = task.repo_id
          JOIN ai_review_follow_up follow_up ON follow_up.fix_task_id = task.id AND follow_up.repo_id = task.repo_id
@@ -366,9 +366,10 @@ pub(crate) async fn bind_attempt(
          JOIN ai_review_finding finding ON finding.comment_id = attempt.finding_comment_id
          JOIN ai_review_run review ON review.id = finding.review_run_id
          JOIN agent_run worker ON worker.id = attempt.agent_run_id
-         WHERE review.repo_id = $1 AND review.mr_id = $2 AND finding.fingerprint = $3 AND worker.id <> $4",
+         WHERE review.repo_id = $1 AND review.mr_id = $2 AND finding.fingerprint = $3 AND worker.id <> $4
+           AND attempt.attempt_generation = $5",
     )
-    .bind(repo.as_uuid()).bind(candidate.mr_id).bind(&candidate.fingerprint).bind(run_id)
+    .bind(repo.as_uuid()).bind(candidate.mr_id).bind(&candidate.fingerprint).bind(run_id).bind(attempt_generation)
     .fetch_one(&mut *tx).await.map_err(db_error)?;
     if stopped || attempts >= MAX_ATTEMPTS_PER_FINDING {
         return Err(Error::Conflict(
@@ -376,14 +377,14 @@ pub(crate) async fn bind_attempt(
         ));
     }
     let recorded = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO ai_review_fix_attempt (agent_run_id, finding_comment_id, evidence_execution_id)
-         VALUES ($1, $2, $3)
+        "INSERT INTO ai_review_fix_attempt (agent_run_id, finding_comment_id, evidence_execution_id, attempt_generation)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT (agent_run_id) DO UPDATE SET agent_run_id = EXCLUDED.agent_run_id
          WHERE ai_review_fix_attempt.finding_comment_id = EXCLUDED.finding_comment_id
            AND ai_review_fix_attempt.evidence_execution_id IS NOT DISTINCT FROM EXCLUDED.evidence_execution_id
          RETURNING agent_run_id",
     )
-    .bind(run_id).bind(candidate.comment_id).bind(evidence)
+    .bind(run_id).bind(candidate.comment_id).bind(evidence).bind(attempt_generation)
     .fetch_optional(&mut *tx).await.map_err(db_error)?;
     if recorded.is_none() {
         return Err(Error::Conflict(
