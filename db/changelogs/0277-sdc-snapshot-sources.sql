@@ -11,7 +11,4 @@ CREATE TABLE spec_change_snapshot_source (
     PRIMARY KEY (spec_change_id, declaring_repo_id, source_repo_id, source_ref),
     FOREIGN KEY (spec_change_id, declaring_repo_id) REFERENCES spec_change_snapshot(spec_change_id, repo_id) ON DELETE CASCADE
 );
-CREATE INDEX spec_change_snapshot_source_lookup_idx
-    ON spec_change_snapshot_source(spec_change_id, declaring_repo_id);
---rollback DROP INDEX spec_change_snapshot_source_lookup_idx;
 --rollback DROP TABLE spec_change_snapshot_source;
