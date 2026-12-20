@@ -5840,20 +5840,20 @@ mod tests {
     #[tokio::test]
     async fn coding_plan_and_edit_responses_are_each_recorded_before_the_next_request() -> anyhow::Result<()> {
         let (platform, calls) = mock_platform_answering(json!({})).await;
-        let (model_url, _, requests) = mock_model_recording_observing_usage(vec!["not a structured plan".into(), "edits complete".into()], vec![Some((7, 3)), Some((11, 5))], Some(calls.clone())).await;
+        let (model_url, _, requests) = mock_model_recording_observing_usage(vec!["not a structured plan".into(), "still not a structured plan".into(), "edits complete".into()], vec![Some((7, 3)), Some((11, 5)), Some((13, 6))], Some(calls.clone())).await;
         let mut worker = evidence_worker(PathBuf::from("unused-coding-usage-test"), &model_url);
         worker.config.platform_url = platform;
         worker.mcp = super::McpBridge::new(&worker.config)?;
         let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
         assert!(host.plan_stage().await.is_err(), "the invalid plan ends that stage after its usage is saved");
         host.tool_loop().await?;
-        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.prompt_tokens), Some(18));
-        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.completion_tokens), Some(8));
+        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.prompt_tokens), Some(31));
+        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.completion_tokens), Some(14));
         let reports = test_lock(&calls).iter().filter(|call| call.get("name").and_then(serde_json::Value::as_str) == Some("record_agent_run_usage")).filter_map(|call| call.get("arguments").cloned()).collect::<Vec<_>>();
-        assert_eq!(reports.len(), 2);
-        assert_eq!(reports.iter().map(|args| args.get("origin").and_then(serde_json::Value::as_str)).collect::<Vec<_>>(), vec![Some("coding-plan"), Some("coding-edit")]);
-        assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(serde_json::Value::as_i64), args.get("output_tokens").and_then(serde_json::Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
-        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(serde_json::Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports.iter().map(|args| args.get("origin").and_then(serde_json::Value::as_str)).collect::<Vec<_>>(), vec![Some("coding-plan"), Some("coding-plan"), Some("coding-edit")]);
+        assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(serde_json::Value::as_i64), args.get("output_tokens").and_then(serde_json::Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5)), (Some(13), Some(6))]);
+        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(serde_json::Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1), Some(2)]);
         Ok(())
     }
 
