@@ -6485,8 +6485,29 @@ mod tests {
         process_of(vec![stage_of("plan", Model, &["plan"]), stage_of("edit", Model, &["edit"])])
     }
 
-    /// REQ-ACI-008/010: the edit stage does not start on a plan the platform cannot verify. The
-    /// model is asked exactly once -- for the plan -- and the run ends with the class in its error.
+    #[tokio::test]
+    async fn a_narrative_plan_reply_gets_one_json_only_correction_round() {
+        use agent_controller_core::stages::StageFlow;
+        let workspace = unique_workspace("plan-correction");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let plan = r#"[{"file":"src/a.rs","symbol":"real","change":"Keep the failure value distinct from success."}]"#;
+        let (url, hits) = mock_model(vec![
+            "I'll start by getting the working agreement as required.".into(),
+            plan.into(),
+        ]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"fix the failure status"})], Vec::new());
+
+        assert!(matches!(host.plan_stage().await.unwrap(), StageFlow::Continue));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(host.accepted_plan.is_some());
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-008/010: the edit stage does not start on a plan the platform cannot verify. A
+    /// semantically invalid plan is refused without retry; unreadable replies get one correction.
     #[tokio::test]
     async fn a_plan_naming_a_symbol_the_file_lacks_is_refused_and_the_edit_stage_never_runs() {
         use agent_controller_core::stages::run_stages;
