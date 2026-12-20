@@ -2361,7 +2361,7 @@ pub async fn preview_spec_change_snapshot(
             "slug": slug,
             "line_key": line_key,
             "targets": inputs.into_iter().map(|input| serde_json::json!({
-                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha
+                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha, "sources": input.sources.iter().map(|source| serde_json::json!({"repo_id": source.repo_id.as_uuid(), "ref": source.source_ref, "sha": source.sha})).collect::<Vec<_>>()
             })).collect::<Vec<_>>()
         })).into_response(),
         Err(response) => *response,

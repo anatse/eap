@@ -697,7 +697,7 @@ impl AgentGateway {
             "slug": params.slug,
             "line_key": params.line_key.as_deref().unwrap_or("legacy"),
             "targets": inputs.into_iter().map(|input| serde_json::json!({
-                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha
+                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha, "sources": input.sources.iter().map(|source| serde_json::json!({"repo_id": source.repo_id.as_uuid(), "ref": source.source_ref, "sha": source.sha})).collect::<Vec<_>>()
             })).collect::<Vec<_>>()
         })))
     }

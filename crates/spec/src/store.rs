@@ -4817,12 +4817,18 @@ mod tests {
         sqlx::query("UPDATE spec_change SET historical_target_state = 'CONFIRMED' WHERE system_id = $1 AND slug = 'snapshot-line'")
             .bind(system_id).execute(&store.db_pool).await.unwrap();
 
-        let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into(), sources: vec![] };
+        let input = ChangeSnapshotInput { repo_id, base_sha: "a".repeat(40), target_ref: "refs/heads/master".into(), sources: vec![ChangeSnapshotSourceInput { repo_id, source_ref: "refs/heads/source".into(), sha: "d".repeat(40) }] };
         let first = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
         let repeated = store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.unwrap();
         assert_eq!(first, repeated, "retry must preserve the same immutable target and binding generation");
         assert_eq!(first[0].target_ref.as_deref(), Some("refs/heads/master"));
         assert!(first[0].binding_generation_id.is_some());
+        let stored_sources: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT source_repo_id, source_ref, source_sha FROM spec_change_snapshot_source WHERE spec_change_id = $1 AND declaring_repo_id = $2")
+            .bind(first[0].spec_change_id).bind(repo_id.as_uuid()).fetch_all(&store.db_pool).await.unwrap();
+        assert_eq!(stored_sources, vec![(repo_id.as_uuid(), "refs/heads/source".into(), "d".repeat(40))]);
+        let mut changed_sources = input.clone();
+        changed_sources.sources[0].sha = "e".repeat(40);
+        assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[changed_sources]).await.is_err(), "a retry cannot replace a pinned source SHA");
 
         let moved = ChangeSnapshotInput { base_sha: "b".repeat(40), ..input };
         assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[moved]).await.is_err());
