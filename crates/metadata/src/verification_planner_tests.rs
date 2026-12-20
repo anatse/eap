@@ -359,6 +359,18 @@ mod planner_tests {
         assert!(plan2.workloads[0].reserved.is_empty());
         assert_eq!(plan2.workloads[0].awaiting_reconciliation, vec!["l-t1".to_string()]);
 
+        // Task 1.3 (REQ-UVE-007): the acceptance view reports the withheld
+        // identity explicitly — the caller waits for reconciliation, it never
+        // re-dispatches an expired foreign lease.
+        let coverage = planner
+            .acceptance_coverage(&repo_id, "a".repeat(40).as_str(), &checks, &[], "scenario", "fingerprint", RetryPolicy { max_attempts: 2 })
+            .await
+            .unwrap()
+            .expect("held identities are reported, not swallowed");
+        assert!(coverage.full.is_none());
+        assert!(coverage.missing_identities.is_empty());
+        assert_eq!(coverage.held_identities, vec!["l-t1".to_string()]);
+
         // The fenced reconciliation decides the lost execution and frees
         // the identity; then the retry fits within the policy (attempt 2).
         assert!(repository.reconcile_intent(&workload, "failed", intent.attempt).await.unwrap());

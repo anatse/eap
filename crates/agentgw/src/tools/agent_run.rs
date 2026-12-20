@@ -75,7 +75,7 @@ impl AgentGateway {
                 command,
             };
             let ran = self
-                .run_validation_with_commands(repo_id, sha.clone(), image, &[], None, &claims.subject, kind, "prove_task_evidence", &meta, Some(commands.clone()), &check_context, Some(evidence))
+                .run_validation_with_commands(repo_id, sha.clone(), image, &[], None, &claims.subject, kind, "prove_task_evidence", &meta, Some(commands.clone()), &check_context, Some(evidence), None)
                 .await?;
             let verdict = agent_controller_core::evidence::evidence_verdict(if ran.succeeded { 0 } else { 1 }, &ran.logs);
             let tail_start = ran.logs.char_indices().rev().nth(3_999).map_or(0, |(index, _)| index);

@@ -212,6 +212,7 @@ impl AgentGateway {
         // Job is reserved. With partial coverage only the missing tests are
         // executed; anything the plan holds back takes the physical path
         // unchanged (design D-4).
+        let checks = acceptance_required_checks(&commands, &evidence);
         let coverage = self.reused_acceptance_coverage(repo_id, &sha, &commands, &evidence).await?;
         if let Some(full) = coverage.as_ref().and_then(|coverage| coverage.full.as_ref()) {
             return self.record_reused_acceptance(repo_id, sha, &check_context, &evidence, full, &claims.subject, kind, &ProvenanceMeta {
@@ -222,13 +223,33 @@ impl AgentGateway {
                 ..Default::default()
             }).await.map(Json);
         }
-        let commands = match coverage {
-            Some(coverage) if !coverage.reused_identities.is_empty() && !coverage.missing_identities.is_empty() => {
-                let missing = commands_with_missing_identities(&commands, &coverage.missing_identities);
-                if missing.is_empty() { commands } else { missing }
-            }
-            _ => commands,
+        let Some(coverage) = coverage else {
+            // D-4: nothing test-based to plan — the physical path unchanged,
+            // no workload deduplication.
+            let meta = ProvenanceMeta {
+                model_id: params.model_id.clone(),
+                session_id: Self::session_id_header(&parts),
+                prompt_hash: params.prompt_hash.clone(),
+                agent_run_id: params.agent_run_id,
+                ..Default::default()
+            };
+            return self.run_validation_with_commands(
+                repo_id, sha, &params.image, &[], None, &claims.subject, kind, "run_required_acceptance",
+                &meta, Some(commands), &check_context, Some(evidence), None,
+            ).await.map(Json);
         };
+        let missing = coverage.missing_identities;
+        let held = coverage.held_identities;
+        let (missing_commands, rerun_identities) = if !missing.is_empty() {
+            commands_with_missing_identities(&commands, &missing)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Task 1.3 (D-3, REQ-UVE-007): the dispatch deduplicates on the
+        // workload identity (SHA + identities + configuration), never on the
+        // scenario key or check context — two scenario keys with the same
+        // obligations share one physical execution.
+        let idempotency_material = acceptance_workload_material(sha.as_str(), &missing, &checks);
         let meta = ProvenanceMeta {
             model_id: params.model_id.clone(),
             session_id: Self::session_id_header(&parts),
@@ -236,9 +257,29 @@ impl AgentGateway {
             agent_run_id: params.agent_run_id,
             ..Default::default()
         };
-        self.run_validation_with_commands(
+        if missing_commands.is_empty() {
+            // Nothing free to run: every still-missing identity is held by an
+            // active workload or awaits reconciliation. Durable ownership (D-3,
+            // REQ-UVE-007): wait for the owner's trusted results; never take
+            // over, never re-dispatch. Fail closed when nothing lands.
+            return match self.await_reused_acceptance(repo_id, &sha, &commands, &evidence).await? {
+                Some(full) => self.record_reused_acceptance(repo_id, sha, &check_context, &evidence, &full, &claims.subject, kind, &meta).await.map(Json),
+                None => Err(McpError::invalid_request(
+                    "required acceptance identities are held by other unfinished work or awaiting reconciliation and no execution is producing them; nothing was dispatched (fail-closed)",
+                    None,
+                )),
+            };
+        }
+        // Fence the dispatch: the workloads are durably `queued` before any
+        // Job exists, so a concurrent plan reports them as held (REQ-UVE-007)
+        // instead of dispatching the same identities twice.
+        let workload_hashes = acceptance_workload_hashes(sha.as_str(), &checks, &missing);
+        metadata::verification_planner::VerificationPlanner::new(self.db_pool.clone())
+            .transition_workloads(&workload_hashes, &["planned"], "queued")
+            .await;
+        let mut run = self.run_validation_with_commands(
             repo_id,
-            sha,
+            sha.clone(),
             &params.image,
             &[],
             None,
@@ -246,12 +287,36 @@ impl AgentGateway {
             kind,
             "run_required_acceptance",
             &meta,
-            Some(commands),
+            Some(missing_commands),
             &check_context,
-            Some(evidence),
+            Some(evidence.clone()),
+            Some(idempotency_material.as_str()),
         )
-        .await
-        .map(Json)
+        .await?;
+        // A plain winner (ran every required identity itself) reports as
+        // before. A deduplicated loser (it waited on the owner's execution) or
+        // a partially held workload still owes its own check context the
+        // reuse-backed evidence: wait for the held identities to land, then
+        // record it; fail closed when they never do.
+        if run.source_execution_ids.is_empty() && held.is_empty() {
+            // The dispatch's workloads reached a terminal state: fenced CAS.
+            metadata::verification_planner::VerificationPlanner::new(self.db_pool.clone())
+                .transition_workloads(&workload_hashes, &["queued", "running"], if run.succeeded { "succeeded" } else { "failed" })
+                .await;
+            if !rerun_identities.is_empty() {
+                run.logs = format!(
+                    "{}\nnote: covered identit{} {} were re-run inside their shared declared invocation (trimming granularity is one invocation)",
+                    run.logs,
+                    if rerun_identities.len() == 1 { "y" } else { "ies" },
+                    rerun_identities.join(", ")
+                );
+            }
+            return Ok(Json(run));
+        }
+        match self.await_reused_acceptance(repo_id, &sha, &commands, &evidence).await? {
+            Some(full) => self.record_reused_acceptance(repo_id, sha, &check_context, &evidence, &full, &claims.subject, kind, &meta).await.map(Json),
+            None => Ok(Json(run)),
+        }
     }
 
     /// The plan-backed reuse decision of `run_required_acceptance`: identities are the test
@@ -284,8 +349,49 @@ impl AgentGateway {
                 metadata::verification_identity::RetryPolicy { max_attempts: 1 },
             )
             .await
-            .map(|coverage| coverage.filter(|coverage| coverage.full.is_some() || !coverage.missing_identities.is_empty()))
+            .map(|coverage| coverage.filter(|coverage| coverage.full.is_some() || !coverage.missing_identities.is_empty() || !coverage.held_identities.is_empty()))
             .map_err(|error| McpError::internal_error(format!("failed to plan acceptance coverage: {error}"), None))
+    }
+
+    /// Task 1.3 (D-3, REQ-UVE-007): bounded wait for a held workload's
+    /// durable owner to land trusted results. `None` — nothing is executing
+    /// them anymore or the deadline passed: the caller must not form
+    /// positive evidence (fail-closed), only reconcile or run physically.
+    async fn await_reused_acceptance(
+        &self,
+        repo_id: RepoId,
+        sha: &common::Oid,
+        commands: &[ValidationCommand],
+        evidence: &AcceptanceEvidence,
+    ) -> Result<Option<metadata::verification_planner::ReusableCoverage>, McpError> {
+        let deadline = chrono::Utc::now()
+            + chrono::Duration::seconds(crate::validation_deadline_seconds(std::env::var("APP_VALIDATION_DEADLINE_SECONDS").ok().as_deref()));
+        loop {
+            if let Some(coverage) = self.reused_acceptance_coverage(repo_id, sha, commands, evidence).await?
+                && let Some(full) = coverage.full
+            {
+                return Ok(Some(full));
+            }
+            let active = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone())
+                .active_for_commits(&[repo_id.as_uuid()], &[sha.to_string()])
+                .await
+                .map_err(|error| McpError::internal_error(format!("failed to read active validation executions: {error}"), None))?;
+            if chrono::Utc::now() >= deadline {
+                return Ok(None);
+            }
+            if active.is_empty() {
+                // The last producer just went terminal: one final coverage
+                // read, because the trusted results may have landed after the
+                // check above (never fail closed on a race alone).
+                if let Some(coverage) = self.reused_acceptance_coverage(repo_id, sha, commands, evidence).await?
+                    && let Some(full) = coverage.full
+                {
+                    return Ok(Some(full));
+                }
+                return Ok(None);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     }
 
     /// The success half of `run_required_acceptance` with no execution of its own: the same
@@ -385,7 +491,7 @@ impl AgentGateway {
         let meta = ProvenanceMeta { model_id: params.model_id.clone(), session_id: Self::session_id_header(&parts), prompt_hash: params.prompt_hash.clone(), agent_run_id: params.agent_run_id, ..Default::default() };
         let check_context = "agent/validate";
         let reserved = self
-            .reserve_validation_execution(repo_id, &sha, &params.image, &params.command, &claims.subject, &meta, None, check_context, &None, false, false)
+            .reserve_validation_execution(repo_id, &sha, &params.image, &params.command, &claims.subject, &meta, None, check_context, &None, None, false, false)
             .await?;
         let execution_id = reserved.reservation.execution.id;
         if reserved.reservation.created
@@ -463,7 +569,7 @@ impl AgentGateway {
     ) -> Result<AutomaticValidationStart, McpError> {
         let meta = ProvenanceMeta { session_id: Some(idempotency_key.to_owned()), ..Default::default() };
         let reserved = self
-            .reserve_validation_execution(repo_id, &sha, image, &[], subject, &meta, selected_commands, check_context, &None, false, true)
+            .reserve_validation_execution(repo_id, &sha, image, &[], subject, &meta, selected_commands, check_context, &None, None, false, true)
             .await?;
         let execution_id = reserved.reservation.execution.id;
         if reserved.reservation.created
@@ -643,6 +749,7 @@ impl AgentGateway {
             None,
             "agent/validate",
             None,
+            None,
         )
         .await
     }
@@ -679,6 +786,9 @@ impl AgentGateway {
         selected_commands: Option<Vec<ValidationCommand>>,
         check_context: &str,
         acceptance: &Option<AcceptanceEvidence>,
+        // Task 1.3 (D-3): when set, the reservation deduplicates on this
+        // workload identity instead of `scope:check_context:sha`.
+        idempotency_material: Option<&str>,
         hold_slot: bool,
         automatic: bool,
     ) -> Result<ReservedValidation, McpError> {
@@ -722,12 +832,23 @@ impl AgentGateway {
         let services = validation_services::admit_service_profiles(&commands, &service_profiles, runner, supported_local_profiles)
             .map_err(|error| McpError::invalid_request(error, None))?;
 
-        let candidate_execution_id = Uuid::new_v4();
+        // EE-1 task 1.3 (D-3): a workload-deduplicated dispatch derives its
+        // execution identity from the workload material itself, so two
+        // principals with identical obligations converge on one record.
+        let candidate_execution_id = match idempotency_material {
+            Some(material) => {
+                let digest = Sha256::digest(material.as_bytes());
+                uuid::Builder::from_random_bytes(digest[..16].try_into().expect("sha256 digest is 32 bytes")).into_uuid()
+            }
+            None => Uuid::new_v4(),
+        };
         let scope_key = meta.agent_run_id
             .map(|run_id| format!("run:{run_id}"))
             .or_else(|| meta.session_id.as_ref().map(|session_id| format!("session:{session_id}")))
             .unwrap_or_else(|| format!("attempt:{candidate_execution_id}"));
-        let idempotency_material = format!("{scope_key}:{check_context}:{}", sha.as_str());
+        let idempotency_material = idempotency_material
+            .map(|material| material.to_owned())
+            .unwrap_or_else(|| format!("{scope_key}:{check_context}:{}", sha.as_str()));
         let idempotency_digest = Sha256::digest(idempotency_material.as_bytes());
         let idempotency_key = format!(
             "validation-{}",
@@ -791,10 +912,43 @@ impl AgentGateway {
         selected_commands: Option<Vec<ValidationCommand>>,
         check_context: &str,
         acceptance: Option<AcceptanceEvidence>,
+        idempotency_material: Option<&str>,
     ) -> Result<ValidateProposedChangeOutput, McpError> {
         let ReservedValidation { validation_slot: _validation_slot, sandbox_profile, clone_url, commands, runner, services, reservation, execution_repository } =
-            self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, true, false).await?;
+            self.reserve_validation_execution(repo_id, &sha, image, command, subject, meta, selected_commands, check_context, &acceptance, idempotency_material, true, false).await?;
         let execution_id = reservation.execution.id;
+        if !reservation.created {
+            // Task 1.3 (D-3, REQ-UVE-007): an identical concurrent request
+            // already owns this workload's execution — durable ownership, not
+            // a second claim. Wait for it to reach a terminal state and
+            // report the shared execution; the acceptance caller then binds
+            // this request's own check context to the landed trusted results.
+            let deadline = chrono::Utc::now()
+                + chrono::Duration::seconds(crate::validation_deadline_seconds(std::env::var("APP_VALIDATION_DEADLINE_SECONDS").ok().as_deref()));
+            let status = loop {
+                let execution = execution_repository.get(execution_id).await
+                    .map_err(|error| McpError::internal_error(format!("failed to read validation execution {execution_id}: {error}"), None))?;
+                if matches!(execution.status.as_str(), "succeeded" | "failed" | "cancelled" | "timed_out") {
+                    break execution.status;
+                }
+                if chrono::Utc::now() >= deadline {
+                    break execution.status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            };
+            return Ok(ValidateProposedChangeOutput {
+                succeeded: status == "succeeded",
+                outcome: status,
+                logs: format!("deduplicated: an identical concurrent request owns execution {execution_id}; waited for it instead of a second Job\n"),
+                sandbox_profile,
+                implementation_sha: Some(sha.to_string()),
+                check_context: Some(check_context.to_owned()),
+                evidence_url: Some(validation_target_url(repo_id, execution_id)),
+                task_id: acceptance.as_ref().map(|evidence| evidence.task_id.clone()),
+                reused_identities: Vec::new(),
+                source_execution_ids: vec![execution_id],
+            });
+        }
         let lease_seconds = validation_dispatcher_lease_seconds(&self.db_pool).await;
         let lease = execution_repository.claim(execution_id, lease_seconds.into()).await
             .map_err(|error| McpError::internal_error(format!("failed to claim validation execution: {error}"), None))?
@@ -878,6 +1032,26 @@ impl AgentGateway {
                 Ok(output) => output.logs.clone(),
                 Err(error) => error.to_string(),
             };
+            // EE-1 task 1.3: trusted ingestion is a property of every runner,
+            // not only the Kubernetes one — the same platform-collected log
+            // becomes the same trusted verification manifest (task 1.2).
+            if let Ok(output) = &result
+                && let Some(ingestion) = crate::verification_ingestion::ingest(execution_id, sha.as_str(), image, &output.logs, &commands)
+            {
+                let row = metadata::VerificationManifestRow {
+                    execution_id,
+                    candidate_sha: sha.to_string(),
+                    manifest: ingestion.manifest_json.clone(),
+                    manifest_sha256: ingestion.manifest_sha256.clone(),
+                    completeness: ingestion.completeness,
+                    authenticity: ingestion.authenticity,
+                    provenance: ingestion.provenance,
+                    independence_residual: ingestion.independence_residual.clone(),
+                };
+                if let Err(error) = execution_repository.store_verification_manifest(&row).await {
+                    tracing::warn!(error = %error, execution = %execution_id, "failed to store the verification manifest");
+                }
+            }
             let diagnostics = truncate_validation_logs(diagnostics, Self::LOG_BYTE_LIMIT);
             if let Err(error) = execution_repository.finish(execution_id, lease_token, terminal_status, &diagnostics).await {
                 tracing::error!(%error, %execution_id, "failed to persist non-Kubernetes validation terminal state");
@@ -1512,9 +1686,13 @@ fn acceptance_required_checks(
 /// Trim a scenario's task commands to the still-missing test identities:
 /// covered tasks and covered `&&`-joined invocations of a compound task are
 /// removed, missing invocations keep their order and shell wrapper, and
-/// non-test dependency tasks stay with the missing workload.
-fn commands_with_missing_identities(commands: &[ValidationCommand], missing: &[String]) -> Vec<ValidationCommand> {
+/// non-test dependency tasks stay with the missing workload. Also returns the
+/// already-covered identities a kept command still re-runs because they
+/// share one invocation with a missing one (the explicit invocation
+/// granularity fact of the plan).
+fn commands_with_missing_identities(commands: &[ValidationCommand], missing: &[String]) -> (Vec<ValidationCommand>, Vec<String>) {
     let missing: std::collections::HashSet<&str> = missing.iter().map(String::as_str).collect();
+    let mut rerun = Vec::new();
     let mut kept = Vec::new();
     for command in commands {
         let mut command = command.clone();
@@ -1535,6 +1713,17 @@ fn commands_with_missing_identities(commands: &[ValidationCommand], missing: &[S
         if missing_invocations.is_empty() {
             continue;
         }
+        if missing_invocations.len() != invocations.len() {
+            // One invocation names both covered and missing tests: the whole
+            // command runs, so the covered identities run again with it.
+            for invocation in &invocations {
+                for identity in verification_results::declared_test_filters(invocation) {
+                    if !missing.contains(identity.as_str()) && !rerun.contains(&identity) {
+                        rerun.push(identity);
+                    }
+                }
+            }
+        }
         if missing_invocations.len() == invocations.len() {
             kept.push(command);
             continue;
@@ -1548,7 +1737,44 @@ fn commands_with_missing_identities(commands: &[ValidationCommand], missing: &[S
             kept.push(command);
         }
     }
-    kept
+    (kept, rerun)
+}
+
+/// The workload identity behind one acceptance dispatch (D-3): candidate SHA
+/// plus the sorted `(identity, execution-config-hash)` pairs of what will run.
+/// Deliberately independent of scenario key, check context and caller scope:
+/// identical obligations share one physical execution.
+fn acceptance_workload_material(sha: &str, identities: &[String], checks: &[metadata::verification_planner::RequiredCheck]) -> String {
+    let mut parts: Vec<String> = identities
+        .iter()
+        .map(|identity| {
+            let config = checks
+                .iter()
+                .find(|check| check.identity == *identity)
+                .map(|check| metadata::verification_identity::execution_config_hash(&check.execution_config))
+                .unwrap_or_default();
+            format!("{identity}:{config}")
+        })
+        .collect();
+    parts.sort();
+    format!("acceptance-workload:{sha}:{}", parts.join("|"))
+}
+
+/// The durable workload hashes of the identities a dispatch will run (D-3).
+fn acceptance_workload_hashes(sha: &str, checks: &[metadata::verification_planner::RequiredCheck], identities: &[String]) -> Vec<String> {
+    let mut groups: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for identity in identities {
+        if let Some(check) = checks.iter().find(|check| check.identity == *identity) {
+            groups
+                .entry(metadata::verification_identity::execution_config_hash(&check.execution_config))
+                .or_default()
+                .push(identity.clone());
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(config_hash, identities)| metadata::verification_identity::workload_identity_hash(sha, &identities, &config_hash))
+        .collect()
 }
 
 #[cfg(test)]
