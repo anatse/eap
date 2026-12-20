@@ -4526,39 +4526,52 @@ impl CodingStages<'_> {
     /// only the text of the reply is read, so a reply without a plan is `plan_invalid`.
     async fn plan_stage(&mut self) -> Result<StageFlow> {
         use agent_controller_core::plan::{check_plan, parse_plan, PlanProblem};
-        let mut asked = self.messages.clone();
-        asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
-        self.record_stage_round();
-        self.checkpoint_before_model_request("before coding plan model request").await?;
-        let offered_tools = self.offered_tools();
-        let turn = match self.worker.managed_model_turn("coding-plan", &asked, &offered_tools, None).await {
-            Ok(turn) => turn,
-            Err(error) => {
-                self.reconcile_failed_model_round(&error).await?;
-                self.checkpoint_budget_refusal(&error).await?;
-                return Err(error);
+        let mut correction: Option<(String, String)> = None;
+        let mut problems = Vec::new();
+        for attempt in 0..=1 {
+            let mut asked = self.messages.clone();
+            asked.push(json!({ "role": "user", "content": PLAN_STAGE_INSTRUCTION }));
+            if let Some((reply, reason)) = correction.take() {
+                asked.push(json!({ "role": "assistant", "content": reply }));
+                asked.push(json!({ "role": "user", "content": format!("The previous reply was rejected because it did not contain a readable plan: {reason}. Reply now with ONLY the required JSON array. Do not call a tool or add prose.") }));
             }
-        };
-        accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
-        if !turn.text.is_empty() {
-            self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
-        }
-        let problems: Vec<PlanProblem> = match parse_plan(&turn.text) {
-            Err(problem) => vec![problem],
-            Ok(places) => {
-                let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.worker.scope_dirs).chain(&self.found_paths).cloned().collect();
-                let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
-                if problems.is_empty() {
-                    self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
-                    self.accepted_plan = Some(serde_json::to_value(&places)?);
-                    // The edit stage sees the plan the platform verified, not the model's raw reply.
-                    self.messages.push(json!({ "role": "assistant", "content": serde_json::to_string(&places)? }));
-                    self.messages.push(json!({ "role": "user", "content": "The platform checked this plan: every file and symbol exists inside the area found for the task. Carry it out place by place with workspace__edit_file, and change nothing outside these places." }));
-                    return Ok(StageFlow::Continue);
+            self.record_stage_round();
+            self.checkpoint_before_model_request("before coding plan model request").await?;
+            let offered_tools = self.offered_tools();
+            let turn = match self.worker.managed_model_turn("coding-plan", &asked, &offered_tools, None).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    self.reconcile_failed_model_round(&error).await?;
+                    self.checkpoint_budget_refusal(&error).await?;
+                    return Err(error);
                 }
-                problems
+            };
+            accumulate_usage(&mut self.total_usage, turn.usage.as_ref());
+            if !turn.text.is_empty() {
+                self.worker.emit(HarnessEvent::ModelText { text: turn.text.clone() });
             }
-        };
+            problems = match parse_plan(&turn.text) {
+                Err(problem) => vec![problem],
+                Ok(places) => {
+                    let area: Vec<String> = self.worker.scope_paths.iter().chain(&self.worker.scope_dirs).chain(&self.found_paths).cloned().collect();
+                    let problems = check_plan(&places, &area, &WorkspaceView(self.worker));
+                    if problems.is_empty() {
+                        self.worker.emit(HarnessEvent::PlanAccepted { places: places.len() });
+                        self.accepted_plan = Some(serde_json::to_value(&places)?);
+                        // The edit stage sees the plan the platform verified, not the model's raw reply.
+                        self.messages.push(json!({ "role": "assistant", "content": serde_json::to_string(&places)? }));
+                        self.messages.push(json!({ "role": "user", "content": "The platform checked this plan: every file and symbol exists inside the area found for the task. Carry it out place by place with workspace__edit_file, and change nothing outside these places." }));
+                        return Ok(StageFlow::Continue);
+                    }
+                    problems
+                }
+            };
+            if attempt == 0 && matches!(problems.as_slice(), [PlanProblem::Unreadable(_)]) {
+                correction = Some((turn.text, problems[0].to_string()));
+                continue;
+            }
+            break;
+        }
         // Only a plan whose every place checks out and that is merely too long says the task is too
         // big for one attempt (ACI27); an over-limit plan with any other problem is the model's.
         let too_large = match problems.as_slice() {
@@ -5827,20 +5840,20 @@ mod tests {
     #[tokio::test]
     async fn coding_plan_and_edit_responses_are_each_recorded_before_the_next_request() -> anyhow::Result<()> {
         let (platform, calls) = mock_platform_answering(json!({})).await;
-        let (model_url, _, requests) = mock_model_recording_observing_usage(vec!["not a structured plan".into(), "edits complete".into()], vec![Some((7, 3)), Some((11, 5))], Some(calls.clone())).await;
+        let (model_url, _, requests) = mock_model_recording_observing_usage(vec!["not a structured plan".into(), "still not a structured plan".into(), "edits complete".into()], vec![Some((7, 3)), Some((11, 5)), Some((13, 6))], Some(calls.clone())).await;
         let mut worker = evidence_worker(PathBuf::from("unused-coding-usage-test"), &model_url);
         worker.config.platform_url = platform;
         worker.mcp = super::McpBridge::new(&worker.config)?;
         let mut host = CodingStages::new(&mut worker, Vec::new(), Vec::new());
         assert!(host.plan_stage().await.is_err(), "the invalid plan ends that stage after its usage is saved");
         host.tool_loop().await?;
-        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.prompt_tokens), Some(18));
-        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.completion_tokens), Some(8));
+        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.prompt_tokens), Some(31));
+        assert_eq!(host.total_usage.as_ref().and_then(|usage| usage.completion_tokens), Some(14));
         let reports = test_lock(&calls).iter().filter(|call| call.get("name").and_then(serde_json::Value::as_str) == Some("record_agent_run_usage")).filter_map(|call| call.get("arguments").cloned()).collect::<Vec<_>>();
-        assert_eq!(reports.len(), 2);
-        assert_eq!(reports.iter().map(|args| args.get("origin").and_then(serde_json::Value::as_str)).collect::<Vec<_>>(), vec![Some("coding-plan"), Some("coding-edit")]);
-        assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(serde_json::Value::as_i64), args.get("output_tokens").and_then(serde_json::Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5))]);
-        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(serde_json::Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports.iter().map(|args| args.get("origin").and_then(serde_json::Value::as_str)).collect::<Vec<_>>(), vec![Some("coding-plan"), Some("coding-plan"), Some("coding-edit")]);
+        assert_eq!(reports.iter().map(|args| (args.get("input_tokens").and_then(serde_json::Value::as_i64), args.get("output_tokens").and_then(serde_json::Value::as_i64))).collect::<Vec<_>>(), vec![(Some(7), Some(3)), (Some(11), Some(5)), (Some(13), Some(6))]);
+        assert_eq!(test_lock(&requests).iter().map(|body| body.get("_usage_reports_before_request").and_then(serde_json::Value::as_u64)).collect::<Vec<_>>(), vec![Some(0), Some(1), Some(2)]);
         Ok(())
     }
 
@@ -6472,8 +6485,29 @@ mod tests {
         process_of(vec![stage_of("plan", Model, &["plan"]), stage_of("edit", Model, &["edit"])])
     }
 
-    /// REQ-ACI-008/010: the edit stage does not start on a plan the platform cannot verify. The
-    /// model is asked exactly once -- for the plan -- and the run ends with the class in its error.
+    #[tokio::test]
+    async fn a_narrative_plan_reply_gets_one_json_only_correction_round() {
+        use agent_controller_core::stages::StageFlow;
+        let workspace = unique_workspace("plan-correction");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/a.rs"), "fn real() {}\n").unwrap();
+        let plan = r#"[{"file":"src/a.rs","symbol":"real","change":"Keep the failure value distinct from success."}]"#;
+        let (url, hits) = mock_model(vec![
+            "I'll start by getting the working agreement as required.".into(),
+            plan.into(),
+        ]).await;
+        let mut worker = worker_talking_to(workspace.clone(), &url);
+        worker.scope_paths = vec!["src/a.rs".into()];
+        let mut host = CodingStages::new(&mut worker, vec![json!({"role":"user","content":"fix the failure status"})], Vec::new());
+
+        assert!(matches!(host.plan_stage().await.unwrap(), StageFlow::Continue));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(host.accepted_plan.is_some());
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    /// REQ-ACI-008/010: the edit stage does not start on a plan the platform cannot verify. A
+    /// semantically invalid plan is refused without retry; unreadable replies get one correction.
     #[tokio::test]
     async fn a_plan_naming_a_symbol_the_file_lacks_is_refused_and_the_edit_stage_never_runs() {
         use agent_controller_core::stages::run_stages;
@@ -7015,7 +7049,7 @@ mod tests {
         fs::remove_dir_all(workspace).unwrap();
     }
 
-    /// REQ-HTE-004 (task 4.4): a call the model writes in the reply to the plan request is not made, and a reply without a plan ends the attempt
+    /// REQ-HTE-004 (task 4.4): a call the model writes in the reply to the plan request is not made, and two replies without a plan end the attempt
     /// with `plan_invalid`, as when the request offered no tools.
     #[tokio::test]
     async fn a_call_written_in_the_reply_to_the_plan_request_is_not_made() {
@@ -7032,7 +7066,7 @@ mod tests {
         let error = run_stages(&plan_and_edit(), &mut host).await.unwrap_err();
 
         assert!(format!("{error:?}").contains("plan_invalid"), "{error:?}");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "only the plan was asked for");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "the unreadable plan gets one correction request");
         assert!(host.messages.iter().all(|message| message["role"] != "tool"), "the call was made: {:?}", host.messages);
         fs::remove_dir_all(workspace).unwrap();
     }
