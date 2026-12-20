@@ -4832,6 +4832,11 @@ mod tests {
         let stored_sources: Vec<(Uuid, String, String)> = sqlx::query_as("SELECT source_repo_id, source_ref, source_sha FROM spec_change_snapshot_source WHERE spec_change_id = $1 AND declaring_repo_id = $2")
             .bind(first[0].spec_change_id).bind(repo_id.as_uuid()).fetch_all(&store.db_pool).await.unwrap();
         assert_eq!(stored_sources, vec![(repo_id.as_uuid(), "refs/heads/source".into(), "d".repeat(40))]);
+        sqlx::query("UPDATE spec_change_snapshot SET sources_pinned = FALSE WHERE spec_change_id = $1 AND repo_id = $2")
+            .bind(first[0].spec_change_id).bind(repo_id.as_uuid()).execute(&store.db_pool).await.unwrap();
+        assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", std::slice::from_ref(&input)).await.is_err(), "a legacy snapshot cannot acquire newly resolved source SHAs on retry");
+        sqlx::query("UPDATE spec_change_snapshot SET sources_pinned = TRUE WHERE spec_change_id = $1 AND repo_id = $2")
+            .bind(first[0].spec_change_id).bind(repo_id.as_uuid()).execute(&store.db_pool).await.unwrap();
         let mut changed_sources = input.clone();
         changed_sources.sources[0].sha = "e".repeat(40);
         assert!(store.create_change_snapshot(system_id, "legacy", "snapshot-line", &[changed_sources]).await.is_err(), "a retry cannot replace a pinned source SHA");
