@@ -5,12 +5,15 @@ use crate::*;
 
 impl AgentGateway {
     async fn ensure_workspace_target_continuous(&self, spec_change_id: Uuid, repo_id: RepoId) -> Result<(), McpError> {
-        let snapshot: Option<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
-            "SELECT base_sha, target_ref, binding_generation_id FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2",
+        let snapshot: Option<(String, Option<String>, Option<Uuid>, bool)> = sqlx::query_as(
+            "SELECT base_sha, target_ref, binding_generation_id, sources_pinned FROM spec_change_snapshot WHERE spec_change_id = $1 AND repo_id = $2",
         )
         .bind(spec_change_id).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
         .map_err(|error| McpError::internal_error(format!("failed to read workspace target snapshot: {error}"), None))?;
-        let Some((base_sha, Some(target_ref), generation_id)) = snapshot else { return Ok(()); };
+        let Some((base_sha, Some(target_ref), generation_id, sources_pinned)) = snapshot else { return Ok(()); };
+        if !sources_pinned {
+            return Err(McpError::invalid_request(format!("snapshot for repository {repo_id} predates pinned source provenance; workspace writes are blocked"), None));
+        }
         if let Some(generation_id) = generation_id {
             let continuity: Option<String> = sqlx::query_scalar("SELECT continuity FROM system_line_binding_generation WHERE id = $1")
                 .bind(generation_id).fetch_optional(&self.db_pool).await
