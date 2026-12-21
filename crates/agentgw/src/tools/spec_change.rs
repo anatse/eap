@@ -630,6 +630,7 @@ impl AgentGateway {
         Ok(inputs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_snapshot_sources(
         &self,
         declaring_repo_id: RepoId,
