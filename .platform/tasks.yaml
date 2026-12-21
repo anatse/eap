@@ -107,7 +107,7 @@ tasks:
     contexts: [ci/managed-proposal-repair]
     services: [postgres-vector]
     depends_on: [managed-proposal-repair-worker]
-    command: ["cargo", "test", "--locked", "-p", "server", "tests::proposals_tests::proposal_repair_", "--", "--nocapture"]
+    command: ["cargo", "test", "--locked", "-p", "server", "tests::proposals_tests::proposal_repair_", "--", "--nocapture", "--test-threads=1"]
   - id: spec-projection-resolution
     type: test
     contexts: [ci/spec-projection-resolution]
