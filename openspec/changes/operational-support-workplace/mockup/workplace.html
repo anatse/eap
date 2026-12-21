@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AEP · Сопровождение — прототип</title>
+<style>
+:root{color-scheme:dark;--bg:#0a0d12;--panel:#10141b;--line:#1e2633;--muted:#8b98a9;--green:#3fb950;--amber:#e3b341}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e6edf3;font:15px/1.55 system-ui,sans-serif}header{display:flex;align-items:center;gap:18px;border-bottom:1px solid var(--line);padding:13px max(20px,calc((100vw - 1260px)/2))}header strong{color:var(--green)}small,.muted{color:var(--muted)}main{max-width:1300px;margin:auto;padding:24px 20px 48px}h1,h2,h3,p{margin:0 0 10px}h1{font-size:31px}h2{font-size:22px}h3{font-size:16px}nav,.controls,.actions{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}button,select,textarea{font:inherit;color:inherit;background:#161c26;border:1px solid var(--line);border-radius:8px;padding:7px 12px}button{cursor:pointer}button:hover{background:#1b2430}button:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid #2ea043;outline-offset:2px}button.primary{background:var(--green);color:var(--bg);border-color:transparent;font-weight:650}
+button.primary:hover{background:color-mix(in srgb,var(--green) 80%,var(--panel))}
+.row[aria-pressed=true]{border-color:#475568;background:#1b2430}
+.tabs{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;border-bottom:1px solid var(--line);margin:16px 0;padding:0}
+.tabs button{position:relative;background:transparent;border:0;border-radius:6px 6px 0 0;color:var(--muted);padding:8px 9px 10px;font-size:14px}
+.tabs button:hover{background:#161c26;color:#e6edf3}
+.tabs button[aria-pressed=true]{color:#e6edf3}
+.tabs button[aria-pressed=true]::after{content:"";position:absolute;inset:auto 0 -1px;height:2px;background:#e6edf3}
+.tabs .count{margin-inline-start:6px;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.tabs [data-tab=dialogs]{margin-inline-start:auto}
+.filters{align-items:end;gap:12px 16px}
+.filters label{display:grid;gap:4px;color:var(--muted);font-size:13px}
+.filters select{min-height:36px;color:#e6edf3}
+.filters button{margin-inline-start:auto;min-height:36px}
+#message-form{display:grid;gap:8px}
+#message-form button{justify-self:start;margin-top:4px}
+#detail.is-empty{display:grid;place-items:center;min-height:210px;text-align:center}
+#detail.is-empty p{margin:0}
+@media(max-width:760px){.tabs [data-tab=dialogs],.filters button{margin-inline-start:0}}.grid{display:grid;grid-template-columns:minmax(290px, .86fr) minmax(0,1.32fr);gap:16px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:19px;min-width:0}.row{display:block;text-align:left;width:100%;margin:8px 0;padding:12px}.row span,.row strong{display:block}.tag{color:var(--amber);font-size:13px}.sub{border-top:1px solid var(--line);padding-top:14px;margin-top:14px}dl{display:grid;grid-template-columns:max-content 1fr;gap:5px 14px;margin:8px 0}dt{color:var(--muted)}dd{margin:0}summary{cursor:pointer}textarea{width:100%;min-height:72px}dialog{background:var(--panel);border:1px solid var(--line);border-radius:12px;max-width:480px;color:inherit;padding:22px}dialog::backdrop{background:#000a}ol{padding-left:25px}code{overflow-wrap:anywhere}@media(max-width:760px){.grid{grid-template-columns:1fr}header{flex-wrap:wrap}}
+body{display:grid;grid-template-columns:200px minmax(0,1fr);min-height:100vh}aside{position:sticky;top:0;height:100vh;background:var(--panel);border-right:1px solid var(--line);padding:19px 12px}aside strong{display:block;color:var(--green);padding:0 9px 21px}aside span{display:block;padding:7px 9px;color:var(--muted)}aside [aria-current]{color:#e6edf3;background:#161c26;border-radius:8px}header{padding:13px 20px;background:var(--panel)}
+@media(max-width:950px){body{display:block}aside{display:none}}
+</style>
+<body><aside aria-label="Расположение раздела в AEP"><strong>AEP</strong><span>Репозитории</span><span aria-current="page">Сопровождение</span></aside><div><header><span>Сопровождение</span><small>Прототип · учебные данные</small></header>
+<main>
+<h1>Рабочее место инженера</h1>
+<div class="controls filters"><label>Продукт <select id="product"><option>Личный кабинет клиента</option></select></label><label>Стенд <select id="scope"><option value="test">Тестовый</option><option value="vm">Симуляция ВМ</option></select></label><button id="reset" class="primary">Сбросить прототип</button></div>
+<nav aria-label="Работа инженера" class="tabs" id="views"></nav>
+<div class="grid"><section class="panel" aria-labelledby="list-title"><h2 id="list-title"></h2><div id="list"></div></section><section class="panel" id="detail" aria-label="Карточка"></section></div>
+</main></div>
+<dialog id="confirm" aria-labelledby="confirm-title"><h2 id="confirm-title"></h2><p id="confirm-text"></p><div class="actions"><button id="cancel">Отмена</button><button id="accept" class="primary">Подтвердить в прототипе</button></div></dialog>
+<script>
+const work = [
+ {id:'lkk', scope:'test', title:'ЛКК не запустился после поставки', component:'lkk-api', view:'mine', step:0, steps:[
+  ['Разрешить публикацию MR','Ревизия 3 · один файл конфигурации','На версии B процесс завершается до готовности. В конфигурации отсутствует обязательное поле.','Журнал запуска B · исходник на SHA · разница конфигурации','Разрешить публикацию MR'],
+  ['Ожидаем слияния MR','Ревизия 3 · проверка кандидата','MR опубликован. Уполномоченный ревьюер проверяет и сливает правку.','MR и проверка кандидата',''],
+  ['Разрешить доставку','SHA слияния 51bd03a · digest образа a71d…','Точное дерево слияния проверено. Цель — тестовый lkk-api.','SHA слияния · digest · срок и цель допуска','Разрешить доставку'],
+  ['Ожидаем активации','Команда принята · job в очереди','Проверка восстановления начнётся после активации нужной версии.','Квитанция · ключ операции',''],
+  ['Рассмотреть профилактику','Ревизия 1 · проверка конфигурации до деплоя','Наблюдатель подтвердил готовность и прикладной запрос за полное окно.','Вердикт наблюдателя · версия и контрольный запрос','Разрешить регистрацию улучшения'],
+  ['Улучшение зарегистрировано','Связанная запись PDLC','Техническое восстановление подтверждено. Улучшение ждёт разбора в PDLC.','Вердикт · запись PDLC','']
+ ]},
+ {id:'logs', scope:'test', title:'Ошибки расчёта выписки', component:'statement-api', view:'team',step:0,steps:[
+  ['Разобрать дефект','Ревизия 2 · два оригинала','Приложение отвечает. Группа ошибок связана с одной сборкой и двумя оригинальными событиями.','Стек · SHA · оригинальные события','Разрешить передачу дефекта'],
+  ['Дефект зарегистрирован','Связанная запись PDLC','Разработчикам передана проверяемая карточка.','Карточка дефекта','']
+ ]},
+ {id:'vm', scope:'vm', title:'Обслуживание тестовой ВМ', component:'vm-demo-01',view:'mine',step:0,steps:[
+  ['Рассмотреть план','Ревизия 1 · режим симуляции','Проверена применимость. Подготовлен план снимка, обслуживания и проверки сервисов.','Инвентаризация · применимость · план','Согласовать план'],
+  ['Ожидаем проверки снимка','Симуляция · отдельные допуски на изменяющие шаги','План согласован. Требуется подтверждение принадлежности и готовности снимка.','ID ВМ · поколение · исходная версия','']
+ ]}
+];
+const tabs={mine:'Ждёт меня',team:'Очередь команды',progress:'На контроле',done:'Завершённые',dialogs:'Диалоги сопровождения'};
+const $=id=>document.getElementById(id);
+let view='mine', selected='lkk', dialogMode=false, effect=null;
+const notes={}, history={};
+function state(item){
+ if(item.review) return 'progress';
+ if(item.id==='lkk') return ['mine','progress','mine','progress','mine','done'][item.step];
+ return item.step ? (item.id==='logs'?'done':'progress') : item.view;
+}
+function rows(tab){return work.filter(item=>item.scope===$('scope').value && (tab==='dialogs'||state(item)===tab));}
+function render(){
+ $('views').innerHTML=Object.entries(tabs).map(([key,label])=>`<button data-tab="${key}" aria-label="${key==='dialogs'?label:`${label} · ${rows(key).length}`}" aria-pressed="${key===view}">${label}${key==='dialogs'?'':` <span class="count" aria-hidden="true">${rows(key).length}</span>`}</button>`).join('');
+ const items=rows(view);
+ if(!items.some(item=>item.id===selected)) selected=items[0]?.id;
+ $('list-title').textContent=tabs[view];
+ $('list').innerHTML=items.map(item=>`<button class="row" data-id="${item.id}" aria-pressed="${selected===item.id}"><span class="tag">${item.review?'На доработке':view==='dialogs'?'Обсуждение случая':item.steps[item.step][0]}</span><strong>${item.title}</strong><span class="muted">${item.component} · ${item.scope==='vm'?'Симуляция':'Тестовый стенд'}</span></button>`).join('')||'<p class="muted">В этом списке пока ничего нет.</p>';
+ const item=items.find(x=>x.id===selected);
+ $('detail').classList.toggle('is-empty', !item);
+ if(!item){$('detail').innerHTML='<p class="muted">Нет дел для просмотра</p>';return}
+ const [status,rev,summary,evidence,action]=item.steps[item.step];
+ $('detail').innerHTML=`<small>${item.scope==='vm'?'Симуляция':'Тестовый стенд'} / ${item.component}</small><h2>${item.title}</h2>
+ <div class="tabs" role="group" aria-label="Раздел карточки"><button id="case" aria-pressed="${!dialogMode}">Карточка случая</button><button id="dialog" aria-pressed="${dialogMode}">Диалог сопровождения</button></div>`;
+ if(dialogMode){
+  $('detail').insertAdjacentHTML('beforeend','<h3>Обсуждение случая</h3><p class="muted">Вопросы по данным и замечания к предложению.</p><ul id="messages"></ul><form id="message-form"><label for="message">Сообщение</label><textarea id="message" required></textarea><button class="primary">Отправить сообщение</button></form>');
+  for(const msg of notes[item.id]??[]){const li=document.createElement('li');li.textContent=msg;$('messages').append(li)}
+ }else{
+  const statusText=item.review?'На доработке':status;
+  $('detail').insertAdjacentHTML('beforeend',`<dl><dt>Следующий шаг</dt><dd>${statusText}</dd><dt>Ответственный</dt><dd>${({mine:'Вы · инженер сопровождения',team:'Команда сопровождения',progress:item.review?'Подготовка новой ревизии':item.step===1&&item.id==='lkk'?'Ревьюер MR':'Адаптер или наблюдатель',done:'Шаг завершён'})[state(item)]}</dd><dt>Основание</dt><dd>${rev}</dd></dl>
+  <p>${summary}</p><details class="sub" open><summary>Доказательства</summary><p>${evidence}</p></details>
+  <div class="actions">${action&&!item.review&&state(item)==='mine'?`<button id="action" class="primary">${action}</button><button id="review">На доработку</button>`:''}${state(item)==='team'?'<button id="assign" class="primary">Взять в работу</button>':''}${(state(item)==='progress'&&!item.review&&item.id==='lkk')?'<button id="advance">Следующее событие прототипа</button>':''}</div>
+  <details class="sub"><summary>История и связанные материалы</summary><ol id="history"></ol><p class="muted">Запуски и задачи агента открываются в «Активности агентов» и «Задачах» репозитория.</p></details>`);
+  for(const event of history[item.id]??[]){const li=document.createElement('li');li.textContent=event;$('history').append(li)}
+ }
+}
+function move(item,event){(history[item.id]??=[]).push(event);item.step++;view=state(item);render()}
+function ask(title,desc,fn){$('confirm-title').textContent=title;$('confirm-text').textContent=desc;effect=fn;$('confirm').showModal()}
+$('views').onclick=e=>{const key=e.target.dataset.tab;if(key){view=key;dialogMode=key==='dialogs';render();$('views').querySelector('[aria-pressed=true]').focus()}};
+$('list').onclick=e=>{const id=e.target.closest('[data-id]')?.dataset.id;if(id){selected=id;render();$('list').querySelector('[aria-pressed=true]').focus()}};
+$('detail').onclick=e=>{
+ const item=work.find(x=>x.id===selected);if(!item)return;
+ const [status,rev,, ,action]=item.steps[item.step];
+ switch(e.target.id){
+  case 'dialog': case 'case': dialogMode=e.target.id==='dialog';render();$(e.target.id).focus();break;
+  case 'action':ask(action,`${item.component} · ${rev}`,()=>move(item,action));break;
+  case 'review':ask('Вернуть на доработку',rev,()=>{item.review=true;(history[item.id]??=[]).push('Ревизия возвращена на доработку');view='progress';render()});break;
+  case 'assign':item.view='mine';view='mine';render();break;
+  case 'advance':move(item,item.step===1?'MR слит, состав поставки проверен':'Активация подтверждена, независимое окно завершено');break;
+ }
+};
+$('detail').onsubmit=e=>{e.preventDefault();const msg=$('message').value.trim();if(!msg)return;(notes[selected]??=[]).push(msg);render();$('message').focus()};
+$('scope').onchange=()=>{view='mine';dialogMode=false;render()};
+$('reset').onclick=()=>location.reload();
+$('cancel').onclick=()=>$('confirm').close();
+$('accept').onclick=()=>{$('confirm').close();effect?.();$('views').querySelector('[aria-pressed=true]').focus()};
+render();
+</script>
+</html>
+
+</body>
