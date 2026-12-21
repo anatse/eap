@@ -45,10 +45,10 @@ impl AgentGateway {
         };
         let git_error = |error: common::Error| McpError::invalid_request(error.to_string(), None);
         let mut tx = metadata::ref_lock::acquire(&self.db_pool, repo.as_uuid()).await.map_err(db_error)?;
-        type FixSnapshot = (String, String, bool, Option<Uuid>, Option<String>);
+        type FixSnapshot = (String, String, bool, Option<Uuid>, Option<String>, Option<String>);
         let snapshot: Option<FixSnapshot> = sqlx::query_as(
             "SELECT review.head_sha, review.base_sha, finding.confirmed_at IS NOT NULL,
-                    attempt.evidence_execution_id, finding.requirement_id
+                    attempt.evidence_execution_id, finding.requirement_id, comment.file_path
              FROM ai_review_fix_attempt attempt
              JOIN agent_run worker ON worker.id = attempt.agent_run_id
              JOIN personal_access_token grant_token ON grant_token.id = worker.grant_id
@@ -84,16 +84,32 @@ impl AgentGateway {
         .bind(run_id).bind(repo.as_uuid()).bind(grant_id).bind(mr.id)
         .bind(&mr.source_branch).bind(&mr.target_branch)
         .fetch_optional(&mut *tx).await.map_err(db_error)?;
-        let Some((head_sha, base_sha, confirmed, evidence_id, requirement)) = snapshot else {
+        let Some((head_sha, base_sha, confirmed, evidence_id, requirement, finding_path)) = snapshot else {
             return Err(McpError::invalid_request("the review fix is no longer authorized for this merge request", None));
         };
         if !confirmed {
-            let matches = crate::review_evidence::scenario_failures(&mut *tx, repo, &head_sha)
+            let scenario_matches = crate::review_evidence::scenario_failures(&mut *tx, repo, &head_sha)
                 .await.map_err(git_error)?.iter().any(|failure| {
                     evidence_id == Some(failure.execution_id)
                         && requirement.as_deref() == Some(failure.requirement_id.as_str())
                 });
-            if !matches {
+            let declared_matches = if !scenario_matches {
+                if let (Some(evidence_id), Some(finding_path)) = (evidence_id, finding_path) {
+                    let head_oid = common::Oid::new(head_sha.clone()).map_err(git_error)?;
+                    if let Some(task_graph) = self.git_backend.read_blob_at_path(repo, head_oid, ".platform/tasks.yaml").await.map_err(git_error)? {
+                        crate::review_evidence::declared_check_failures(
+                            &mut *tx, repo, &head_sha, &task_graph, &finding_path,
+                        ).await.map_err(git_error)?.contains(&evidence_id)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !scenario_matches && !declared_matches {
                 return Err(McpError::invalid_request("the fix no longer has current confirmation or scenario evidence", None));
             }
         }
