@@ -9,8 +9,8 @@ mod identity_hash_tests {
     /// ключ» trap).
     #[test]
     fn scenario_is_not_part_of_the_workload_key() {
-        let a = workload_identity_hash("a".repeat(40).as_str(), &["t1".into(), "t2".into()], "cfg");
-        let b = workload_identity_hash("a".repeat(40).as_str(), &["t2".into(), "t1".into()], "cfg");
+        let a = workload_identity_hash("r", "a".repeat(40).as_str(), &["t1".into(), "t2".into()], "cfg");
+        let b = workload_identity_hash("r", "a".repeat(40).as_str(), &["t2".into(), "t1".into()], "cfg");
         assert_eq!(a, b, "identity order and scenario must not change the workload");
     }
 
@@ -18,8 +18,8 @@ mod identity_hash_tests {
     /// or runner image split the workload even with the same build inputs.
     #[test]
     fn incompatible_execution_configurations_do_not_merge() {
-        let a = workload_identity_hash("a".repeat(40).as_str(), &["t1".to_string()], &execution_config_hash(&json!({"image": "rust-validation"})));
-        let b = workload_identity_hash("a".repeat(40).as_str(), &["t1".to_string()], &execution_config_hash(&json!({"image": "e2e-validation"})));
+        let a = workload_identity_hash("r", "a".repeat(40).as_str(), &["t1".to_string()], &execution_config_hash(&json!({"image": "rust-validation"})));
+        let b = workload_identity_hash("r", "a".repeat(40).as_str(), &["t1".to_string()], &execution_config_hash(&json!({"image": "e2e-validation"})));
         assert_ne!(a, b);
     }
 
@@ -96,7 +96,7 @@ mod durable_intent_tests {
         let build = build_identity(&repo_id);
         let hash = repository.ensure_build_identity(&build).await.unwrap();
         let config = serde_json::json!({"image": "rust-validation", "suite": "a_repeated_request_reuses_the_durable_intent_and_survives_a_restart"});
-        let workload = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string()], &execution_config_hash(&config));
+        let workload = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &execution_config_hash(&config));
         let first = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t2".to_string(), "t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert_eq!(first.state, "planned");
         assert_eq!(first.attempt, 1);
@@ -119,16 +119,16 @@ mod durable_intent_tests {
         let hash = repository.ensure_build_identity(&build).await.unwrap();
         let config = serde_json::json!({"image": "rust-validation", "suite": "partially_overlapping_workloads_reserve_identities_atomically"});
         let config_hash = execution_config_hash(&config);
-        let workload_a = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string(), "t3".to_string()], &config_hash);
-        let workload_b = workload_identity_hash(&build.candidate_sha, &["t2".to_string(), "t3".to_string(), "t4".to_string()], &config_hash);
+        let workload_a = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string(), "t2".to_string(), "t3".to_string()], &config_hash);
+        let workload_b = workload_identity_hash(&repo_id, &build.candidate_sha, &["t2".to_string(), "t3".to_string(), "t4".to_string()], &config_hash);
         repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string(), "t2".to_string(), "t3".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t2".to_string(), "t3".to_string(), "t4".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
 
-        let a = repository.reserve_identities(&workload_a, &config_hash, &["t1".to_string(), "t2".to_string(), "t3".to_string()], 600).await.unwrap();
+        let a = repository.reserve_identities(&repo_id, &workload_a, &config_hash, &["t1".to_string(), "t2".to_string(), "t3".to_string()], 600).await.unwrap();
         assert_eq!(a.reserved, vec!["t1", "t2", "t3"]);
         assert!(a.held_elsewhere.is_empty() && a.awaiting_reconciliation.is_empty());
 
-        let b = repository.reserve_identities(&workload_b, &config_hash, &["t2".to_string(), "t3".to_string(), "t4".to_string()], 600).await.unwrap();
+        let b = repository.reserve_identities(&repo_id, &workload_b, &config_hash, &["t2".to_string(), "t3".to_string(), "t4".to_string()], 600).await.unwrap();
         assert_eq!(b.reserved, vec!["t4"], "only the uncovered identity is reservable");
         assert_eq!(b.held_elsewhere, vec!["t2", "t3"]);
         assert!(b.awaiting_reconciliation.is_empty());
@@ -146,12 +146,12 @@ mod durable_intent_tests {
         let config = serde_json::json!({"image": "rust-validation", "suite": "an_expired_lease_needs_reconciliation_before_reuse"});
         let config_hash = execution_config_hash(&config);
         // A different test set is a different workload sharing this config.
-        let workload_a = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &config_hash);
-        let workload_b = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config_hash);
+        let workload_a = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string()], &config_hash);
+        let workload_b = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config_hash);
         repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
 
-        let a = repository.reserve_identities(&workload_a, &config_hash, &["t1".to_string()], 1).await.unwrap();
+        let a = repository.reserve_identities(&repo_id, &workload_a, &config_hash, &["t1".to_string()], 1).await.unwrap();
         assert_eq!(a.reserved, vec!["t1"]);
         // Let A's lease expire; the stale holder may not renew through B's path.
         // The database container's clock can drift ahead of the host's, so
@@ -164,13 +164,13 @@ mod durable_intent_tests {
             .unwrap()
             .rows_affected();
         assert_eq!(expired_rows, 1, "the expiry update must have hit the reservation");
-        let b = repository.reserve_identities(&workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        let b = repository.reserve_identities(&repo_id, &workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
         assert!(b.reserved.is_empty(), "an expired lease is never taken silently");
         assert_eq!(b.awaiting_reconciliation, vec!["t1"]);
 
         // Reconciliation of the foreign workload releases it; then B owns it.
-        assert!(repository.release_reconciled("t1", &config_hash, &workload_a).await.unwrap());
-        let b = repository.reserve_identities(&workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        assert!(repository.release_reconciled(&repo_id, "t1", &config_hash, &workload_a).await.unwrap());
+        let b = repository.reserve_identities(&repo_id, &workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
         assert_eq!(b.reserved, vec!["t1"]);
     }
 
@@ -183,7 +183,7 @@ mod durable_intent_tests {
         let build = build_identity(&repo_id);
         let hash = repository.ensure_build_identity(&build).await.unwrap();
         let config = serde_json::json!({"image": "rust-validation", "suite": "state_transitions_are_fenced_by_the_attempt_counter"});
-        let workload = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &execution_config_hash(&config));
+        let workload = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string()], &execution_config_hash(&config));
         let intent = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         assert!(repository.transition(&workload, &["planned"], "queued", intent.attempt).await.unwrap());
         assert!(repository.transition(&workload, &["queued"], "running", intent.attempt).await.unwrap());
@@ -208,13 +208,13 @@ mod durable_intent_tests {
         let hash = repository.ensure_build_identity(&build).await.unwrap();
         let config = serde_json::json!({"image": "rust-validation", "suite": "executed_identities_are_durable_and_not_re_reservable"});
         let config_hash = execution_config_hash(&config);
-        let workload_a = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &config_hash);
-        let workload_b = workload_identity_hash(&build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config_hash);
+        let workload_a = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string()], &config_hash);
+        let workload_b = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config_hash);
         repository.open_intent(&repo_id, &workload_a, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
         repository.open_intent(&repo_id, &workload_b, &build.candidate_sha, &["t1".to_string(), "t2".to_string()], &config, &hash, RetryPolicy { max_attempts: 9 }).await.unwrap();
-        repository.reserve_identities(&workload_a, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        repository.reserve_identities(&repo_id, &workload_a, &config_hash, &["t1".to_string()], 600).await.unwrap();
         repository.mark_executed(&workload_a, &config_hash, &["t1".to_string()]).await.unwrap();
-        let b = repository.reserve_identities(&workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        let b = repository.reserve_identities(&repo_id, &workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
         assert_eq!(b.held_elsewhere, vec!["t1"], "an executed identity is a trusted result, never re-executed");
     }
 
@@ -230,10 +230,10 @@ mod durable_intent_tests {
         let hash = repository.ensure_build_identity(&build).await.unwrap();
         let config = serde_json::json!({"image": "rust-validation", "suite": "a_lost_intent_is_reconciled_explicitly_and_retried_within_policy"});
         let config_hash = execution_config_hash(&config);
-        let workload = workload_identity_hash(&build.candidate_sha, &["t1".to_string()], &config_hash);
+        let workload = workload_identity_hash(&repo_id, &build.candidate_sha, &["t1".to_string()], &config_hash);
         let intent = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 2 }).await.unwrap();
         assert!(repository.transition(&workload, &["planned"], "running", intent.attempt).await.unwrap());
-        repository.reserve_identities(&workload, &config_hash, &["t1".to_string()], 1).await.unwrap();
+        repository.reserve_identities(&repo_id, &workload, &config_hash, &["t1".to_string()], 1).await.unwrap();
         // The answer was lost; push the lease into the past like the
         // reconciliation test above (container clock drift).
         sqlx::query("UPDATE verification_workload_intent SET state = 'lost' WHERE workload_hash = $1").bind(&workload).execute(&repository.pool).await.unwrap();
@@ -253,7 +253,7 @@ mod durable_intent_tests {
         assert!(repository.reconcile_intent(&workload, "failed", intent.attempt).await.unwrap());
         let again = repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 2 }).await.unwrap();
         assert_eq!(again.attempt, 2, "the retry takes the next fencing attempt");
-        let reservation = repository.reserve_identities(&workload, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        let reservation = repository.reserve_identities(&repo_id, &workload, &config_hash, &["t1".to_string()], 600).await.unwrap();
         assert_eq!(reservation.reserved, vec!["t1"], "the reconciled identity is reservable again");
 
         // REQ-UVE-010: once the policy's attempts are used up, no further
@@ -261,4 +261,28 @@ mod durable_intent_tests {
         sqlx::query("UPDATE verification_workload_intent SET state = 'failed' WHERE workload_hash = $1").bind(&workload).execute(&repository.pool).await.unwrap();
         assert!(repository.open_intent(&repo_id, &workload, &build.candidate_sha, &["t1".to_string()], &config, &hash, RetryPolicy { max_attempts: 2 }).await.is_err(), "retry policy exhausted");
     }
+/// EE-1 reservation-scope correction: reservations are scoped to their
+    /// repository — two repositories declaring the same identity under the
+    /// same configuration never hold each other's plans.
+    #[tokio::test]
+    async fn reservations_of_different_repositories_do_not_hold_each_other() {
+        let repository = repo().await;
+        let repo_a = make_repo(&repository.pool).await;
+        let repo_b = make_repo(&repository.pool).await;
+        let build_a = build_identity(&repo_a);
+        let build_b = build_identity(&repo_b);
+        let config = serde_json::json!({"image": "rust-validation", "suite": "repo_scope"});
+        let config_hash = execution_config_hash(&config);
+        let workload_a = workload_identity_hash(&repo_a, &build_a.candidate_sha, &["t1".to_string()], &config_hash);
+        let workload_b = workload_identity_hash(&repo_b, &build_b.candidate_sha, &["t1".to_string()], &config_hash);
+        repository.open_intent(&repo_a, &workload_a, &build_a.candidate_sha, &["t1".to_string()], &config, &repository.ensure_build_identity(&build_a).await.unwrap(), RetryPolicy { max_attempts: 9 }).await.unwrap();
+        repository.open_intent(&repo_b, &workload_b, &build_b.candidate_sha, &["t1".to_string()], &config, &repository.ensure_build_identity(&build_b).await.unwrap(), RetryPolicy { max_attempts: 9 }).await.unwrap();
+
+        let a = repository.reserve_identities(&repo_a, &workload_a, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        assert_eq!(a.reserved, vec!["t1".to_string()]);
+        let b = repository.reserve_identities(&repo_b, &workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        assert_eq!(b.reserved, vec!["t1".to_string()], "the other repository's live lease must not hold this repository");
+        assert!(b.held_elsewhere.is_empty() && b.awaiting_reconciliation.is_empty());
+    }
+
 }

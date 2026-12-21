@@ -166,13 +166,23 @@ pub fn parse_run_output(output: &str) -> Vec<RunSection> {
 }
 
 /// `NAME ... ok|FAILED|ignored` -> (name, status); None for other `test …` lines.
+/// A libtest outcome may carry a message suffix (`test NAME ... ignored, only
+/// runs on linux`, `FAILED, panic captured`): EE-1 collection fidelity
+/// requires the identity to be attributed, so the keyword prefix decides and
+/// the suffix is ignored — an unknown keyword still fails closed.
 fn parse_test_line(rest: &str) -> Option<(&str, Status)> {
     let (name, outcome) = rest.split_once(" ... ")?;
-    let status = match outcome.trim() {
-        "ok" => Status::Passed,
-        "FAILED" => Status::Failed,
-        "ignored" => Status::Ignored,
-        _ => return None,
+    let outcome = outcome.trim();
+    let status = if outcome == "ok" {
+        Status::Passed
+    } else if outcome == "FAILED" || outcome.starts_with("FAILED ") || outcome.starts_with("FAILED,") {
+        Status::Failed
+    } else if outcome == "ignored" || outcome.starts_with("ignored,") || outcome.starts_with("ignored ") {
+        Status::Ignored
+    } else {
+        // Unknown outcome text (including any suffix after `ok`) never
+        // upgrades to a pass: the collector fails closed on it.
+        return None;
     };
     Some((name.trim(), status))
 }
@@ -716,5 +726,62 @@ mod workload_scope {
         })).expect("v1 manifest");
         assert!(v1.invocations.is_empty());
         assert!(v1.zero_executed);
+    }
+}
+
+#[cfg(test)]
+mod collection_fidelity_tests {
+    use super::*;
+
+    fn manifest(run: &str, expected: &[&str]) -> Manifest {
+        let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        build_manifest(
+            "00000000-0000-0000-0000-000000000001",
+            &"a".repeat(40),
+            "test",
+            "",
+            &[],
+            &[],
+            "acc",
+            1,
+            run,
+            &expected,
+            Vec::new(),
+        )
+    }
+
+    /// EE-1 collection fidelity (task 1.4 correction, REQ-UVE-009): libtest
+    /// prints an ignore reason after the outcome (`test NAME ... ignored,
+    /// reason`); the collector must attribute such a line to its identity.
+    /// Before the fix the line was unparsed, the summary said `4 ignored`,
+    /// and the whole manifest failed completeness.
+    #[test]
+    fn ignored_lines_with_reasons_are_collected() {
+        let run = "test tests::a ... ok\ntest tests::b ... ignored, this test is a placeholder\ntest tests::c ... ignored, skipped on this platform\ntest result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let m = manifest(run, &["tests::a", "tests::b", "tests::c"]);
+        assert!(
+            m.issues.iter().all(|issue| !issue.contains("count mismatch")),
+            "ignored-with-reason lines must pair with the summary: {:?}",
+            m.issues
+        );
+        let ignored: Vec<_> = m.results.iter().filter(|r| r.status == Status::Ignored).collect();
+        assert_eq!(ignored.len(), 2, "{:?}", m.issues);
+        assert!(m.complete, "{:?}", m.issues);
+    }
+
+    /// A FAILed line with a message suffix (custom failure output) keeps the
+    /// section failed — the collector never upgrades an outcome it cannot
+    /// fully parse.
+    #[test]
+    fn failed_lines_with_suffixes_stay_failed() {
+        let run = "test tests::a ... FAILED, panic captured\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let m = manifest(run, &["tests::a"]);
+        assert!(
+            m.results.iter().any(|r| r.identity == "tests::a" && r.status == Status::Failed),
+            "the FAILed identity must be attributed: {:?}",
+            m.results
+        );
+        assert_eq!(m.counts.failed, 1);
+        assert!(!m.evidence_ok || m.issues.iter().any(|issue| issue.contains("failed")), "{:?}", m.issues);
     }
 }

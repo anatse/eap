@@ -160,13 +160,16 @@ pub fn execution_config_hash(execution_config: &Value) -> String {
     canonical_hash(&[(name.as_str(), value)])
 }
 
-/// The verification workload identity hash (REQ-UVE-004): candidate SHA +
-/// the sorted, deduplicated set of test identities + the execution
-/// configuration hash. Scenario identity is not an input: two scenarios
-/// bound to the same checks produce one workload.
-pub fn workload_identity_hash(candidate_sha: &str, test_identities: &[String], execution_config_hash: &str) -> String {
+/// The verification workload identity hash (REQ-UVE-004): repository +
+/// candidate SHA + the sorted, deduplicated set of test identities + the
+/// execution configuration hash. The repository scopes the durable intent:
+/// two repositories declaring the same checks never share an intent. The
+/// scenario identity is not an input: two scenarios bound to the same checks
+/// produce one workload.
+pub fn workload_identity_hash(repo_id: &str, candidate_sha: &str, test_identities: &[String], execution_config_hash: &str) -> String {
     let identities = sorted_identities(test_identities);
     canonical_hash(&[
+        ("repo_id", repo_id.to_string()),
         ("candidate_sha", candidate_sha.to_string()),
         ("execution_config_hash", execution_config_hash.to_string()),
         ("test_identities", serde_json::to_string(&identities).expect("identities serialization")),
@@ -382,6 +385,11 @@ impl VerificationIntentRepository {
             return Ok(false);
         }
         let now = chrono::Utc::now();
+        let repo_id: String = sqlx::query_scalar("SELECT repo_id::text FROM verification_workload_intent WHERE workload_hash = $1")
+            .bind(workload_hash)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| sqlx::Error::RowNotFound)?;
         let expired: Vec<(String, String)> = sqlx::query_as(
             "SELECT identity, config_hash FROM verification_identity_reservation WHERE workload_hash = $1 AND state = 'reserved' AND lease_expires_at <= $2",
         )
@@ -390,7 +398,7 @@ impl VerificationIntentRepository {
         .fetch_all(&self.pool)
         .await?;
         for (identity, config_hash) in expired {
-            self.release_reconciled(&identity, &config_hash, workload_hash).await?;
+            self.release_reconciled(&repo_id, &identity, &config_hash, workload_hash).await?;
         }
         Ok(true)
     }
@@ -400,7 +408,8 @@ impl VerificationIntentRepository {
     /// identities held by another workload (live lease) or awaiting
     /// reconciliation (expired foreign lease) are reported back, never taken
     /// silently.
-    pub async fn reserve_identities(&self, workload_hash: &str, config_hash: &str, identities: &[String], lease_seconds: i64) -> Result<ReservationOutcome, sqlx::Error> {
+    pub async fn reserve_identities(&self, repo_id: &str, workload_hash: &str, config_hash: &str, identities: &[String], lease_seconds: i64) -> Result<ReservationOutcome, sqlx::Error> {
+        let repo = uuid::Uuid::parse_str(repo_id).map_err(|error| sqlx::Error::Configuration(error.into()))?;
         // Lease timestamps come from this process's own clock everywhere:
         // mixing Postgres `now()` with Rust comparisons broke on clock drift
         // between the database container and the host (found live).
@@ -417,8 +426,9 @@ impl VerificationIntentRepository {
             // which sees the winner's row (found live: a SELECT-then-INSERT
             // raced into a duplicate-key failure under concurrent plans).
             let inserted = sqlx::query(
-                "INSERT INTO verification_identity_reservation (identity, config_hash, workload_hash, lease_expires_at) VALUES ($1, $2, $3, $4) ON CONFLICT (identity, config_hash) DO NOTHING",
+                "INSERT INTO verification_identity_reservation (repo_id, identity, config_hash, workload_hash, lease_expires_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (repo_id, identity, config_hash) DO NOTHING",
             )
+            .bind(repo)
             .bind(&identity)
             .bind(config_hash)
             .bind(workload_hash)
@@ -428,8 +438,9 @@ impl VerificationIntentRepository {
             .rows_affected();
             let kind = if inserted == 0 {
                 let existing: Option<ReservationRow> = sqlx::query_as(
-                    "SELECT workload_hash, lease_expires_at, state FROM verification_identity_reservation WHERE identity = $1 AND config_hash = $2 FOR UPDATE",
+                    "SELECT workload_hash, lease_expires_at, state FROM verification_identity_reservation WHERE repo_id = $1 AND identity = $2 AND config_hash = $3 FOR UPDATE",
                 )
+                .bind(repo)
                 .bind(&identity)
                 .bind(config_hash)
                 .fetch_optional(&mut *tx)
@@ -450,9 +461,10 @@ impl VerificationIntentRepository {
                 // Our own renewal, or the takeover of a foreign released
                 // (reconciled) row: the row is updated in place, the owner
                 // simply changes.
-                sqlx::query("UPDATE verification_identity_reservation SET workload_hash = $1, state = 'reserved', lease_expires_at = $2, updated_at = now() WHERE identity = $3 AND config_hash = $4")
+                sqlx::query("UPDATE verification_identity_reservation SET workload_hash = $1, state = 'reserved', lease_expires_at = $2, updated_at = now() WHERE repo_id = $3 AND identity = $4 AND config_hash = $5")
                     .bind(workload_hash)
                     .bind(new_lease)
+                    .bind(repo)
                     .bind(&identity)
                     .bind(config_hash)
                     .execute(&mut *tx)
@@ -474,12 +486,15 @@ impl VerificationIntentRepository {
     /// executed result from a live lease held by another workload).
     pub async fn identity_reservation_state(
         &self,
+        repo_id: &str,
         identity: &str,
         config_hash: &str,
     ) -> Result<Option<String>, sqlx::Error> {
+        let repo = uuid::Uuid::parse_str(repo_id).map_err(|error| sqlx::Error::Configuration(error.into()))?;
         let row: Option<(String,)> = sqlx::query_as(
-            "SELECT state FROM verification_identity_reservation WHERE identity = $1 AND config_hash = $2",
+            "SELECT state FROM verification_identity_reservation WHERE repo_id = $1 AND identity = $2 AND config_hash = $3",
         )
+        .bind(repo)
         .bind(identity)
         .bind(config_hash)
         .fetch_optional(&self.pool)
@@ -490,12 +505,14 @@ impl VerificationIntentRepository {
     /// Reconcile a foreign expired reservation after its actual execution
     /// state has been established (REQ-UVE-007): the fence advances, the
     /// reservation is released, and only then can it be re-reserved.
-    pub async fn release_reconciled(&self, identity: &str, config_hash: &str, reconciled_workload: &str) -> Result<bool, sqlx::Error> {
+    pub async fn release_reconciled(&self, repo_id: &str, identity: &str, config_hash: &str, reconciled_workload: &str) -> Result<bool, sqlx::Error> {
+        let repo = uuid::Uuid::parse_str(repo_id).map_err(|error| sqlx::Error::Configuration(error.into()))?;
         let now = chrono::Utc::now();
         let result = sqlx::query(
-            "UPDATE verification_identity_reservation SET workload_hash = $1, state = 'released', updated_at = now() WHERE identity = $2 AND config_hash = $3 AND lease_expires_at <= $4",
+            "UPDATE verification_identity_reservation SET workload_hash = $1, state = 'released', updated_at = now() WHERE repo_id = $2 AND identity = $3 AND config_hash = $4 AND lease_expires_at <= $5",
         )
         .bind(reconciled_workload)
+        .bind(repo)
         .bind(identity)
         .bind(config_hash)
         .bind(now)

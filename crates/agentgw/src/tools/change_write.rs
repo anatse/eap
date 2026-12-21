@@ -289,7 +289,8 @@ impl AgentGateway {
         // Fence the dispatch: the workloads are durably `queued` before any
         // Job exists, so a concurrent plan reports them as held (REQ-UVE-007)
         // instead of dispatching the same identities twice.
-        let workload_hashes = acceptance_workload_hashes(sha.as_str(), &checks, &missing);
+        let repo_uuid = repo_id.as_uuid().to_string();
+        let workload_hashes = acceptance_workload_hashes(&repo_uuid, sha.as_str(), &checks, &missing);
         metadata::verification_planner::VerificationPlanner::new(self.db_pool.clone())
             .transition_workloads(&workload_hashes, &["planned"], "queued")
             .await;
@@ -1048,25 +1049,30 @@ impl AgentGateway {
                 Ok(output) => output.logs.clone(),
                 Err(error) => error.to_string(),
             };
-            // EE-1 task 1.3: trusted ingestion is a property of every runner,
-            // not only the Kubernetes one — the same platform-collected log
-            // becomes the same trusted verification manifest (task 1.2).
-            if let Ok(output) = &result
-                && let Some(ingestion) = crate::verification_ingestion::ingest(execution_id, sha.as_str(), image, &output.logs, &commands)
-            {
-                let row = metadata::VerificationManifestRow {
-                    execution_id,
-                    candidate_sha: sha.to_string(),
-                    manifest: ingestion.manifest_json.clone(),
-                    manifest_sha256: ingestion.manifest_sha256.clone(),
-                    completeness: ingestion.completeness,
-                    authenticity: ingestion.authenticity,
-                    provenance: ingestion.provenance,
-                    independence_residual: ingestion.independence_residual.clone(),
-                };
-                if let Err(error) = execution_repository.store_verification_manifest(&row).await {
-                    tracing::warn!(error = %error, execution = %execution_id, "failed to store the verification manifest");
+            // EE-1 collection correction (REQ-UVE-001/002): trusted ingestion
+            // is a property of every runner, not only the Kubernetes one —
+            // the same platform-collected log becomes the same trusted
+            // verification manifest (task 1.2). The complete log is also
+            // durably stored: evidence ingestion and later diagnosis consume
+            // the same bytes (this runner branch is platform code and emits
+            // no credentials).
+            if let Ok(output) = &result {
+                if let Some(ingestion) = crate::verification_ingestion::ingest(execution_id, sha.as_str(), image, &output.logs, &commands) {
+                    let row = metadata::VerificationManifestRow {
+                        execution_id,
+                        candidate_sha: sha.to_string(),
+                        manifest: ingestion.manifest_json.clone(),
+                        manifest_sha256: ingestion.manifest_sha256.clone(),
+                        completeness: ingestion.completeness,
+                        authenticity: ingestion.authenticity,
+                        provenance: ingestion.provenance,
+                        independence_residual: ingestion.independence_residual.clone(),
+                    };
+                    if let Err(error) = execution_repository.store_verification_manifest(&row).await {
+                        tracing::warn!(error = %error, execution = %execution_id, "failed to store the verification manifest");
+                    }
                 }
+                self.store_execution_log(repo_id, execution_id, &output.logs).await;
             }
             let diagnostics = truncate_validation_logs(diagnostics, Self::LOG_BYTE_LIMIT);
             if let Err(error) = execution_repository.finish(execution_id, lease_token, terminal_status, &diagnostics).await {
@@ -1777,7 +1783,7 @@ fn acceptance_workload_material(sha: &str, identities: &[String], checks: &[meta
 }
 
 /// The durable workload hashes of the identities a dispatch will run (D-3).
-fn acceptance_workload_hashes(sha: &str, checks: &[metadata::verification_planner::RequiredCheck], identities: &[String]) -> Vec<String> {
+fn acceptance_workload_hashes(repo_id: &str, sha: &str, checks: &[metadata::verification_planner::RequiredCheck], identities: &[String]) -> Vec<String> {
     let mut groups: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for identity in identities {
         if let Some(check) = checks.iter().find(|check| check.identity == *identity) {
@@ -1789,7 +1795,7 @@ fn acceptance_workload_hashes(sha: &str, checks: &[metadata::verification_planne
     }
     groups
         .into_iter()
-        .map(|(config_hash, identities)| metadata::verification_identity::workload_identity_hash(sha, &identities, &config_hash))
+        .map(|(config_hash, identities)| metadata::verification_identity::workload_identity_hash(repo_id, sha, &identities, &config_hash))
         .collect()
 }
 

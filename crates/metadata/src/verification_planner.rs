@@ -107,7 +107,7 @@ impl VerificationPlanner {
 
         for (config_hash, group_checks) in groups {
             let identities: Vec<String> = group_checks.iter().map(|c| c.identity.clone()).collect();
-            let workload_hash = workload_identity_hash(candidate_sha, &identities, &config_hash);
+            let workload_hash = workload_identity_hash(repo_id, candidate_sha, &identities, &config_hash);
 
             // Open or reuse the durable intent for this workload (REQ-UVE-004:
             // repeated compatible requests reuse the same intent, no second
@@ -153,7 +153,7 @@ impl VerificationPlanner {
             // Atomically reserve individual identities (REQ-UVE-004).
             let reservation = self
                 .repo
-                .reserve_identities(&workload_hash, &config_hash, &identities, 600)
+                .reserve_identities(repo_id, &workload_hash, &config_hash, &identities, 600)
                 .await?;
 
             // Split held_elsewhere into reused (executed/trusted) vs
@@ -164,7 +164,7 @@ impl VerificationPlanner {
             for identity in &reservation.held_elsewhere {
                 match self
                     .repo
-                    .identity_reservation_state(identity, &config_hash)
+                    .identity_reservation_state(repo_id, identity, &config_hash)
                     .await?
                 {
                     Some(state) if state == "executed" => {
