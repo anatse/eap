@@ -307,6 +307,7 @@
     <include file="0274-sdc-proposal-import-work.sql" relativeToChangelogFile="true"/>
     <include file="0275-sdc-run-execution-plan.sql" relativeToChangelogFile="true"/>
     <include file="0276-sdc-line-check-projection.sql" relativeToChangelogFile="true"/>
+    <include file="0277-sdc-snapshot-sources.sql" relativeToChangelogFile="true"/>
     <include file="0276-ai-review-fix-attempt-generation.sql" relativeToChangelogFile="true"/>
     <include file="0277-validation-execution-log-blob.sql" relativeToChangelogFile="true"/>
     <include file="0278-identity-repo-scope.sql" relativeToChangelogFile="true"/>

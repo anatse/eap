@@ -624,9 +624,73 @@ impl AgentGateway {
                 .map_err(|error| McpError::internal_error(format!("failed to resolve selected branch: {error}"), None))?
                 .into_iter().find(|reference| reference.name == target_ref).map(|reference| reference.target)
                 .ok_or_else(|| McpError::invalid_request(format!("selected branch {target_ref:?} does not exist in repository {repo_id}"), None))?;
-            inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: sha.to_string(), target_ref });
+            let sources = self.resolve_snapshot_sources(repo_id, &sha, &target_ref, &params.slug, parts, claims, kind, tool).await?;
+            inputs.push(spec::ChangeSnapshotInput { repo_id, base_sha: sha.to_string(), target_ref, sources });
         }
         Ok(inputs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_snapshot_sources(
+        &self,
+        declaring_repo_id: RepoId,
+        declaring_sha: &common::Oid,
+        declaring_ref: &str,
+        slug: &str,
+        parts: &http::request::Parts,
+        claims: &auth::Claims,
+        kind: auth::pat::TokenKind,
+        tool: &'static str,
+    ) -> Result<Vec<spec::ChangeSnapshotSourceInput>, McpError> {
+        let bytes = self.git_backend.read_blob_at_path(declaring_repo_id, declaring_sha.clone(), "architecture.yaml").await
+                    .map_err(|error| McpError::internal_error(format!("failed to read architecture.yaml for snapshot: {error}"), None))?;
+                let Some(bytes) = bytes else { return Ok(Vec::new()); };
+                let content = std::str::from_utf8(&bytes).map_err(|error| McpError::invalid_request(format!("architecture.yaml is not valid UTF-8: {error}"), None))?;
+                let model = architecture::parse(content).map_err(|error| McpError::invalid_request(format!("architecture.yaml cannot pin snapshot sources: {error}"), None))?;
+                let source_org_id = self.metadata.get_repository(declaring_repo_id).await
+            .map_err(|error| McpError::internal_error(format!("failed to resolve architecture repository organization: {error}"), None))?.org_id;
+        let mut sources = Vec::new();
+                for environment in &model.environments {
+                    for (layer_index, source) in environment.sources.iter().enumerate() {
+                    let source_repo_id = match &source.repo {
+                        Some(path) => {
+                            let path = common::RepoPath::new(path).map_err(|error| McpError::invalid_request(format!("invalid architecture source repository path: {error}"), None))?;
+                            self.metadata.resolve_path(path, source_org_id).await
+                                .map_err(|error| McpError::invalid_request(format!("failed to resolve architecture source repository: {error}"), None))?
+                        }
+                        None => declaring_repo_id,
+                    };
+                    if source_repo_id != declaring_repo_id {
+                        self.authorize_and_record(parts, claims, kind, ToolCall { repo_id: source_repo_id, action: Action::Read, tool, path: None, resource_ref: slug }).await?;
+                    }
+                    let refs = self.git_backend.list_refs(source_repo_id).await
+                        .map_err(|error| McpError::internal_error(format!("failed to list architecture source refs: {error}"), None))?;
+                    let (source_ref, source_sha) = match &source.git_ref {
+                        Some(requested) => {
+                            let candidates = [format!("refs/heads/{requested}"), format!("refs/tags/{requested}"), requested.to_owned()];
+                            if let Some(found) = candidates.iter().find_map(|candidate| refs.iter().find(|reference| &reference.name == candidate)) {
+                                (found.name.clone(), found.target.clone())
+                            } else {
+                                let sha = common::Oid::new(requested.clone()).map_err(|_| McpError::invalid_request(format!("architecture source ref {requested:?} does not exist"), None))?;
+                                (format!("sha:{sha}"), sha)
+                            }
+                        }
+                        None if source_repo_id == declaring_repo_id => (declaring_ref.to_owned(), declaring_sha.clone()),
+                        None => {
+                            let head = self.git_backend.resolve_head(source_repo_id).await
+                                .map_err(|error| McpError::internal_error(format!("failed to resolve architecture source default branch: {error}"), None))?
+                                .ok_or_else(|| McpError::invalid_request(format!("architecture source repository {source_repo_id} has no default branch"), None))?;
+                            let branch = if head.starts_with("refs/heads/") { head } else { format!("refs/heads/{}", head.trim_start_matches("refs/heads/")) };
+                            let found = refs.iter().find(|reference| reference.name == branch)
+                                .ok_or_else(|| McpError::invalid_request(format!("architecture source ref {branch:?} disappeared while snapshotting"), None))?;
+                            (found.name.clone(), found.target.clone())
+                        }
+                    };
+                    sources.push(spec::ChangeSnapshotSourceInput { environment_name: environment.name.clone(), layer_index: layer_index as i32, path: source.path.clone(), repo_id: source_repo_id, source_ref, sha: source_sha.to_string() });
+                    }
+                }
+                sources.sort_by(|a, b| (&a.environment_name, a.layer_index, &a.path, a.repo_id.to_string(), &a.source_ref, &a.sha).cmp(&(&b.environment_name, b.layer_index, &b.path, b.repo_id.to_string(), &b.source_ref, &b.sha)));
+                Ok(sources)
     }
 
     pub(crate) async fn preview_spec_change_snapshot_impl(&self, params: SpecChangeSnapshotParams, parts: http::request::Parts) -> Result<Json<serde_json::Value>, McpError> {
@@ -636,7 +700,7 @@ impl AgentGateway {
             "slug": params.slug,
             "line_key": params.line_key.as_deref().unwrap_or("legacy"),
             "targets": inputs.into_iter().map(|input| serde_json::json!({
-                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha
+                "repo_id": input.repo_id.as_uuid(), "ref": input.target_ref, "sha": input.base_sha, "sources": input.sources.iter().map(|source| serde_json::json!({"environment": source.environment_name, "layer_index": source.layer_index, "path": source.path, "repo_id": source.repo_id.as_uuid(), "ref": source.source_ref, "sha": source.sha})).collect::<Vec<_>>()
             })).collect::<Vec<_>>()
         })))
     }
