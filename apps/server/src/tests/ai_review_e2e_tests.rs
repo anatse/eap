@@ -226,7 +226,17 @@ async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_t
     use base64::Engine as _;
     use metadata::agent_run_path_policy::{AgentRunPathPolicyRepository, PostgresAgentRunPathPolicyRepository};
 
-    let f = fixture(10_000_000).await;
+    let mut f = fixture(10_000_000).await;
+    let original_head = common::Oid::new(f.head.clone()).unwrap();
+    let registry = b"tasks:\n  - id: status-messages\n    type: test\n    command: [sh, -c, 'exit 1']\n    paths: [a.rs]\n";
+    let task_graph_tree = f.state.git_backend.write_tree_with_files(f.repo, original_head.clone(), &[git::FileOp::Write {
+        path: ".platform/tasks.yaml".into(), mode: git::FileMode::Regular, content: registry.to_vec(),
+    }]).await.unwrap();
+    let task_graph_head = f.state.git_backend.create_commit(f.repo, task_graph_tree, std::slice::from_ref(&original_head), git::Signature {
+        name: "T".into(), email: "t@example.invalid".into(),
+    }, "declare failing check").await.unwrap();
+    f.state.git_backend.update_ref(f.repo, "refs/heads/feature", original_head, task_graph_head.clone()).await.unwrap();
+    f.head = task_graph_head.to_string();
     let owner = "review-fix-test-owner";
     sqlx::query("UPDATE ai_review_rule SET follow_up_tasks = true, auto_fix_categories = ARRAY['correctness'] WHERE repo_id = $1")
         .bind(f.repo.as_uuid()).execute(&f.pool).await.unwrap();
@@ -347,6 +357,24 @@ async fn a_bound_review_fix_rechecks_policy_and_merge_base_before_writing_only_t
     assert!(stale_head.to_string().contains("head or merge base changed"), "{stale_head}");
     assert_eq!(feature().await.unwrap(), old_base);
     f.state.git_backend.update_ref(f.repo, "refs/heads/feature", old_base.clone(), old_head).await.unwrap();
+
+    let execution_id = Uuid::new_v4();
+    let executions = metadata::PostgresValidationExecutionRepository::new(f.pool.clone());
+    executions.reserve(metadata::NewValidationExecution {
+        id: execution_id, repo_id: f.repo, subject: "fixture-verifier".into(), agent_run_id: None,
+        implementation_sha: f.head.clone(),
+        manifest: serde_json::json!({ "commands": [{"id":"status-messages", "task_type":"test", "command":["sh", "-c", "exit 1"]}] }),
+        idempotency_key: format!("declared-check:{execution_id}"), runner: "local".into(),
+        deadline_at: Some(chrono::Utc::now() + chrono::Duration::minutes(1)),
+    }, 1).await.unwrap();
+    let lease = executions.claim(execution_id, 60).await.unwrap().unwrap();
+    assert!(executions.finish(execution_id, lease.lease_token, "failed",
+        "TASK_RESULT id=status-messages type=test status=started ts=1\nTASK_RESULT id=status-messages type=test status=failure exit_code=1 ts=2\n",
+    ).await.unwrap());
+    sqlx::query("UPDATE ai_review_finding SET confirmed_at = NULL, confirmed_by = NULL WHERE comment_id = $1")
+        .bind(comment).execute(&f.pool).await.unwrap();
+    sqlx::query("UPDATE ai_review_fix_attempt SET evidence_execution_id = $2 WHERE agent_run_id = $1")
+        .bind(run_id).bind(execution_id).execute(&f.pool).await.unwrap();
 
     let applied = apply().await;
     let commit = applied["result"]["structuredContent"]["commit"].as_str().unwrap_or_else(|| panic!("{applied}"));
