@@ -72,7 +72,7 @@ mod planner_tests {
             &json!({"sandbox": "isolated"}),
         );
         let config_hash = execution_config_hash(&json!({"image": "rust-validation"}));
-        let workload = workload_identity_hash("a".repeat(40).as_str(), &["x-t1".to_string()], &config_hash);
+        let workload = workload_identity_hash(&repo_id, "a".repeat(40).as_str(), &["x-t1".to_string()], &config_hash);
         repository
             .open_intent(
                 &repo_id,
@@ -86,7 +86,7 @@ mod planner_tests {
             .await
             .unwrap();
         repository
-            .reserve_identities(&workload, &config_hash, &["x-t1".to_string()], 600)
+            .reserve_identities(&repo_id, &workload, &config_hash, &["x-t1".to_string()], 600)
             .await
             .unwrap();
         repository
@@ -123,11 +123,13 @@ mod planner_tests {
         );
         let config_hash = execution_config_hash(&json!({"image": "rust-validation"}));
         let workload_a = workload_identity_hash(
+            &repo_id,
             "a".repeat(40).as_str(),
             &["p-t1".to_string(), "p-t2".to_string(), "p-t3".to_string()],
             &config_hash,
         );
         let workload_b = workload_identity_hash(
+            &repo_id,
             "a".repeat(40).as_str(),
             &["p-t2".to_string(), "p-t3".to_string(), "p-t4".to_string()],
             &config_hash,
@@ -245,7 +247,7 @@ mod planner_tests {
             &json!({"sandbox": "isolated"}),
         );
         let config_hash = execution_config_hash(&json!({"image": "rust-validation"}));
-        let workload = workload_identity_hash("a".repeat(40).as_str(), &["s-t1".to_string()], &config_hash);
+        let workload = workload_identity_hash(&repo_id, "a".repeat(40).as_str(), &["s-t1".to_string()], &config_hash);
         repository
             .open_intent(
                 &repo_id,
@@ -259,7 +261,7 @@ mod planner_tests {
             .await
             .unwrap();
         repository
-            .reserve_identities(&workload, &config_hash, &["s-t1".to_string()], 600)
+            .reserve_identities(&repo_id, &workload, &config_hash, &["s-t1".to_string()], 600)
             .await
             .unwrap();
 
@@ -311,7 +313,7 @@ mod planner_tests {
         assert_eq!(plan_a.workloads[0].workload_hash, plan_b.workloads[0].workload_hash);
         assert_eq!(plan_a.workloads[0].reserved, vec!["k-t1".to_string(), "k-t2".to_string()]);
         let config_hash = execution_config_hash(&json!({"image": "rust-validation"}));
-        let workload = workload_identity_hash(&candidate, &["k-t1".to_string(), "k-t2".to_string()], &config_hash);
+        let workload = workload_identity_hash(&repo_id, &candidate, &["k-t1".to_string(), "k-t2".to_string()], &config_hash);
         let intent = repository.get(&workload).await.unwrap();
         assert_eq!(intent.attempt, 1, "one execution, no second attempt");
     }

@@ -189,6 +189,20 @@ pub enum CancelOutcome {
 pub struct ValidationExecutionView {
     pub summary: ValidationExecutionSummary,
     pub logs: String,
+    /// The durable full-log binding in BlobStore (`None` for executions that
+    /// ended before the collection correction, and while a Job is running).
+    pub log_blob: Option<ValidationExecutionLogBlob>,
+}
+
+/// The durable full-log binding of one execution (EE-1 collection
+/// correction): the complete, secret-masked collected output lives in
+/// BlobStore under `key`, bound by digest and size; diagnostics in the row
+/// stay bounded and are display-only.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ValidationExecutionLogBlob {
+    pub key: String,
+    pub sha256: String,
+    pub size: i64,
 }
 
 pub struct PostgresValidationExecutionRepository {
@@ -651,7 +665,50 @@ impl PostgresValidationExecutionRepository {
             .fetch_one(&self.pool)
             .await
             .map_err(db_error)?;
-        Ok(ValidationExecutionView { summary, logs })
+        let log_blob = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT log_blob_key, log_blob_sha256, log_blob_size FROM validation_execution WHERE id = $1 AND repo_id = $2 AND log_blob_key IS NOT NULL",
+        )
+        .bind(id)
+        .bind(repo_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?
+        .map(|(key, sha256, size)| ValidationExecutionLogBlob { key, sha256, size });
+        Ok(ValidationExecutionView { summary, logs, log_blob })
+    }
+
+    /// Bind the durable full-log blob of one execution (EE-1 collection
+    /// correction). Idempotent: a retry with the same binding is a no-op; a
+    /// different binding for a stored execution is refused — historical logs
+    /// are never rewritten.
+    pub async fn attach_execution_log(&self, id: Uuid, key: &str, sha256: &str, size: i64) -> Result<()> {
+        if !sha256.chars().all(|c| c.is_ascii_hexdigit()) || sha256.len() != 64 || key.is_empty() || size < 0 {
+            return Err(Error::InvalidInput("invalid validation execution log binding".into()));
+        }
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let existing: Option<(Option<String>, Option<String>, Option<i64>)> =
+            sqlx::query_as("SELECT log_blob_key, log_blob_sha256, log_blob_size FROM validation_execution WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        match existing {
+            None => return Err(Error::NotFound(format!("validation execution {id}"))),
+            Some((None, None, None)) => {
+                sqlx::query("UPDATE validation_execution SET log_blob_key = $2, log_blob_sha256 = $3, log_blob_size = $4, updated_at = now() WHERE id = $1")
+                    .bind(id)
+                    .bind(key)
+                    .bind(sha256)
+                    .bind(size)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+            }
+            Some((existing_key, existing_sha, _)) if existing_key.as_deref() == Some(key) && existing_sha.as_deref() == Some(sha256) => {}
+            Some(_) => return Err(Error::Conflict("validation execution log is already bound to a different blob".into())),
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
     }
 
     /// Ask for the end of an execution of `repo_id` (durable-validation-runtime 2.4). A queued one ends at once: nobody has leased it,

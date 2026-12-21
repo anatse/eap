@@ -306,6 +306,12 @@ impl AgentGateway {
         };
         let logs = format!("{logs}{reason}\n[pod-status]\n{pod_status}");
         let logs = logs.replace(pat_token, "[REDACTED]").replace(clone_url, "[REDACTED]");
+        // EE-1 collection correction (REQ-UVE-001/002): the complete
+        // secret-masked output is durably stored before any truncation —
+        // evidence ingestion and later diagnosis always see the same bytes.
+        // Storage failure degrades to a warning: the validation outcome and
+        // the bounded diagnostics path below are unaffected.
+        self.store_execution_log(repo_id, execution_id, &logs).await;
         // EE-1 task 1.2: trusted ingestion — build the verification manifest
         // from the platform-collected log (before truncation), bind it to the
         // execution record. Storage failure degrades to a warning: the text
@@ -360,6 +366,48 @@ impl AgentGateway {
             reused_identities: Vec::new(),
             source_execution_ids: Vec::new(),
         })
+    }
+
+    /// EE-1 collection correction: durably store the complete collected
+    /// output of one execution in BlobStore and bind it to the execution
+    /// record. Separation of concerns by design — evidence ingestion consumes
+    /// the same bytes in memory, the row's diagnostics stay bounded and are
+    /// display-only, and this binding is the durable, digest-verified copy.
+    /// Best-effort: a storage failure never changes the validation outcome.
+    pub(crate) async fn store_execution_log(&self, repo_id: RepoId, execution_id: Uuid, logs: &str) {
+        if logs.is_empty() {
+            return;
+        }
+        let key = format!("validation-logs/{repo_id}/{execution_id}.log");
+        let digest = sha2::Sha256::digest(logs.as_bytes());
+        let sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let size = logs.len() as i64;
+        let bytes = Bytes::from(logs.as_bytes().to_vec());
+        let body = Box::pin(stream::once(async move { Ok::<Bytes, std::io::Error>(bytes) })) as storage::ByteStream;
+        if let Err(error) = self.blob_store.put_stream(&key, body).await {
+            tracing::warn!(%error, %execution_id, "failed to store the full validation log blob");
+            return;
+        }
+        let stored = match self.blob_store.stat(&key).await {
+            Ok(meta) => meta,
+            Err(error) => {
+                tracing::warn!(%error, %execution_id, "failed to stat the stored validation log blob");
+                let _ = self.blob_store.delete(&key).await;
+                return;
+            }
+        };
+        if stored.size != logs.len() as u64 {
+            tracing::warn!(%execution_id, expected = logs.len(), actual = stored.size, "stored validation log blob size mismatch; removing it");
+            let _ = self.blob_store.delete(&key).await;
+            return;
+        }
+        if let Err(error) = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone())
+            .attach_execution_log(execution_id, &key, &sha256, size)
+            .await
+        {
+            tracing::warn!(%error, %execution_id, "failed to bind the validation log blob to the execution record");
+            let _ = self.blob_store.delete(&key).await;
+        }
     }
 }
 

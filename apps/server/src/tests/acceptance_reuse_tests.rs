@@ -10,6 +10,10 @@ struct ReuseCase<'a> {
     /// Task 1.3: when set, every dispatched Job waits until the gate opens —
     /// lets a test pin the interleaving of concurrent acceptance requests.
     gate: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Task 1.5 (collection correction): padding lines appended to the
+    /// runner's collected log, to exercise logs larger than the bounded
+    /// diagnostics.
+    log_padding_lines: usize,
 }
 
 struct ReuseFixture {
@@ -42,6 +46,7 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
     let jobs: Arc<std::sync::Mutex<Vec<(String, Vec<Vec<String>>)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = jobs.clone();
     let gate = case.gate.clone();
+    let case_log_padding = case.log_padding_lines;
     state.validation_job_runner = Some(Arc::new(move |sha: String, _image: String, commands: Vec<agentgw::ValidationCommand>| {
         // Task ids for the enumeration markers, in dispatch order.
         let tasks: Vec<(String, Vec<String>)> = commands
@@ -68,6 +73,9 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
             }
             logs += &format!("test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n");
             logs += &format!("TASK_RESULT id={id} status=success exit_code=0 ts=1\n");
+        }
+        for line in 0..case_log_padding {
+            logs += &format!("[padding-{line:06}] {}\n", "x".repeat(120));
         }
         let gate = gate.clone();
         Box::pin(async move {
@@ -315,6 +323,7 @@ async fn run_required_acceptance_with_full_suite_coverage_creates_no_job() {
         requirement_id: "REQ-ACC-001",
         verification_context: "ci/acc-one",
         gate: None,
+        log_padding_lines: 0,
     }).await;
 
     let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
@@ -387,6 +396,7 @@ async fn run_required_acceptance_with_partial_suite_coverage_runs_only_missing_t
         requirement_id: "REQ-ACC-002",
         verification_context: "ci/acc-two",
         gate: None,
+        log_padding_lines: 0,
     }).await;
 
     let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request).await;
@@ -481,6 +491,7 @@ async fn concurrent_acceptance_requests_with_identical_obligations_share_one_exe
         requirement_id: "REQ-ACC-003",
         verification_context: "ci/acc-one",
         gate: None,
+        log_padding_lines: 0,
     }).await;
     let keys = scenario_keys(spec_text, "REQ-ACC-003");
     assert_eq!(keys.len(), 2);
@@ -543,6 +554,7 @@ async fn overlapping_acceptance_request_withholds_held_identities_and_reuses_the
         requirement_id: "REQ-ACC-004",
         verification_context: "ci/acc-ov",
         gate: Some(gate_rx),
+        log_padding_lines: 0,
     }).await;
     let keys = scenario_keys(spec_text, "REQ-ACC-004");
     let (agent_b, session_b, mut request_b) = extra_agent(&f, "overlapping acceptance agent").await;
@@ -616,6 +628,7 @@ async fn expired_foreign_lease_blocks_redispatch_until_reconciliation() {
         requirement_id: "REQ-ACC-005",
         verification_context: "ci/acc-one",
         gate: None,
+        log_padding_lines: 0,
     }).await;
 
     // A foreign workload owns the obligation, its lease has expired, and no
@@ -625,7 +638,7 @@ async fn expired_foreign_lease_blocks_redispatch_until_reconciliation() {
     );
     // A real workload hash: the column carries a hash check constraint.
     let foreign_workload = metadata::verification_identity::workload_identity_hash(
-        &f.sha, &["acc::tests::exp_one".to_owned()], &config_hash,
+        &f.repo_id.as_uuid().to_string(), &f.sha, &["acc::tests::exp_one".to_owned()], &config_hash,
     );
     sqlx::query(
         "INSERT INTO verification_workload_intent (workload_hash, repo_id, candidate_sha, test_identities, execution_config, execution_config_hash, build_identity_hash, state) \
@@ -638,10 +651,11 @@ async fn expired_foreign_lease_blocks_redispatch_until_reconciliation() {
     .bind("0".repeat(64))
     .execute(&f.pool).await.unwrap();
     sqlx::query(
-        "INSERT INTO verification_identity_reservation (identity, config_hash, workload_hash, state, lease_expires_at) \
-         VALUES ('acc::tests::exp_one', $1, $2, 'reserved', $3)",
+        "INSERT INTO verification_identity_reservation (repo_id, identity, config_hash, workload_hash, state, lease_expires_at) \
+         VALUES ($3, 'acc::tests::exp_one', $1, $2, 'reserved', $4)",
     )
     .bind(&config_hash).bind(&foreign_workload)
+    .bind(f.repo_id.as_uuid())
     .bind(chrono::Utc::now() - chrono::Duration::seconds(3600))
     .execute(&f.pool).await.unwrap();
 
@@ -685,6 +699,7 @@ async fn reuse_fixture_with_suite_manifest(filter: &str, mut manifest_overrides:
         requirement_id: "REQ-ACC-006",
         verification_context: "ci/acc-one",
         gate: None,
+        log_padding_lines: 0,
     }).await;
     // Patch the suite execution's ingested manifest with the overrides.
     if manifest_overrides.is_object() {
@@ -907,4 +922,68 @@ async fn historical_verification_records_are_never_rewritten() {
     let (results,): (i64,) = sqlx::query_as("SELECT count(*) FROM verification_result WHERE execution_id = $1")
         .bind(f.suite_execution_id).fetch_one(&f.pool).await.unwrap();
     assert_eq!(results, original_results, "collected results are never overwritten");
+}
+
+/// EE-1 collection correction (task 1.5, REQ-UVE-001/002): the complete
+/// collected log of an execution — even one that exceeds the bounded
+/// diagnostics — is durably stored in BlobStore and bound to the execution
+/// record with a verified digest and size. Diagnostics stay bounded and are
+/// display-only; the stored log carries the runner's full output, first line
+/// to last.
+#[tokio::test]
+async fn full_validation_log_is_durably_stored_and_bound() {
+    let spec_text = "## ADDED Requirements\n\n### Requirement: Один тест закрывает сценарий\n<!-- id: REQ-ACC-007 -->\n\nПолный лог исполнения сохраняется долговечно и привязывается к записи.\n\n#### Scenario: Только пройденный тест\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-one; command=cargo test --locked -p acc --lib acc::tests::the_one -->\n- **WHEN** acceptance исполняет объявленный тест\n- **THEN** полный лог сохранён в BlobStore с проверкой дайджеста\n";
+    let tasks_yaml = "tasks:\n  - id: acc-one\n    type: test\n    contexts: [ci/acc-one]\n    command: [\"cargo\", \"test\", \"--locked\", \"-p\", \"acc\", \"--lib\", \"acc::tests::the_one\"]\n";
+    let f = acceptance_reuse_fixture(ReuseCase {
+        spec_text,
+        tasks_yaml,
+        // No trusted suite coverage for this identity: the acceptance takes
+        // the physical path, which produces a collected log to store.
+        suite_commands: serde_json::json!([{"id": "acc-other", "command": ["cargo", "test", "--locked", "-p", "acc", "--lib", "acc::tests::other"]}]),
+        results: vec![("acc::tests::other", "passed")],
+        requirement_id: "REQ-ACC-007",
+        verification_context: "ci/acc-one",
+        gate: None,
+        log_padding_lines: 900, // ~110 KiB of collected log: far over the 64 KiB diagnostics bound
+    }).await;
+
+    let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
+    assert!(
+        out["result"]["structuredContent"]["succeeded"].as_bool().unwrap_or(false),
+        "the acceptance must succeed: {out}"
+    );
+    let (exec_id,): (Uuid,) = sqlx::query_as(
+        "SELECT id FROM validation_execution WHERE repo_id = $1 AND implementation_sha = $2 AND id <> $3",
+    )
+    .bind(f.repo_id.as_uuid()).bind(&f.sha).bind(f.suite_execution_id)
+    .fetch_one(&f.pool).await.unwrap();
+
+    let repository = metadata::PostgresValidationExecutionRepository::new(f.pool.clone());
+    let view = repository.view_in_repo(f.repo_id, exec_id).await.unwrap();
+    let blob = view.log_blob.expect("the full collected log must be durably bound to the execution record");
+    assert_eq!(
+        blob.key,
+        format!("validation-logs/{}/{exec_id}.log", f.repo_id.as_uuid()),
+        "the log blob key is repo- and execution-scoped"
+    );
+    assert!(blob.size > 64 * 1024, "this case's collected log exceeds the diagnostics bound: {}", blob.size);
+    assert_eq!(blob.sha256.len(), 64);
+
+    // The stored bytes are the complete output: digest-verified, first and
+    // last content lines present.
+    let stored = storage::read_verified(f.state.blob_store.as_ref(), &blob.key, &blob.sha256, blob.size as u64, (blob.size as u64) + 1)
+        .await
+        .expect("the stored log must match its binding");
+    let stored = String::from_utf8_lossy(&stored).to_string();
+    assert!(stored.contains("VERIFICATION_LIST_BEGIN task=acc-one seq=0"), "the enumeration marker survived: {}..", &stored[..stored.len().min(200)]);
+    assert!(stored.contains("[padding-000000]"), "the head of the padding survived");
+    assert!(stored.contains("[padding-000899]"), "the tail of the padding survived");
+    assert!(stored.contains("test acc::tests::the_one ... ok"), "the test outcome survived");
+
+    // Separation of concerns: the row's diagnostics stay bounded.
+    assert!(
+        view.logs.len() <= 64 * 1024 + 4096,
+        "diagnostics must stay bounded: {}",
+        view.logs.len()
+    );
 }
