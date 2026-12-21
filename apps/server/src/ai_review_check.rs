@@ -227,10 +227,10 @@ pub(crate) fn for_merge_gate(
 fn conclusion(required: bool, outcome: &str, has_failed_scenario: bool) -> CheckConclusion {
     if !required {
         CheckConclusion::Neutral
-    } else if matches!(outcome, "unavailable" | "incomplete") || has_failed_scenario {
-        CheckConclusion::Failure
-    } else {
+    } else if matches!(outcome, "passed" | "findings") && !has_failed_scenario {
         CheckConclusion::Success
+    } else {
+        CheckConclusion::Failure
     }
 }
 
@@ -438,6 +438,8 @@ mod tests {
             conclusion(true, "unavailable", false),
             CheckConclusion::Failure
         );
+        assert_eq!(conclusion(true, "completed", false), CheckConclusion::Failure);
+        assert_eq!(conclusion(true, "unknown", false), CheckConclusion::Failure);
         assert_eq!(
             conclusion(false, "findings", true),
             CheckConclusion::Neutral

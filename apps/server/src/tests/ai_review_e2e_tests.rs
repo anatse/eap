@@ -441,6 +441,7 @@ async fn a_published_run_is_real_model_calls_one_summary_and_a_retry_does_nothin
         .find(|check| check.context == crate::ai_review_check::context(fixture.mr, generation))
         .expect("published review has a Check Run");
     assert_eq!(check.status, metadata::CheckStatus::Completed);
+    assert_eq!(check.details["outcome"], "findings");
     assert_eq!(
         check.conclusion,
         Some(metadata::CheckConclusion::Neutral),

@@ -1237,6 +1237,10 @@ pub(crate) async fn evaluate_merge_gate_for(
         if let Some(details) = review.details.as_object_mut() {
             details.insert("blocking_evidence".into(), serde_json::json!(failures));
         }
+    } else if let Some(review) = gate_checks.iter_mut().find(|check| {
+        check.context == ai_review_check::REQUIRED_CONTEXT && check.status == CheckStatus::Completed
+    }) {
+        review.conclusion = Some(metadata::CheckConclusion::Failure);
     }
     let now = Utc::now();
     let check_state =
@@ -1275,18 +1279,21 @@ pub(crate) async fn evaluate_merge_gate_for(
     {
         let state = match gate_checks.iter().find(|check| check.context == ai_review_check::REQUIRED_CONTEXT) {
             Some(check) if check.status == CheckStatus::Completed && check.conclusion == Some(metadata::CheckConclusion::Success) => {
-                (merge_gate::ObligationState::Satisfied, "the managed AI review completed successfully")
+                let outcome = check.details.get("outcome").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                (merge_gate::ObligationState::Satisfied, format!("the managed AI review outcome is {outcome}"))
             }
             Some(check) if check.status == CheckStatus::Completed => {
-                (merge_gate::ObligationState::Failed, "the managed AI review completed with a non-success conclusion")
+                let outcome = check.details.get("outcome").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+                let reason = check.details.get("reason").and_then(serde_json::Value::as_str).unwrap_or("no reason provided");
+                (merge_gate::ObligationState::Failed, format!("the managed AI review outcome is {outcome}: {reason}"))
             }
-            _ => (merge_gate::ObligationState::Pending, "the managed AI review has not completed yet"),
+            _ => (merge_gate::ObligationState::Pending, "the managed AI review has not completed yet".to_owned()),
         };
         decision.obligations.push(metadata::merge_gate::Obligation {
             kind: "ai_review",
             name: ai_review_check::REQUIRED_CONTEXT.to_string(),
             state: state.0,
-            detail: state.1.to_string(),
+            detail: state.1,
         });
     }
 
