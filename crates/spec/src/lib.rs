@@ -89,5 +89,6 @@ pub use store::{
     EvidenceRowRef, RequirementExplanation, TransitionExplanation, StoredChange, StoredChangeSnapshot, StoredChangeSummary, StoredExecutionPlan, StoredProcessDefinition, StoredProductProcessDeliveryStage, StoredProductProcessExecution,
     StoredProductProcessStageVisit, StoredRepositoryChange, StoredSpecs, SpecResolution,
     ConsolidationCollision, ConsolidationCollisionKind, ConsolidationCapability, ConsolidationPreview, ConsolidationRequirement,
+    StoredLineBinding,
     DEFAULT_ALLOCATION_COUNT, MAX_ALLOCATION_COUNT, MAX_ALLOCATION_PREFIX_LEN,
 };

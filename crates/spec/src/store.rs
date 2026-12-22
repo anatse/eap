@@ -734,6 +734,14 @@ pub struct ConsolidationPreview {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredLineBinding {
+    pub id: Uuid,
+    pub ref_name: String,
+    pub observed_sha: Option<String>,
+    pub continuity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsolidationCapability {
     pub key: String,
     pub title: Option<String>,
@@ -3708,16 +3716,45 @@ impl SpecStore {
             Some(spec_repo_id) => self.get_specs(RepoId::new(spec_repo_id)).await?,
             None => None,
         };
-        let system_capabilities: HashMap<&str, &Capability> = system
-            .as_ref()
-            .map(|specs| specs.capabilities.iter().map(|capability| (capability.id.as_str(), capability)).collect())
-            .unwrap_or_default();
+        let preview = self.consolidation_preview_from_sources(
+            system_id,
+            spec_repo.map(RepoId::new),
+            local.source_sha,
+            system.as_ref().map(|specs| specs.source_sha.clone()),
+            &local.capabilities,
+            system.as_ref().map(|specs| specs.capabilities.as_slice()).unwrap_or_default(),
+        ).await?;
+        Ok(Some(preview))
+    }
+
+    pub async fn current_line_binding(&self, system_id: Uuid, line_key: &str, repo_id: RepoId) -> Result<Option<StoredLineBinding>> {
+        let row: Option<(Uuid, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT binding.id, binding.ref_name, binding.observed_sha, binding.continuity \
+             FROM system_line_binding_generation binding \
+             JOIN system_line line ON line.id = binding.line_id \
+             WHERE line.system_id = $1 AND line.line_key = $2 AND binding.repo_id = $3 AND binding.is_current",
+        )
+        .bind(system_id).bind(line_key).bind(repo_id.as_uuid()).fetch_optional(&self.db_pool).await
+        .map_err(|e| Error::Other(format!("failed to read current line binding: {e}")))?;
+        Ok(row.map(|(id, ref_name, observed_sha, continuity)| StoredLineBinding { id, ref_name, observed_sha, continuity }))
+    }
+
+    pub async fn consolidation_preview_from_sources(
+        &self,
+        system_id: Uuid,
+        spec_repo_id: Option<RepoId>,
+        local_source_sha: String,
+        system_source_sha: Option<String>,
+        local_capabilities: &[Capability],
+        system_capabilities: &[Capability],
+    ) -> Result<ConsolidationPreview> {
+        let system_capabilities: HashMap<&str, &Capability> = system_capabilities.iter().map(|capability| (capability.id.as_str(), capability)).collect();
 
         let mut new_capabilities = Vec::new();
         let mut new_requirements = Vec::new();
         let mut collisions = Vec::new();
         let mut identical_requirements = 0usize;
-        for capability in &local.capabilities {
+        for capability in local_capabilities {
             let Some(system_capability) = system_capabilities.get(capability.id.as_str()) else {
                 new_capabilities.push(ConsolidationCapability {
                     key: capability.id.clone(),
@@ -3781,16 +3818,16 @@ impl SpecStore {
                 }
             }
         }
-        Ok(Some(ConsolidationPreview {
+        Ok(ConsolidationPreview {
             system_id,
-            spec_repo_id: spec_repo.map(RepoId::new),
-            local_source_sha: local.source_sha,
-            system_source_sha: system.as_ref().map(|specs| specs.source_sha.clone()),
+            spec_repo_id,
+            local_source_sha,
+            system_source_sha,
             new_capabilities,
             new_requirements,
             identical_requirements,
             collisions,
-        }))
+        })
     }
 
     /// Lists the mutable execution rows for one change. Scope is ordered by

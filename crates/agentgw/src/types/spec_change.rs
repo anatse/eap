@@ -382,6 +382,8 @@ pub struct EnsureSystemForRepositoryOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StartSpecConsolidationParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub line_ref: Option<String>,
 }
 
 /// spec-export REQ-EXP-001: a one-time slice of the System's specification
@@ -414,6 +416,9 @@ pub struct StartSpecConsolidationOutput {
     pub system_id: Uuid,
     pub change_slug: String,
     pub branch: String,
+    pub target_ref: String,
+    pub local_source_sha: String,
+    pub system_source_sha: Option<String>,
     pub commit: String,
     pub merge_request_id: Uuid,
     pub allocations: Vec<SpecConsolidationAllocation>,
