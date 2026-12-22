@@ -472,6 +472,8 @@ impl AgentGateway {
         let merge_conflict_check = mergeability.status;
         match mergeability.status {
             "CONFLICT" => blockers.push(format!("merge conflict in: {}", mergeability.conflicting_paths.join(", "))),
+            "GATE_BLOCKED" => blockers.extend(mergeability.gate_reasons.iter().cloned()),
+            "UNKNOWN" => blockers.push("mergeability could not be established".to_string()),
             _ => {
                 if let Some(blocked_by_base) = &mergeability.blocked_by_base {
                     blockers.push(format!("blocked: base merge request {} is not merged (status: {})", blocked_by_base.merge_request_id, blocked_by_base.status));

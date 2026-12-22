@@ -1202,6 +1202,9 @@ rules:
         let (rest_blocked, mcp_blocked) = (rest_of(&fx, &mr_id).await, mcp_of(&fx, &mr_id).await);
         assert_eq!(rest_blocked["status"], serde_json::json!("GATE_BLOCKED"));
         assert_eq!(rest_blocked, mcp_blocked, "MCP and REST must report the same blocked gate");
+        let feedback = fx.call("get_merge_request_feedback", serde_json::json!({ "repo_id": fx.repo_id.as_uuid(), "mr_id": mr_id })).await;
+        assert_eq!(feedback["result"]["structuredContent"]["merge_gate"]["allowed"], serde_json::json!(false), "the flat MCP verdict must not contradict its nested gate");
+        assert!(!feedback["result"]["structuredContent"]["merge_gate"]["blockers"].as_array().unwrap().is_empty());
         let obligations = &mcp_blocked["obligations"];
         assert_eq!(
             obligations[0]["name"], serde_json::json!("architecture/conformance"),
@@ -1221,6 +1224,8 @@ rules:
         let (rest_ok, mcp_ok) = (rest_of(&fx, &mr_id).await, mcp_of(&fx, &mr_id).await);
         assert_eq!(rest_ok["status"], serde_json::json!("MERGEABLE"), "{rest_ok}");
         assert_eq!(rest_ok, mcp_ok, "MCP and REST must report the same mergeable state");
+        let feedback = fx.call("get_merge_request_feedback", serde_json::json!({ "repo_id": fx.repo_id.as_uuid(), "mr_id": mr_id })).await;
+        assert_eq!(feedback["result"]["structuredContent"]["merge_gate"]["allowed"], serde_json::json!(true));
     }
 
 
