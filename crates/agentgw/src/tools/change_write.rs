@@ -208,7 +208,7 @@ impl AgentGateway {
             .await?;
         }
         let sha = self.resolve_ref(repo_id, &params.r#ref).await?;
-        let (commands, evidence) = self.resolve_required_acceptance_commands(
+        let (commands, mut evidence) = self.resolve_required_acceptance_commands(
             repo_id,
             &sha,
             &params.spec_path,
@@ -249,6 +249,9 @@ impl AgentGateway {
                 agent_run_id: params.agent_run_id,
                 ..Default::default()
             };
+            if params.queue_only {
+                return self.queue_required_acceptance(repo_id, &sha, &params.image, &claims.subject, &meta, commands, &check_context, evidence, None).await.map(Json);
+            }
             return self.run_validation_with_commands(
                 repo_id, sha, &params.image, &[], None, &claims.subject, kind, "run_required_acceptance",
                 &meta, Some(commands), &check_context, Some(evidence), None,
@@ -273,6 +276,12 @@ impl AgentGateway {
             agent_run_id: params.agent_run_id,
             ..Default::default()
         };
+        if params.queue_only && !held.is_empty() {
+            return Err(McpError::invalid_request(
+                "some acceptance identities are already held; retry after their execution finishes",
+                None,
+            ));
+        }
         if missing_commands.is_empty() {
             // Nothing free to run: every still-missing identity is held by an
             // active workload or awaits reconciliation. Durable ownership (D-3,
@@ -286,14 +295,16 @@ impl AgentGateway {
                 )),
             };
         }
-        // Fence the dispatch: the workloads are durably `queued` before any
-        // Job exists, so a concurrent plan reports them as held (REQ-UVE-007)
-        // instead of dispatching the same identities twice.
         let repo_uuid = repo_id.as_uuid().to_string();
         let workload_hashes = acceptance_workload_hashes(&repo_uuid, sha.as_str(), &checks, &missing);
-        metadata::verification_planner::VerificationPlanner::new(self.db_pool.clone())
-            .transition_workloads(&workload_hashes, &["planned"], "queued")
-            .await;
+        let intents = metadata::verification_identity::VerificationIntentRepository::new(self.db_pool.clone());
+        for hash in &workload_hashes {
+            let intent = intents.get(hash).await.map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            evidence.workloads.push((hash.clone(), intent.attempt));
+        }
+        if params.queue_only {
+            return self.queue_required_acceptance(repo_id, &sha, &params.image, &claims.subject, &meta, missing_commands, &check_context, evidence, Some(&idempotency_material)).await.map(Json);
+        }
         let mut run = self.run_validation_with_commands(
             repo_id,
             sha.clone(),
@@ -334,6 +345,40 @@ impl AgentGateway {
             Some(full) => self.record_reused_acceptance(repo_id, sha, &check_context, &evidence, &full, &claims.subject, kind, &meta).await.map(Json),
             None => Ok(Json(run)),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn queue_required_acceptance(
+        &self,
+        repo_id: RepoId,
+        sha: &common::Oid,
+        image: &str,
+        subject: &str,
+        meta: &ProvenanceMeta,
+        commands: Vec<ValidationCommand>,
+        context: &str,
+        evidence: AcceptanceEvidence,
+        workload_key: Option<&str>,
+    ) -> Result<ValidateProposedChangeOutput, McpError> {
+        let task_id = evidence.task_id.clone();
+        let reserved = self.reserve_validation_execution(
+            repo_id, sha, image, &[], subject, meta, Some(commands), context,
+            &Some(evidence), workload_key, false, false,
+        ).await?;
+        let execution = reserved.reservation.execution;
+        Ok(ValidateProposedChangeOutput {
+            execution_id: Some(execution.id),
+            succeeded: false,
+            outcome: execution.status,
+            logs: String::new(),
+            sandbox_profile: reserved.sandbox_profile,
+            implementation_sha: Some(sha.to_string()),
+            check_context: Some(context.to_owned()),
+            evidence_url: Some(validation_target_url(repo_id, execution.id)),
+            task_id: Some(task_id),
+            reused_identities: Vec::new(),
+            source_execution_ids: Vec::new(),
+        })
     }
 
     /// The plan-backed reuse decision of `run_required_acceptance`: identities are the test
@@ -450,6 +495,7 @@ impl AgentGateway {
         }
         self.record_provenance(repo_id, subject, kind, "run_required_acceptance", sha.as_str(), Some("completed"), meta).await;
         Ok(ValidateProposedChangeOutput {
+            execution_id: None,
             succeeded: true,
             outcome: "completed".into(),
             logs: format!("reused {} passed test identit{} from trusted suite execution(s) {} on {}; no Job was created\n", coverage.reused_identities.len(), if coverage.reused_identities.len() == 1 { "y" } else { "ies" }, coverage.source_execution_ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "), sha),
@@ -717,6 +763,7 @@ impl AgentGateway {
         Ok((
             commands,
             AcceptanceEvidence {
+                workloads: Vec::new(),
                 requirement_id: requirement_id.to_string(),
                 scenario_key: scenario_key.to_string(),
                 verification_context: verification_context.to_string(),
@@ -894,7 +941,11 @@ impl AgentGateway {
                 "scenario_key": evidence.scenario_key,
                 "verification_context": evidence.verification_context,
                 "task_id": evidence.task_id,
+                "canonical_scenario_id": evidence.canonical_scenario_id,
+                "scenario_fingerprint": evidence.scenario_fingerprint,
+                "command": evidence.command,
             })),
+            "acceptance_workloads": acceptance.as_ref().map(|evidence| &evidence.workloads),
         });
         let execution_repository = metadata::PostgresValidationExecutionRepository::new(self.db_pool.clone());
         let reservation = execution_repository.reserve(
@@ -954,6 +1005,7 @@ impl AgentGateway {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             };
             return Ok(ValidateProposedChangeOutput {
+                execution_id: None,
                 succeeded: status == "succeeded",
                 outcome: status,
                 logs: format!("deduplicated: an identical concurrent request owns execution {execution_id}; waited for it instead of a second Job\n"),
@@ -1572,6 +1624,7 @@ impl AgentGateway {
                             _ => None,
                         };
                         if let Some(outcome) = outcome {
+                            finish_queued_acceptance_workloads(&self.db_pool, &manifest, &execution.status).await?;
                             let (status, conclusion) = validation_outcome_to_check(outcome);
                             let details = serde_json::json!({
                                 "execution_id": lease.id,
@@ -1614,6 +1667,9 @@ impl AgentGateway {
         ).await {
             tracing::error!(%error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
         }
+        finish_queued_acceptance_workloads(
+            &self.db_pool, &manifest, if output.succeeded { "succeeded" } else { "failed" },
+        ).await?;
         // Review executions cannot replace canonical build-task or CI results on the same head.
         if !check_context.starts_with("ai-review/preflight/") {
             persist_validation_task_results(
@@ -1622,6 +1678,23 @@ impl AgentGateway {
         }
         Ok(())
     }
+}
+
+pub(super) async fn finish_queued_acceptance_workloads(
+    pool: &sqlx::PgPool,
+    manifest: &serde_json::Value,
+    state: &str,
+) -> Result<(), McpError> {
+    if let Some(workloads) = manifest.get("acceptance_workloads").filter(|value| !value.is_null()) {
+        let workloads: Vec<(String, i32)> = serde_json::from_value(workloads.clone())
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let intents = metadata::verification_identity::VerificationIntentRepository::new(pool.clone());
+        for (hash, attempt) in workloads {
+            intents.transition(&hash, &["planned", "queued", "running"], state, attempt).await
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        }
+    }
+    Ok(())
 }
 
 async fn validation_dispatcher_lease_seconds(pool: &sqlx::PgPool) -> i32 {

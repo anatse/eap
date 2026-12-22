@@ -1139,6 +1139,7 @@ pub type ValidationJobRunner = Arc<
 
 #[derive(Debug, Clone)]
 struct AcceptanceEvidence {
+    workloads: Vec<(String, i32)>,
     requirement_id: String,
     scenario_key: String,
     verification_context: String,

@@ -89,6 +89,7 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
                 }
             }
             Ok(agentgw::ValidateProposedChangeOutput {
+                execution_id: None,
                 succeeded: true,
                 outcome: "completed".into(),
                 logs,
@@ -427,6 +428,74 @@ async fn run_required_acceptance_with_partial_suite_coverage_runs_only_missing_t
     let rendered = commands[0].join(" ");
     assert!(rendered.contains(reported), "the missing test must be executed: {rendered}");
     assert!(!rendered.contains("acc::tests::first"), "the test already passed by the suite must not be rerun: {rendered}");
+}
+
+#[tokio::test]
+async fn queued_acceptance_returns_a_durable_execution_id() {
+    let spec_text = "## ADDED Requirements\n\n### Requirement: Частичное покрытие\n<!-- id: REQ-ACC-002 -->\n\nСценарий приёмки с двумя проверками: одна уже покрыта общим suite, недостающая исполняется отдельно.\n\n#### Scenario: Частичное покрытие suite\n<!-- acceptance: required -->\n<!-- verify: context=ci/acc-two; command=cargo test --locked -p acc --lib acc::tests::first -->\n- **WHEN** общий suite успешно исполнил только часть объявленных проверок\n- **THEN** acceptance запускает только недостающую проверку\n";
+    let tasks_yaml = "tasks:\n  - id: acc-two\n    type: test\n    contexts: [ci/acc-two]\n    command: [\"sh\", \"-lc\", \"cargo test --locked -p acc --lib acc::tests::first && cargo test --locked -p acc --lib acc::tests::second\"]\n";
+    let f = acceptance_reuse_fixture(ReuseCase {
+        spec_text,
+        tasks_yaml,
+        suite_commands: serde_json::json!([{"id": "acc-two", "command": ["sh", "-lc", "cargo test --locked -p acc --lib acc::tests::first && cargo test --locked -p acc --lib acc::tests::second"]}]),
+        results: vec![("acc::tests::first", "passed")],
+        requirement_id: "REQ-ACC-002",
+        verification_context: "ci/acc-two",
+        gate: None,
+        log_padding_lines: 0,
+    }).await;
+
+    let occupied = Uuid::new_v4();
+    let run = Uuid::parse_str(f.request["agent_run_id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "INSERT INTO validation_execution
+         (id, repo_id, subject, implementation_sha, manifest, manifest_sha256, idempotency_key, runner)
+         SELECT $1, e.repo_id, r.subject, e.implementation_sha, e.manifest, e.manifest_sha256, $2, e.runner
+         FROM validation_execution e CROSS JOIN agent_run r WHERE e.id = $3 AND r.id = $4",
+    )
+    .bind(occupied)
+    .bind(occupied.to_string())
+    .bind(f.suite_execution_id)
+    .bind(run)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let refused = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
+    assert!(refused.to_string().contains("validation execution quota reached"), "{refused}");
+    let states: Vec<String> = sqlx::query_scalar("SELECT state FROM verification_workload_intent WHERE repo_id = $1")
+        .bind(f.repo_id.as_uuid())
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+    assert!(!states.is_empty());
+    assert!(states.iter().all(|state| state == "planned"), "{states:?}");
+    sqlx::query("DELETE FROM validation_execution WHERE id = $1").bind(occupied).execute(&f.pool).await.unwrap();
+
+    let mut request = f.request.clone();
+    request["queue_only"] = serde_json::json!(true);
+    let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", request).await;
+    let result = &out["result"]["structuredContent"];
+    assert_eq!(result["outcome"], "queued", "{out}");
+    assert_eq!(result["succeeded"], false, "{out}");
+    let id = Uuid::parse_str(result["execution_id"].as_str().expect("pollable execution ID")).unwrap();
+    let (status, manifest): (String, serde_json::Value) = sqlx::query_as(
+        "SELECT status, manifest FROM validation_execution WHERE id = $1 AND repo_id = $2",
+    )
+    .bind(id)
+    .bind(f.repo_id.as_uuid())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "queued");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_workload_intent WHERE repo_id = $1 AND state = 'queued'")
+        .bind(f.repo_id.as_uuid())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(queued > 0);
+    assert!(manifest["acceptance"]["scenario_fingerprint"].is_string());
+    assert!(!manifest["acceptance_workloads"].as_array().unwrap().is_empty());
+    assert!(f.jobs.lock().unwrap().is_empty());
 }
 
 /// A second agent (own subject and run) on the fixture's repository, so a

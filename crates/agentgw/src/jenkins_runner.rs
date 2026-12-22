@@ -225,6 +225,7 @@ pub async fn run_validation_job_jenkins(
     delete_credential(client, config, &credential_id).await;
 
     Ok(ValidateProposedChangeOutput {
+        execution_id: None,
         succeeded: outcome == "completed",
         outcome: outcome.to_string(),
         logs: crate::truncate_validation_logs(logs, crate::VALIDATION_LOG_BYTE_LIMIT),
