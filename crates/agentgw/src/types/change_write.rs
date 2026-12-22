@@ -53,6 +53,9 @@ pub struct RunRequiredAcceptanceParams {
     pub requirement_id: String,
     pub scenario_key: String,
     pub verification_context: String,
+    /// Queue physical execution and return its ID without waiting for the Job.
+    #[serde(default)]
+    pub queue_only: bool,
     #[serde(default)]
     pub model_id: Option<String>,
     #[serde(default)]
@@ -62,6 +65,9 @@ pub struct RunRequiredAcceptanceParams {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ValidateProposedChangeOutput {
     pub succeeded: bool,
+    /// Execution to poll with get_validation_execution when queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<Uuid>,
     /// A real, human-facing summary of how the job ended -- `"completed"`,
     /// `"timed out"`, `"job failed"` -- not just a bare bool.
     pub outcome: String,

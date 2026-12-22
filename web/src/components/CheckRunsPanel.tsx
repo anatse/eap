@@ -117,12 +117,8 @@ export function CheckRunsPanel({ repoId, checkRuns, onRerun }: { repoId: string;
                 )}
                 <span className="font-mono">{run.context}</span>
                 <span className="text-xs text-muted-foreground">{run.status === "completed" ? run.conclusion : run.status}</span>
-                {/* `created_at` is the only real timestamp this row has -- a reporter
-                    posts once, at completion (`report_check_run`'s own doc), so there
-                    is no real "started at" to compute an actual duration from. Shown
-                    as-is rather than fabricating a duration from nothing. */}
-                <span className="text-xs text-muted-foreground" title={new Date(run.created_at).toISOString()}>
-                  {new Date(run.created_at).toLocaleString()}
+                <span className="text-xs text-muted-foreground" title={new Date(run.updated_at).toISOString()}>
+                  {new Date(run.updated_at).toLocaleString()}
                 </span>
                 <div className="ml-auto flex items-center gap-3">
                   {run.target_url && (

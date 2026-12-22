@@ -66,6 +66,7 @@ impl AgentGateway {
                 crate::acceptance_identity(&capability, &allocation, &binding.requirement_id, &binding.scenario_key, &verification_context)
                     .unwrap_or_default();
             let evidence = AcceptanceEvidence {
+                workloads: Vec::new(),
                 requirement_id: binding.requirement_id.clone(),
                 scenario_key: binding.scenario_key.clone(),
                 verification_context: verification_context.clone(),

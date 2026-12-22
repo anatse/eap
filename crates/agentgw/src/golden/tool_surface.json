@@ -16031,6 +16031,11 @@
             "null"
           ]
         },
+        "queue_only": {
+          "default": false,
+          "description": "Queue physical execution and return its ID without waiting for the Job.",
+          "type": "boolean"
+        },
         "ref": {
           "default": "",
           "description": "Branch/tag short name or a raw commit SHA. The resolved SHA is\nrecorded and used to load both the specification and task graph.",
@@ -16078,6 +16083,14 @@
         },
         "evidence_url": {
           "description": "Stable commit URL for the bounded validation evidence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "execution_id": {
+          "description": "Execution to poll with get_validation_execution when queued.",
+          "format": "uuid",
           "type": [
             "string",
             "null"
@@ -18881,6 +18894,14 @@
         },
         "evidence_url": {
           "description": "Stable commit URL for the bounded validation evidence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "execution_id": {
+          "description": "Execution to poll with get_validation_execution when queued.",
+          "format": "uuid",
           "type": [
             "string",
             "null"

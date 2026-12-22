@@ -262,6 +262,36 @@ export function MergeRequestDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repoId, mrId]);
 
+  const verificationPending = checkRuns?.some(
+    (check) => check.context === "agent/validate" && check.status !== "completed",
+  );
+  const verificationSha = diff?.source_oid;
+  useEffect(() => {
+    if (!verificationPending || !verificationSha || mr?.status !== "open") return;
+    const sha = verificationSha;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const [currentMr, checks] = await Promise.all([
+          getMergeRequest(repoId, mrId),
+          listCheckRuns(repoId, sha),
+        ]);
+        if (!cancelled) {
+          setMr(currentMr);
+          setCheckRuns(checks);
+        }
+      } finally {
+        if (!cancelled) timer = setTimeout(() => void refresh().catch(() => {}), 5000);
+      }
+    }
+    timer = setTimeout(() => void refresh().catch(() => {}), 5000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [repoId, mrId, mr?.status, verificationPending, verificationSha]);
+
   async function runAction(action: () => Promise<unknown>) {
     setActionPending(true);
     setActionError(null);
@@ -312,7 +342,7 @@ export function MergeRequestDetailPage() {
 
   async function rerunVerification() {
     await rerunMergeRequestVerification(repoId, mrId);
-    if (diff) setCheckRuns(await listCheckRuns(repoId, diff.source_oid));
+    await load();
   }
 
   function selectTab(tab: Tab) {
@@ -694,7 +724,7 @@ function buildActivity(
   const events: ActivityEvent[] = [
     ...commits.map((commit): ActivityEvent => ({ kind: "commit", at: commit.author_time, commit })),
     ...comments.map((comment): ActivityEvent => ({ kind: "comment", at: comment.created_at, comment })),
-    ...checkRuns.map((check): ActivityEvent => ({ kind: "check", at: check.created_at, check })),
+    ...checkRuns.map((check): ActivityEvent => ({ kind: "check", at: check.updated_at, check })),
     ...reviews.map((review): ActivityEvent => ({ kind: "review", at: review.submitted_at, review })),
   ];
   events.sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());

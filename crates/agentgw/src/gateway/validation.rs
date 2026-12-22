@@ -143,6 +143,7 @@ impl AgentGateway {
                     return Err(McpError::invalid_request("validation dispatcher lease was lost before terminal persistence", None));
                 }
                 return Ok(ValidateProposedChangeOutput {
+                    execution_id: None,
                     succeeded: false,
                     outcome: "job missing".to_string(),
                     logs,
@@ -355,6 +356,7 @@ impl AgentGateway {
         }
 
         Ok(ValidateProposedChangeOutput {
+            execution_id: None,
             succeeded: outcome == "completed",
             outcome: outcome.to_string(),
             logs: truncated_logs,
