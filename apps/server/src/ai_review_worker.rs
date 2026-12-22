@@ -301,7 +301,7 @@ pub(crate) async fn drain_one(
         let head = common::Oid::new(run.head_sha.clone())?;
         let diff = match deps.git_backend.diff_tree(run.repo_id, base, head, git::DiffBudget::default()).await {
             Ok(diff) => diff,
-            Err(error) => return fail(deps, &run, &format!("the saved diff cannot be read: {error}")).await,
+            Err(error) => return fail(deps, &run, "unavailable", &format!("the saved diff cannot be read: {error}")).await,
         };
         return drain_managed_process(deps, &run, &mr, &diff, &render_diff(&diff), true).await;
     }
@@ -364,6 +364,7 @@ pub(crate) async fn drain_one(
                 return fail(
                     deps,
                     &run,
+                    "unavailable",
                     &format!("the source branch cannot be resolved: {error}"),
                 )
                 .await;
@@ -386,6 +387,7 @@ pub(crate) async fn drain_one(
                 return fail(
                     deps,
                     &run,
+                    "unavailable",
                     &format!("the target branch cannot be resolved: {error}"),
                 )
                 .await;
@@ -401,6 +403,7 @@ pub(crate) async fn drain_one(
             return fail(
                 deps,
                 &run,
+                "unavailable",
                 &format!("the merge base cannot be resolved: {error}"),
             )
             .await;
@@ -420,7 +423,7 @@ pub(crate) async fn drain_one(
         .await
     {
         Ok(diff) => diff,
-        Err(error) => return fail(deps, &run, &format!("the diff cannot be read: {error}")).await,
+        Err(error) => return fail(deps, &run, "unavailable", &format!("the diff cannot be read: {error}")).await,
     };
     let rendered = render_diff(&diff);
     if rule.trigger_mode == AiReviewTriggerMode::Tags {
@@ -445,7 +448,7 @@ pub(crate) async fn drain_one(
     .await
     {
         Ok(outcome) => outcome,
-        Err(failure) => return fail(deps, &run, &failure.to_string()).await,
+        Err(failure) => return fail(deps, &run, "incomplete", &failure.to_string()).await,
     };
     let reviewers: Vec<(i16, &str)> = outcome
         .reviewers
@@ -469,7 +472,7 @@ pub(crate) async fn drain_one(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
-        Some(("completed", None)),
+        Some((if findings.is_empty() { "passed" } else { "findings" }, None)),
         snapshot.language,
     )
     .await?
@@ -482,7 +485,7 @@ pub(crate) async fn drain_one(
                     AiReviewRunState::Published,
                 )
                 .await?;
-            complete_review_check(deps, &run, &mr, &findings, "completed", None).await?;
+            complete_review_check(deps, &run, &mr, &findings, if findings.is_empty() { "passed" } else { "findings" }, None).await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
                 comment_id: summary.comment_id,
@@ -554,10 +557,22 @@ async fn drain_managed_process(
     .map_err(|error| Error::Other(format!("failed to read the review retry deadline: {error}")))?;
     let started_at = retry.as_ref().map_or(run.created_at, |(_, started)| *started);
     if chrono::Utc::now() - started_at >= chrono::Duration::minutes(10) {
-        return fail(deps, run, "the managed review exceeded its ten-minute deadline").await;
+        return fail(
+            deps,
+            run,
+            "incomplete",
+            "the managed review exceeded its ten-minute deadline",
+        )
+        .await;
     }
     let (Some(process_id), Some(process_version)) = (run.process_id, run.process_version) else {
-        return fail(deps, run, "tag-triggered run has no pinned process version").await;
+        return fail(
+            deps,
+            run,
+            "unavailable",
+            "tag-triggered run has no pinned process version",
+        )
+        .await;
     };
     let Some(process) = deps
         .runs
@@ -567,6 +582,7 @@ async fn drain_managed_process(
         return fail(
             deps,
             run,
+            "unavailable",
             "the pinned AI review process version is unavailable",
         )
         .await;
@@ -726,6 +742,7 @@ async fn drain_managed_process(
             return fail(
                 deps,
                 run,
+                "incomplete",
                 "the selected review stage is missing from its process tree",
             )
             .await;
@@ -760,7 +777,7 @@ async fn drain_managed_process(
             }
             ManagedStageProgress::Pending => batch_pending = true,
             ManagedStageProgress::Failed => {
-                return fail(deps, run, "a managed review stage failed").await;
+                return fail(deps, run, "incomplete", "a managed review stage failed").await;
             }
         }
     }
@@ -782,7 +799,7 @@ async fn drain_managed_process(
         if after_batch.ready_paths.is_empty()
             && block_states.values().any(|status| status == "failed")
         {
-            return fail(deps, run, "the review still has a failed stage").await;
+            return fail(deps, run, "incomplete", "the review still has a failed stage").await;
         }
         deps.runs
             .set_run_state(
@@ -797,6 +814,7 @@ async fn drain_managed_process(
         return fail(
             deps,
             run,
+            "incomplete",
             "the pinned AI review process has no terminal stage",
         )
         .await;
@@ -870,7 +888,7 @@ async fn drain_managed_process(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
-        Some(("completed", None)),
+        Some((if findings.is_empty() { "passed" } else { "findings" }, None)),
         snapshot.language,
     )
     .await?
@@ -893,7 +911,7 @@ async fn drain_managed_process(
                     AiReviewRunState::Published,
                 )
                 .await?;
-            complete_review_check(deps, run, mr, &findings, "completed", None).await?;
+            complete_review_check(deps, run, mr, &findings, if findings.is_empty() { "passed" } else { "findings" }, None).await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
                 comment_id: summary.comment_id,
@@ -1230,11 +1248,41 @@ async fn cancel(
 async fn fail(
     deps: &AiReviewWorkerDeps<'_>,
     run: &AiReviewRun,
+    outcome: &str,
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
-    deps.runs
+    let changed = deps.runs
         .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Failed)
         .await?;
+    let dry_run: bool = sqlx::query_scalar("SELECT dry_run FROM ai_review_run WHERE id = $1")
+        .bind(run.id)
+        .fetch_one(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read AI review run mode: {error}")))?;
+    if changed && !dry_run {
+        let mr = deps.merge_requests.get(run.mr_id).await?;
+        complete_review_check(deps, run, &mr, &[], outcome, Some(reason)).await?;
+        let publish_deps = AiReviewPublishDeps {
+            pool: deps.pool,
+            runs: deps.runs,
+            merge_requests: deps.merge_requests,
+            git_backend: deps.git_backend,
+            comments: deps.comments,
+            summaries: deps.summaries,
+            agent_tasks: deps.agent_tasks,
+            follow_ups: deps.follow_ups,
+        };
+        publish_review(
+            &publish_deps,
+            run.id,
+            &mr.author_subject,
+            &[],
+            deps.follow_up_allowed,
+            Some((outcome, Some(reason))),
+            metadata::AiReviewLanguage::En,
+        )
+        .await?;
+    }
     Ok(AiReviewDrainOutcome::Failed {
         run_id: run.id,
         reason: reason.to_owned(),
