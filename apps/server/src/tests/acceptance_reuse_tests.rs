@@ -89,6 +89,7 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
                 }
             }
             Ok(agentgw::ValidateProposedChangeOutput {
+                execution_id: None,
                 succeeded: true,
                 outcome: "completed".into(),
                 logs,
