@@ -9,6 +9,11 @@ tasks:
     contexts: [ci/pslc/1_1]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_1"]
+  - id: pslc-1-2
+    type: test
+    contexts: [ci/pslc/1_2]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_2"]
   - id: psdm-1-1
     type: test
     contexts: [ci/psdm/1_1]
