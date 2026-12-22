@@ -2287,7 +2287,14 @@ mod consolidation_archive_tests {
                         1,
                         &run_output,
                         &[filter.clone()],
-                        Vec::new(),
+                        vec![verification_results::InvocationExpectation {
+                            task_id: "consolidation-fixture".to_string(),
+                            seq: 0,
+                            command: verification.command.clone().unwrap_or_else(|| format!("cargo test --locked -p acc --lib {filter}")),
+                            list_command: format!("cargo test --locked -p acc --lib {filter} -- --list"),
+                            expected_identities: vec![filter.clone()],
+                            complete: false,
+                        }],
                     );
                     let manifest_json = serde_json::to_value(&built).unwrap();
                     let manifest_sha256 = verification_results::manifest_digest(&manifest_json);

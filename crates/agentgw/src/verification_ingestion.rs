@@ -206,6 +206,9 @@ pub fn ingest(
                     command: command.clone(),
                     list_command: list_command.clone(),
                     expected_identities: identities,
+                    // Workload-scoped completeness is computed by
+                    // `build_manifest` against the collected results.
+                    complete: false,
                 });
             }
             [segment] => {

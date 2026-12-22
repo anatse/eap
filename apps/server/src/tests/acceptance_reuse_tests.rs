@@ -154,6 +154,25 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
     let results: Vec<serde_json::Value> = case.results.iter().map(|(identity, status)| {
         serde_json::json!({ "identity": identity, "status": status, "attempt": 1, "package": "acc", "target": "lib", "duration_ms": 1 })
     }).collect();
+    // Per-invocation collection completeness (EE-1 collection correction): an
+    // invocation is complete when every identity its own enumeration lists
+    // was collected as passed.
+    let invocations: Vec<serde_json::Value> = case.suite_commands.as_array().unwrap_or(&Vec::new()).iter().map(|command| {
+        let argv: Vec<String> = command["command"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        let mut entries = Vec::new();
+        for (seq, invocation) in verification_results::enumeration_invocations(&argv).into_iter().enumerate() {
+            let filters = verification_results::declared_test_filters(&invocation);
+            let complete = !filters.is_empty() && filters.iter().all(|filter| {
+                case.results.iter().any(|(identity, status)| identity == filter && *status == "passed")
+            });
+            entries.push(serde_json::json!({
+                "task_id": command["id"], "seq": seq, "command": invocation,
+                "list_command": format!("{invocation} -- --list"),
+                "expected_identities": filters, "complete": complete,
+            }));
+        }
+        entries
+    }).collect::<Vec<Vec<serde_json::Value>>>().into_iter().flatten().collect();
     let manifest = serde_json::json!({
         "schema_version": verification_results::SCHEMA_VERSION,
         "execution_id": suite_execution_id.to_string(),
@@ -167,7 +186,7 @@ async fn acceptance_reuse_fixture(case: ReuseCase<'_>) -> ReuseFixture {
         "attempt": 1,
         "results": results,
         "expected_identities": identities,
-        "invocations": [],
+        "invocations": invocations,
         "counts": { "passed": passed, "failed": failed, "ignored": ignored, "executed": case.results.len() as u64 },
         "complete": true,
         "zero_executed": false,
@@ -808,8 +827,23 @@ async fn non_passed_suite_results_never_back_acceptance_evidence() {
     for case in &cases {
         let f = reuse_fixture_with_suite_manifest(case.filter, case.overrides.clone(), case.results.clone()).await;
         if let Some(completeness) = case.completeness {
-            sqlx::query("UPDATE verification_manifest SET completeness = $1 WHERE execution_id = $2")
-                .bind(completeness).bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+            if completeness {
+                sqlx::query("UPDATE verification_manifest SET completeness = $1 WHERE execution_id = $2")
+                    .bind(completeness).bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+            } else {
+                // The declared invocation's own collection is marked
+                // incomplete: in the workload-scoped model that is the
+                // fail-closed signal (the whole-suite column is audit-only).
+                sqlx::query("UPDATE verification_manifest SET manifest = jsonb_set(manifest, '{invocations}', $1::jsonb) WHERE execution_id = $2")
+                    .bind(serde_json::json!([{
+                        "task_id": "acc-one", "seq": 0,
+                        "command": "cargo test --locked -p acc --lib acc::tests::one_incomplete",
+                        "list_command": "cargo test --locked -p acc --lib acc::tests::one_incomplete -- --list",
+                        "expected_identities": ["acc::tests::one_incomplete"],
+                        "complete": false,
+                    }]))
+                    .bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
+            }
         }
         let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
         let structured = &out["result"]["structuredContent"];
@@ -881,7 +915,7 @@ async fn merge_gate_shares_the_reuse_verdict_with_acceptance() {
     // The stored facts change: the manifest no longer supports test-based
     // evidence (incomplete collection). No historical record is rewritten —
     // but the gate's verdict must flip on the same predicate acceptance used.
-    sqlx::query("UPDATE verification_manifest SET completeness = false WHERE execution_id = $1")
+    sqlx::query("UPDATE verification_manifest SET manifest = jsonb_set(manifest, '{invocations,0,complete}', 'false') WHERE execution_id = $1")
         .bind(f.suite_execution_id).execute(&f.pool).await.unwrap();
     let blockers = spec_traceability::required_scenario_blockers(
         &f.pool, f.state.git_backend.as_ref(), f.state.check_runs.as_ref(), f.mr_id, f.repo_id, &f.candidate, "main",

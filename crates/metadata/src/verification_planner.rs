@@ -164,7 +164,7 @@ impl VerificationPlanner {
             for identity in &reservation.held_elsewhere {
                 match self
                     .repo
-                    .identity_reservation_state(repo_id, identity, &config_hash)
+                    .identity_reservation_state(repo_id, candidate_sha, identity, &config_hash)
                     .await?
                 {
                     Some(state) if state == "executed" => {

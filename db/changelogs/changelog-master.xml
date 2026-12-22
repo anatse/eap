@@ -311,4 +311,5 @@
     <include file="0276-ai-review-fix-attempt-generation.sql" relativeToChangelogFile="true"/>
     <include file="0277-validation-execution-log-blob.sql" relativeToChangelogFile="true"/>
     <include file="0278-identity-repo-scope.sql" relativeToChangelogFile="true"/>
+    <include file="0279-verification-reservation-candidate-scope.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
