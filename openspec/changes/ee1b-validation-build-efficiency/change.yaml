@@ -1,0 +1,10 @@
+change_class: functional
+requirements:
+  - id: REQ-E1B-001
+    relation: adds
+  - id: REQ-E1B-002
+    relation: adds
+  - id: REQ-E1B-003
+    relation: adds
+  - id: REQ-E1B-004
+    relation: adds
