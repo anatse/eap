@@ -948,7 +948,19 @@ async fn a_budget_that_cannot_cover_the_run_makes_no_model_call_at_all() {
         other => panic!("expected a budget refusal, got {other:?}"),
     }
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0, "the budget is checked before the first model call");
-    assert_eq!(fixture.comments().await, 0);
+    assert_eq!(fixture.comments().await, 1, "the failed run publishes one explicit incomplete summary");
+    let summary: String = sqlx::query_scalar(
+        "SELECT body FROM ai_review_summary WHERE repo_id = $1 AND mr_id = $2 AND head_sha = $3 AND generation = $4 AND stale_at IS NULL",
+    )
+    .bind(fixture.repo.as_uuid())
+    .bind(fixture.mr)
+    .bind(&fixture.head)
+    .bind(generation)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert!(summary.contains("Review status: incomplete"), "{summary}");
+    assert!(summary.contains("token budget"), "{summary}");
     assert_eq!(fixture.run_state(run).await, AiReviewRunState::Failed);
 }
 

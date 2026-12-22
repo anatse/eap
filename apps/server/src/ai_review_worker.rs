@@ -448,7 +448,7 @@ pub(crate) async fn drain_one(
     .await
     {
         Ok(outcome) => outcome,
-        Err(failure) => return fail(deps, &run, "unavailable", &failure.to_string()).await,
+        Err(failure) => return fail(deps, &run, "incomplete", &failure.to_string()).await,
     };
     let reviewers: Vec<(i16, &str)> = outcome
         .reviewers
