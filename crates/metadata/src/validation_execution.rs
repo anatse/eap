@@ -305,6 +305,28 @@ impl PostgresValidationExecutionRepository {
         .map_err(db_error)?;
 
         if let Some(row) = inserted {
+            // Publish the execution and its fenced workload ownership together.
+            if let Some(workloads) = input.manifest.get("acceptance_workloads").filter(|value| !value.is_null()) {
+                let expected: Vec<(String, i32)> = serde_json::from_value(workloads.clone())
+                    .map_err(|error| Error::InvalidInput(format!("invalid acceptance workloads: {error}")))?;
+                let (hashes, attempts): (Vec<_>, Vec<_>) = expected.into_iter().unzip();
+                let advanced = sqlx::query(
+                    "UPDATE verification_workload_intent i SET state = 'queued', updated_at = now()
+                     FROM unnest($3::text[], $4::int[]) AS workload(hash, attempt)
+                     WHERE i.repo_id = $1 AND i.candidate_sha = $2 AND i.workload_hash = workload.hash
+                       AND i.attempt = workload.attempt AND i.state = 'planned'",
+                )
+                .bind(input.repo_id.as_uuid())
+                .bind(&input.implementation_sha)
+                .bind(&hashes)
+                .bind(&attempts)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+                if advanced.rows_affected() != hashes.len() as u64 {
+                    return Err(Error::Conflict("acceptance workload ownership changed before execution was reserved".into()));
+                }
+            }
             tx.commit().await.map_err(db_error)?;
             return Ok(ValidationExecutionReservation { execution: row.into(), created: true });
         }

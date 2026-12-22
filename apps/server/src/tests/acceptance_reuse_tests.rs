@@ -445,6 +445,32 @@ async fn queued_acceptance_returns_a_durable_execution_id() {
         log_padding_lines: 0,
     }).await;
 
+    let occupied = Uuid::new_v4();
+    let run = Uuid::parse_str(f.request["agent_run_id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "INSERT INTO validation_execution
+         (id, repo_id, subject, implementation_sha, manifest, manifest_sha256, idempotency_key, runner)
+         SELECT $1, e.repo_id, r.subject, e.implementation_sha, e.manifest, e.manifest_sha256, $2, e.runner
+         FROM validation_execution e CROSS JOIN agent_run r WHERE e.id = $3 AND r.id = $4",
+    )
+    .bind(occupied)
+    .bind(occupied.to_string())
+    .bind(f.suite_execution_id)
+    .bind(run)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let refused = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", f.request.clone()).await;
+    assert!(refused.to_string().contains("validation execution quota reached"), "{refused}");
+    let states: Vec<String> = sqlx::query_scalar("SELECT state FROM verification_workload_intent WHERE repo_id = $1")
+        .bind(f.repo_id.as_uuid())
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+    assert!(!states.is_empty());
+    assert!(states.iter().all(|state| state == "planned"), "{states:?}");
+    sqlx::query("DELETE FROM validation_execution WHERE id = $1").bind(occupied).execute(&f.pool).await.unwrap();
+
     let mut request = f.request.clone();
     request["queue_only"] = serde_json::json!(true);
     let out = mcp_call_tool(&f.app, &f.session, Some(&f.agent), "run_required_acceptance", request).await;
@@ -461,6 +487,12 @@ async fn queued_acceptance_returns_a_durable_execution_id() {
     .await
     .unwrap();
     assert_eq!(status, "queued");
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_workload_intent WHERE repo_id = $1 AND state = 'queued'")
+        .bind(f.repo_id.as_uuid())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(queued > 0);
     assert!(manifest["acceptance"]["scenario_fingerprint"].is_string());
     assert!(!manifest["acceptance_workloads"].as_array().unwrap().is_empty());
     assert!(f.jobs.lock().unwrap().is_empty());

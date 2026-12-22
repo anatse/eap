@@ -77,7 +77,7 @@ use super::*;
             Box::pin(async {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 Ok(agentgw::ValidateProposedChangeOutput {
-                    execution_id: None,
+                execution_id: None,
                     succeeded: true, outcome: "completed".into(), logs: "slow job done\n".into(), sandbox_profile: "isolated".into(),
                     implementation_sha: None, check_context: None, evidence_url: None, task_id: None, reused_identities: Vec::new(), source_execution_ids: Vec::new(),
                 })
@@ -667,7 +667,7 @@ use super::*;
             };
             Box::pin(async move {
                 Ok(agentgw::ValidateProposedChangeOutput {
-                    execution_id: None,
+                execution_id: None,
                     succeeded,
                     outcome: if succeeded { "completed".into() } else { "job failed".into() },
                     logs: logs.to_owned(),

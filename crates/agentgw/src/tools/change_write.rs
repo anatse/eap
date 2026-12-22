@@ -295,22 +295,16 @@ impl AgentGateway {
                 )),
             };
         }
-        // Fence the dispatch: the workloads are durably `queued` before any
-        // Job exists, so a concurrent plan reports them as held (REQ-UVE-007)
-        // instead of dispatching the same identities twice.
         let repo_uuid = repo_id.as_uuid().to_string();
         let workload_hashes = acceptance_workload_hashes(&repo_uuid, sha.as_str(), &checks, &missing);
+        let intents = metadata::verification_identity::VerificationIntentRepository::new(self.db_pool.clone());
+        for hash in &workload_hashes {
+            let intent = intents.get(hash).await.map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            evidence.workloads.push((hash.clone(), intent.attempt));
+        }
         if params.queue_only {
-            let intents = metadata::verification_identity::VerificationIntentRepository::new(self.db_pool.clone());
-            for hash in workload_hashes {
-                let intent = intents.get(&hash).await.map_err(|error| McpError::internal_error(error.to_string(), None))?;
-                evidence.workloads.push((hash, intent.attempt));
-            }
             return self.queue_required_acceptance(repo_id, &sha, &params.image, &claims.subject, &meta, missing_commands, &check_context, evidence, Some(&idempotency_material)).await.map(Json);
         }
-        metadata::verification_planner::VerificationPlanner::new(self.db_pool.clone())
-            .transition_workloads(&workload_hashes, &["planned"], "queued")
-            .await;
         let mut run = self.run_validation_with_commands(
             repo_id,
             sha.clone(),
