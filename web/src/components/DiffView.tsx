@@ -14,6 +14,8 @@ import { CommentAttributionBadge } from "@/components/CommentAttributionBadge";
 import { CommentClassificationBadge } from "@/components/CommentClassificationBadge";
 import { DiffFileTree } from "@/components/DiffFileTree";
 import { imageSides, isImagePath } from "@/components/change/diffImages";
+import { isMarkdownPath } from "@/components/change/diffMarkdown";
+import { Markdown } from "@/components/Markdown";
 import { resolveDisplayName, useUserDirectory } from "@/lib/userDirectory";
 import { hasMoreReplies, loadMoreReplies } from "@/lib/replies";
 
@@ -328,6 +330,10 @@ interface FileDiffCardProps {
 }
 
 function FileDiffCard({ repoId, mrId, oldRef, newRef, file, commentsFor, annotationsFor, allowComments, activeCompose, onToggleCompose, onCancelCompose, onSubmitComment }: FileDiffCardProps) {
+  const { t } = useTranslation();
+  const [showMarkdownPreview, setShowMarkdownPreview] = useState(false);
+  const markdownPreview = Boolean(mrId) && isMarkdownPath(file.path);
+  const previewRef = file.kind === "deleted" ? oldRef : newRef;
   const title = file.kind === "renamed" || file.kind === "copied" ? `${file.from} → ${file.path}` : file.path;
 
   return (
@@ -348,8 +354,15 @@ function FileDiffCard({ repoId, mrId, oldRef, newRef, file, commentsFor, annotat
             paged
           </Badge>
         )}
+        {markdownPreview && (
+          <Button variant="outline" size="sm" onClick={() => setShowMarkdownPreview((shown) => !shown)}>
+            {showMarkdownPreview ? t("mr_detail_page.show_diff") : t("mr_detail_page.preview_markdown")}
+          </Button>
+        )}
       </div>
-      {file.is_binary ? (
+      {showMarkdownPreview ? (
+        <MarkdownDiffPreview repoId={repoId} path={file.path} refName={previewRef} />
+      ) : file.is_binary ? (
         isImagePath(file.path) ? (
           <DiffImageComparison repoId={repoId} file={file} oldRef={oldRef} newRef={newRef} />
         ) : (
@@ -375,6 +388,38 @@ function FileDiffCard({ repoId, mrId, oldRef, newRef, file, commentsFor, annotat
       )}
     </Card>
   );
+}
+
+function MarkdownDiffPreview({ repoId, path, refName }: { repoId: string; path: string; refName: string }) {
+  const [content, setContent] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setContent(null);
+    setError(null);
+    getBlobRaw(repoId, path, refName)
+      .then(async (result) => {
+        if (cancelled) return;
+        if (isNotFound(result)) {
+          setError(result.reason);
+          return;
+        }
+        const text = await result.text();
+        if (!cancelled) setContent(text);
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setError(String(cause));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repoId, path, refName]);
+
+  if (error) return <p role="alert" className="px-4 py-6 text-center text-sm text-destructive">{error}</p>;
+  if (content === null) return <Skeleton className="m-3 h-32 w-auto" />;
+  const basePath = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  return <Markdown className="p-4" repoId={repoId} repoPath={path} basePath={basePath} refName={refName}>{content}</Markdown>;
 }
 
 function LargeDiffPager({ repoId, mrId, path, targetOid, sourceOid }: { repoId: string; mrId: string; path: string; targetOid: string; sourceOid: string }) {
