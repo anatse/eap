@@ -285,4 +285,26 @@ mod durable_intent_tests {
         assert!(b.held_elsewhere.is_empty() && b.awaiting_reconciliation.is_empty());
     }
 
+    #[tokio::test]
+    async fn reservations_of_different_candidates_do_not_hold_each_other() {
+        let repository = repo().await;
+        let repo_a = make_repo(&repository.pool).await;
+        let repo_b = repo_a.clone();
+        let build_a = build_identity(&repo_a);
+        let mut build_b = build_identity(&repo_b);
+        build_b.candidate_sha = "b".repeat(40);
+        let config = serde_json::json!({"image": "rust-validation", "suite": "repo_scope"});
+        let config_hash = execution_config_hash(&config);
+        let workload_a = workload_identity_hash(&repo_a, &build_a.candidate_sha, &["t1".to_string()], &config_hash);
+        let workload_b = workload_identity_hash(&repo_b, &build_b.candidate_sha, &["t1".to_string()], &config_hash);
+        repository.open_intent(&repo_a, &workload_a, &build_a.candidate_sha, &["t1".to_string()], &config, &repository.ensure_build_identity(&build_a).await.unwrap(), RetryPolicy { max_attempts: 9 }).await.unwrap();
+        repository.open_intent(&repo_b, &workload_b, &build_b.candidate_sha, &["t1".to_string()], &config, &repository.ensure_build_identity(&build_b).await.unwrap(), RetryPolicy { max_attempts: 9 }).await.unwrap();
+
+        let a = repository.reserve_identities(&repo_a, &workload_a, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        assert_eq!(a.reserved, vec!["t1".to_string()]);
+        let b = repository.reserve_identities(&repo_b, &workload_b, &config_hash, &["t1".to_string()], 600).await.unwrap();
+        assert_eq!(b.reserved, vec!["t1".to_string()], "the other candidate's live lease must not hold this candidate");
+        assert!(b.held_elsewhere.is_empty() && b.awaiting_reconciliation.is_empty());
+    }
+
 }

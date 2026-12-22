@@ -16,7 +16,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const PRODUCER: &str = "verification-collect";
 
 /// One declared cargo-test invocation's independent expected set (EE-1
@@ -38,6 +38,13 @@ pub struct InvocationExpectation {
     pub list_command: String,
     /// The expected identities this invocation's own enumeration lists.
     pub expected_identities: Vec<String>,
+    /// EE-1 workload-scoped completeness (REQ-UVE-002): this invocation's own
+    /// platform enumeration was collected exactly once and terminated with a
+    /// non-empty expected set, and every expected identity has a collected
+    /// passed result. `false` (and the serde default for historical
+    /// manifests) never backs reuse — fail-closed.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +502,27 @@ pub fn build_manifest(
     }
     let zero_executed = executed == 0;
     let evidence_ok = complete && !zero_executed && failed == 0;
+
+    // EE-1 workload-scoped completeness (REQ-UVE-002): each invocation's own
+    // collection is judged independently — its platform enumeration must have
+    // produced a non-empty expected set and every expected identity must have
+    // a collected passed result. Failures and enumeration gaps of OTHER
+    // invocations (for example shell-script tasks that cannot be enumerated
+    // at all) never poison this one; a gap in THIS one never produces
+    // evidence.
+    let mut invocations = invocations;
+    for invocation in invocations.iter_mut() {
+        let expected_all_passed = !invocation.expected_identities.is_empty()
+            && invocation
+                .expected_identities
+                .iter()
+                .all(|expected| results.iter().any(|r| r.identity == *expected && r.status == Status::Passed));
+        let conflicted = invocation.expected_identities.iter().any(|expected| {
+            let matching: Vec<&TestResult> = results.iter().filter(|r| r.identity == *expected).collect();
+            matching.len() > 1 && matching.iter().any(|r| r.status != matching[0].status)
+        });
+        invocation.complete = expected_all_passed && !conflicted;
+    }
 
     Manifest {
         schema_version: SCHEMA_VERSION,

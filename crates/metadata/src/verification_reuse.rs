@@ -156,41 +156,69 @@ pub fn execution_supports_test_based_evidence(
     let Ok(parsed) = serde_json::from_value::<Manifest>(manifest.manifest_json.clone()) else {
         return false;
     };
-    let filters = verification_results::declared_test_filters(command);
-    // REQ-UVE-009: an identity is covered only by its own collected result.
-    // An exact collected identity stands for the filter alone — a passing
-    // substring sibling (a different, longer test name) never covers a
-    // filter whose own result is ignored or failed; without an exact
-    // identity the filter is a genuine substring group and every collected
-    // member of the group must have passed.
-    let identity_passed = |filter: &str| {
-        let matching: Vec<&TestResult> = parsed
-            .results
-            .iter()
-            .filter(|result| result.identity.contains(filter))
-            .collect();
-        if let Some(exact) = matching.iter().find(|result| result.identity == filter) {
-            return exact.status == Status::Passed;
+    // EE-1 workload-scoped completeness (REQ-UVE-002, collection correction
+    // iteration 2): the declared invocation's OWN workload must be provably
+    // complete — its platform enumeration collected exactly once, non-empty,
+    // and every expected identity with a collected passed result. Collection
+    // gaps of other invocations (for example shell-script tasks that cannot
+    // be enumerated) never poison this one; the global `completeness` column
+    // of the whole suite log stays on record for audit but does not gate
+    // another workload's evidence.
+    let declared_invocations: Vec<&verification_results::InvocationExpectation> = parsed
+        .invocations
+        .iter()
+        .filter(|invocation| {
+            same_command(
+                &invocation.command.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+                command,
+            )
+        })
+        .collect();
+    if declared_invocations.is_empty() {
+        return false;
+    }
+    let mut workload_identities: Vec<&str> = Vec::new();
+    for invocation in &declared_invocations {
+        if !invocation.complete {
+            return false;
         }
-        !matching.is_empty() && matching.iter().all(|result| result.status == Status::Passed)
-    };
-    // REQ-UVE-010: conflicting outcomes of one identity in one attempt are
+        for expected in &invocation.expected_identities {
+            if !workload_identities.contains(&expected.as_str()) {
+                workload_identities.push(expected.as_str());
+            }
+        }
+    }
+    if workload_identities.is_empty() {
+        return false;
+    }
+    // REQ-UVE-009/010, scoped to the declared workload: every expected
+    // identity needs its own collected passed result (exact match — a
+    // passing substring sibling never covers an ignored or failed exact
+    // one), and conflicting outcomes of one identity in one attempt are
     // fail-closed, never two independent successes.
-    let no_conflicts = parsed.results.iter().all(|result| {
+    let identity_passed = |expected: &str| {
         parsed
             .results
+            .iter()
+            .any(|result| result.identity == expected && result.status == Status::Passed)
+    };
+    let workload_results: Vec<&TestResult> = parsed
+        .results
+        .iter()
+        .filter(|result| workload_identities.contains(&result.identity.as_str()))
+        .collect();
+    let no_conflicts = workload_results.iter().all(|result| {
+        workload_results
             .iter()
             .filter(|other| other.identity == result.identity && other.attempt == result.attempt)
             .all(|other| other.status == result.status)
     });
     integrity
-        && manifest.completeness
         && manifest.provenance
         && parsed.candidate_sha == candidate_sha
-        && parsed.counts.executed > 0
-        && parsed.counts.failed == 0
+        && workload_results.iter().all(|result| identity_passed(result.identity.as_str()))
         && no_conflicts
-        && filters.iter().all(|filter| identity_passed(filter))
+        && workload_identities.iter().all(|expected| identity_passed(expected))
 }
 
 fn same_command(argv: &[String], declared: &str) -> bool {
@@ -296,7 +324,15 @@ mod reuse_tests {
             "attempt": 1,
             "results": results,
             "expected_identities": ["acc::tests::the_one"],
-            "invocations": [],
+            "invocations": [
+                {
+                    "task_id": "acc-one", "seq": 0,
+                    "command": DECLARED,
+                    "list_command": format!("{DECLARED} -- --list"),
+                    "expected_identities": ["acc::tests::the_one"],
+                    "complete": true,
+                }
+            ],
             "counts": {"passed": 1, "failed": 0, "ignored": 0, "executed": 1},
             "complete": true,
             "zero_executed": false,
@@ -327,6 +363,84 @@ mod reuse_tests {
         );
     }
 
+    /// EE-1 collection correction, iteration 2 (REQ-UVE-002, workload-scoped
+    /// completeness): a manifest whose GLOBAL collection is incomplete — one
+    /// shell-script task cannot be enumerated at all — must still back reuse
+    /// of a declared invocation whose own workload collection is provably
+    /// complete. RED on the previous whole-manifest predicate.
+    #[test]
+    fn a_complete_declared_invocation_is_not_poisoned_by_an_unenumerable_task() {
+        let manifest = serde_json::json!({
+            "schema_version": 3,
+            "execution_id": "00000000-0000-0000-0000-000000000002",
+            "candidate_sha": SHA,
+            "toolchain": "test", "target": "test", "features": [], "test_filters": ["acc::tests::the_one"],
+            "package": "acc", "producer": "validation_runner", "attempt": 1,
+            "results": [
+                {"identity": "acc::tests::the_one", "status": "passed", "attempt": 1, "package": "acc", "target": "lib"}
+            ],
+            "expected_identities": ["acc::tests::the_one"],
+            "invocations": [
+                {
+                    "task_id": "acc-one", "seq": 0,
+                    "command": DECLARED,
+                    "list_command": "cargo test --locked -p acc --lib acc::tests::the_one -- --list",
+                    "expected_identities": ["acc::tests::the_one"],
+                    "complete": true
+                }
+            ],
+            "counts": {"passed": 1, "failed": 0, "ignored": 0, "executed": 1},
+            "complete": false,
+            "zero_executed": false,
+            "evidence_ok": false,
+            "issues": [
+                "missing expected-test enumeration segment for declared task \"scripts\" seq 0",
+                "unverified identity: `agentgw::some_script_task_test` has an observed outcome but is not in the expected enumeration"
+            ]
+        });
+        let execution = supporting_execution(manifest);
+        assert!(
+            reused_evidence_supported(&execution, DECLARED, SHA),
+            "a provably complete declared invocation must not be poisoned by an unenumerable sibling task"
+        );
+    }
+
+    /// And fail-closed stays: when the declared invocation's own collection
+    /// is not provably complete, reuse is refused.
+    #[test]
+    fn an_incomplete_declared_invocation_still_never_backs_reuse() {
+        let manifest = serde_json::json!({
+            "schema_version": 3,
+            "execution_id": "00000000-0000-0000-0000-000000000003",
+            "candidate_sha": SHA,
+            "toolchain": "test", "target": "test", "features": [], "test_filters": ["acc::tests::the_one"],
+            "package": "acc", "producer": "validation_runner", "attempt": 1,
+            "results": [
+                {"identity": "acc::tests::the_one", "status": "passed", "attempt": 1, "package": "acc", "target": "lib"}
+            ],
+            "expected_identities": ["acc::tests::the_one"],
+            "invocations": [
+                {
+                    "task_id": "acc-one", "seq": 0,
+                    "command": DECLARED,
+                    "list_command": "cargo test --locked -p acc --lib acc::tests::the_one -- --list",
+                    "expected_identities": [],
+                    "complete": false
+                }
+            ],
+            "counts": {"passed": 1, "failed": 0, "ignored": 0, "executed": 1},
+            "complete": true,
+            "zero_executed": false,
+            "evidence_ok": true,
+            "issues": []
+        });
+        let execution = supporting_execution(manifest);
+        assert!(
+            !reused_evidence_supported(&execution, DECLARED, SHA),
+            "an invocation whose own enumeration was empty must never back reuse"
+        );
+    }
+
     /// The exact passed result covers the filter; a genuine substring group
     /// (no exact identity collected) is covered when every member passed.
     #[test]
@@ -336,10 +450,30 @@ mod reuse_tests {
             result("acc::tests::the_one_extra", "passed"),
         ])));
         assert!(reused_evidence_supported(&passed, DECLARED, SHA));
-        let group = supporting_execution(manifest_with(serde_json::json!([
+        let group_manifest = manifest_with(serde_json::json!([
             result("acc::tests::group::a", "passed"),
             result("acc::tests::group::b", "passed"),
-        ])));
+        ]));
+        let group_manifest = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "execution_id": group_manifest["execution_id"],
+            "candidate_sha": group_manifest["candidate_sha"],
+            "toolchain": "test", "target": "test", "features": [],
+            "test_filters": ["acc::tests::group::a", "acc::tests::group::b"],
+            "package": "acc", "producer": "validation_runner", "attempt": 1,
+            "results": group_manifest["results"],
+            "expected_identities": ["acc::tests::group::a", "acc::tests::group::b"],
+            "invocations": [{
+                "task_id": "acc-group", "seq": 0,
+                "command": "cargo test --locked -p acc --lib acc::tests::group",
+                "list_command": "cargo test --locked -p acc --lib acc::tests::group -- --list",
+                "expected_identities": ["acc::tests::group::a", "acc::tests::group::b"],
+                "complete": true,
+            }],
+            "counts": {"passed": 2, "failed": 0, "ignored": 0, "executed": 2},
+            "complete": true, "zero_executed": false, "evidence_ok": true, "issues": [],
+        });
+        let group = supporting_execution(group_manifest);
         // The record declares the group command itself; its collected
         // identities are the enumerated full names of the group.
         let group = TrustedExecution {
