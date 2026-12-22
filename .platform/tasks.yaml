@@ -9,6 +9,10 @@ tasks:
     contexts: [ci/pslc/1_1]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_1"]
+  - id: psdm-1-1
+    type: test
+    contexts: [ci/psdm/1_1]
+    command: ["python3", "-I", "-m", "unittest", "discover", "-s", "demo/lkk-demo", "-p", "test_*.py"]
   - id: merge-target-continuity
     type: test
     services: [postgres-vector]
