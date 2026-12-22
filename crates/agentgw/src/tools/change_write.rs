@@ -1660,7 +1660,7 @@ impl AgentGateway {
             "implementation_sha": sha.to_string(),
         });
         if let Some(acceptance) = manifest.get("acceptance") {
-            details["acceptance"] = acceptance.clone();
+            bind_dispatched_acceptance(&mut details, acceptance);
         }
         if let Err(error) = self.check_runs.upsert_check_run(
             lease.repo_id, &sha, &check_context, status, Some(conclusion), details, Some(&target_url), &[],
@@ -1695,6 +1695,18 @@ pub(super) async fn finish_queued_acceptance_workloads(
         }
     }
     Ok(())
+}
+
+fn bind_dispatched_acceptance(details: &mut serde_json::Value, acceptance: &serde_json::Value) {
+    // Merge Gate reads the same flat binding written by synchronous acceptance.
+    for key in [
+        "requirement_id", "scenario_key", "canonical_scenario_id", "scenario_fingerprint",
+        "verification_context", "command", "task_id",
+    ] {
+        if let Some(value) = acceptance.get(key) {
+            details[key] = value.clone();
+        }
+    }
 }
 
 async fn validation_dispatcher_lease_seconds(pool: &sqlx::PgPool) -> i32 {
@@ -1875,6 +1887,25 @@ fn acceptance_workload_hashes(repo_id: &str, sha: &str, checks: &[metadata::veri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatched_acceptance_binds_check_details_at_the_top_level() {
+        let acceptance = serde_json::json!({
+            "requirement_id": "REQ-TEST-001",
+            "scenario_key": "key",
+            "canonical_scenario_id": "scenario",
+            "scenario_fingerprint": "fingerprint",
+            "verification_context": "ci/check",
+            "command": "cargo test check",
+            "task_id": "check",
+            "execution_id": "untrusted"
+        });
+        let mut details = serde_json::json!({"execution_id": "server-execution"});
+        bind_dispatched_acceptance(&mut details, &acceptance);
+        let mut expected = acceptance;
+        expected["execution_id"] = serde_json::json!("server-execution");
+        assert_eq!(details, expected);
+    }
 
     /// The limit is a row, not a compile-time constant: the next reservation sees an operator's change.
     #[tokio::test]
