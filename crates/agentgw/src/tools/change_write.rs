@@ -1630,7 +1630,7 @@ impl AgentGateway {
                             _ => None,
                         };
                         if let Some(outcome) = outcome {
-                            self.finish_queued_acceptance_workloads(&manifest, &execution.status).await?;
+                            finish_queued_acceptance_workloads(&self.db_pool, &manifest, &execution.status).await?;
                             let (status, conclusion) = validation_outcome_to_check(outcome);
                             let details = serde_json::json!({
                                 "execution_id": lease.id,
@@ -1673,8 +1673,8 @@ impl AgentGateway {
         ).await {
             tracing::error!(%error, execution_id = %lease.id, "failed to persist terminal validation Check Run");
         }
-        self.finish_queued_acceptance_workloads(
-            &manifest, if output.succeeded { "succeeded" } else { "failed" },
+        finish_queued_acceptance_workloads(
+            &self.db_pool, &manifest, if output.succeeded { "succeeded" } else { "failed" },
         ).await?;
         // Review executions cannot replace canonical build-task or CI results on the same head.
         if !check_context.starts_with("ai-review/preflight/") {
@@ -1684,21 +1684,23 @@ impl AgentGateway {
         }
         Ok(())
     }
-    async fn finish_queued_acceptance_workloads(
-        &self, manifest: &serde_json::Value, state: &str,
-    ) -> Result<(), McpError> {
-        if let Some(workloads) = manifest.get("acceptance_workloads").filter(|value| !value.is_null()) {
-            let workloads: Vec<(String, i32)> = serde_json::from_value(workloads.clone())
-                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            let intents = metadata::verification_identity::VerificationIntentRepository::new(self.db_pool.clone());
-            for (hash, attempt) in workloads {
-                intents.transition(&hash, &["planned", "queued", "running"], state, attempt).await
-                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-            }
-        }
-        Ok(())
-    }
+}
 
+pub(super) async fn finish_queued_acceptance_workloads(
+    pool: &sqlx::PgPool,
+    manifest: &serde_json::Value,
+    state: &str,
+) -> Result<(), McpError> {
+    if let Some(workloads) = manifest.get("acceptance_workloads").filter(|value| !value.is_null()) {
+        let workloads: Vec<(String, i32)> = serde_json::from_value(workloads.clone())
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let intents = metadata::verification_identity::VerificationIntentRepository::new(pool.clone());
+        for (hash, attempt) in workloads {
+            intents.transition(&hash, &["planned", "queued", "running"], state, attempt).await
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        }
+    }
+    Ok(())
 }
 
 async fn validation_dispatcher_lease_seconds(pool: &sqlx::PgPool) -> i32 {

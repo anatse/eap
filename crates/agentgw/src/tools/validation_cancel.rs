@@ -29,6 +29,12 @@ pub async fn cancel_validation_execution(
         metadata::CancelOutcome::Cancelling => "cancelling".to_owned(),
         metadata::CancelOutcome::AlreadyFinished(status) => status.clone(),
     };
+    if status == "cancelled" {
+        let execution = repository.get(execution_id).await?;
+        super::change_write::finish_queued_acceptance_workloads(pool, &execution.manifest, "cancelled")
+            .await
+            .map_err(|error| common::Error::Other(format!("failed to release cancelled acceptance reservations: {error}")))?;
+    }
     if outcome == metadata::CancelOutcome::Cancelled {
         // Nobody leased it, so no dispatcher will report the end: the Check Run that said `queued` must not stay pending.
         let context: Option<String> = sqlx::query_scalar("SELECT manifest->>'check_context' FROM validation_execution WHERE id = $1")
