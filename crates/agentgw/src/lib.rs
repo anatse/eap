@@ -4250,7 +4250,7 @@ impl AgentGateway {
     /// nothing and allocates no id.
     #[tool(
         name = "preview_spec_consolidation",
-        description = "Preview, without writing anything, what moving this repository's own openspec/specs into its System would involve: capabilities the System lacks, requirements the System lacks with whether their id is already allocated, identical requirements, and collisions (same id with different text, same capability with different title/purpose). The transfer itself is a change in the SPEC repository with human approval; this tool only names what that change would have to resolve."
+        description = "Preview, without writing anything, what moving this repository's own openspec/specs into its System would involve: capabilities and requirements the System lacks, identical requirements, and collisions. Optional line_ref selects a bound System line; without it the compatible default projection is used."
     )]
     async fn preview_spec_consolidation(
         &self,
@@ -4266,7 +4266,7 @@ impl AgentGateway {
     /// whose merge is the approval of the new System text.
     #[tool(
         name = "start_spec_consolidation",
-        description = "Generate a draft change in the System's SPEC repository from this participant repository's own openspec/specs, then open it as a draft Merge Request. Human only. Refuses when the preview reports collisions (a person must decide the wording first) and skips requirements the System already has. Requirements without an allocated id get one in the System. This writes a reviewable change; it does not merge it, and it does not remove the local copy."
+        description = "Generate a draft change in the System's SPEC repository from this participant repository's own openspec/specs, then open it as a draft Merge Request. Optional line_ref selects a bound System line and its exact participant/SPEC refs; without it the compatible default projection is used. Human only. Refuses collisions and skips requirements already present. This writes a reviewable change; it does not merge it or remove the local copy."
     )]
     async fn start_spec_consolidation(
         &self,

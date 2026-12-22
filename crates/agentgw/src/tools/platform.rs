@@ -4,6 +4,62 @@
 use crate::*;
 
 impl AgentGateway {
+    pub(crate) async fn consolidation_preview_on_line(
+        &self,
+        repo_id: RepoId,
+        system_id: Uuid,
+        line_key: &str,
+    ) -> Result<(spec::ConsolidationPreview, String, String), McpError> {
+        let spec_repo = self.system_repositories.list_for_system(common::OrgId::new(system_id)).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve System repositories: {e}"), None))?
+            .into_iter().find(|membership| membership.role == metadata::SystemRepositoryRole::Spec)
+            .map(|membership| membership.repo_id)
+            .ok_or_else(|| McpError::invalid_request("this System has no SPEC repository", None))?;
+        let local_binding = self.spec.current_line_binding(system_id, line_key, repo_id).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve participant line binding: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} has no binding for selected line {line_key:?}"), None))?;
+        let system_binding = self.spec.current_line_binding(system_id, line_key, spec_repo).await
+            .map_err(|e| McpError::internal_error(format!("failed to resolve SPEC line binding: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("SPEC repository {spec_repo} has no binding for selected line {line_key:?}"), None))?;
+        for (repo, binding) in [(repo_id, &local_binding), (spec_repo, &system_binding)] {
+            if binding.continuity != "CONTINUOUS" {
+                return Err(McpError::invalid_request(format!("repository {repo} has a {} binding for selected line {line_key:?}", binding.continuity), None));
+            }
+            if !binding.ref_name.starts_with("refs/heads/") || binding.ref_name.len() == "refs/heads/".len() {
+                return Err(McpError::invalid_request(format!("repository {repo} has an invalid target ref in selected line binding"), None));
+            }
+        }
+        let local_sha = self.resolve_ref(repo_id, &local_binding.ref_name).await?;
+        if local_binding.observed_sha.as_deref() != Some(local_sha.as_str()) {
+            return Err(McpError::invalid_request(format!("participant binding for {line_key:?} is stale; refresh its observed target before consolidation"), None));
+        }
+        let system_sha = self.resolve_ref(spec_repo, &system_binding.ref_name).await?;
+        if system_binding.observed_sha.as_deref() != Some(system_sha.as_str()) {
+            return Err(McpError::invalid_request(format!("SPEC binding for {line_key:?} is stale; refresh its observed target before consolidation"), None));
+        }
+        let local = self.spec_capabilities_at(repo_id, local_sha.clone()).await?;
+        let system = self.spec_capabilities_at(spec_repo, system_sha.clone()).await?;
+        let preview = self.spec.consolidation_preview_from_sources(system_id, Some(spec_repo), local_sha.to_string(), Some(system_sha.to_string()), &local, &system).await
+            .map_err(|e| McpError::invalid_request(format!("failed to compare selected line specifications: {e}"), None))?;
+        Ok((preview, local_binding.ref_name, system_binding.ref_name))
+    }
+
+    pub(crate) async fn spec_capabilities_at(&self, repo_id: RepoId, sha: common::Oid) -> Result<Vec<spec::Capability>, McpError> {
+        let entries = self.git_backend.list_tree(repo_id, sha.clone(), "openspec/specs").await
+            .map_err(|e| McpError::internal_error(format!("failed to read selected OpenSpec tree: {e}"), None))?
+            .ok_or_else(|| McpError::invalid_request(format!("repository {repo_id} has no openspec/specs directory at {sha}"), None))?;
+        let mut capabilities = Vec::new();
+        for entry in entries.into_iter().filter(|entry| entry.is_dir) {
+            let path = format!("openspec/specs/{}/spec.md", entry.name);
+            let Some(bytes) = self.git_backend.read_blob_at_path(repo_id, sha.clone(), &path).await
+                .map_err(|e| McpError::internal_error(format!("failed to read {path}: {e}"), None))? else { continue };
+            let content = String::from_utf8(bytes).map_err(|_| McpError::invalid_request(format!("{path} is not valid UTF-8"), None))?;
+            capabilities.push(spec::parse(&entry.name, &content).map_err(|e| McpError::invalid_request(format!("{path}: {e}"), None))?);
+        }
+        spec::check_unique_ids(&capabilities).map_err(|e| McpError::invalid_request(format!("duplicate requirement ids: {e:?}"), None))?;
+        Ok(capabilities)
+    }
+
     async fn specs_on_line(
         &self,
         claims: &auth::Claims,
@@ -276,12 +332,18 @@ impl AgentGateway {
                 ))
             }
         };
-        let preview = self
-            .spec
-            .consolidation_preview(repo_id, system_id)
-            .await
-            .map_err(|e| McpError::invalid_request(format!("failed to build the consolidation preview: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+        let (preview, local_source_ref, system_source_ref) = if let Some(line_ref) = params.line_ref.as_deref() {
+            if !line_ref.starts_with("refs/heads/") || line_ref.len() == "refs/heads/".len() {
+                return Err(McpError::invalid_request("line_ref must be a full refs/heads/... name", None));
+            }
+            let (preview, local_ref, system_ref) = self.consolidation_preview_on_line(repo_id, system_id, line_ref).await?;
+            (preview, Some(local_ref), Some(system_ref))
+        } else {
+            let preview = self.spec.consolidation_preview(repo_id, system_id).await
+                .map_err(|e| McpError::invalid_request(format!("failed to build the consolidation preview: {e}"), None))?
+                .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+            (preview, None, None)
+        };
         let collisions = preview
             .collisions
             .into_iter()
@@ -301,6 +363,9 @@ impl AgentGateway {
             spec_repo_id: preview.spec_repo_id.map(|id| id.as_uuid()),
             local_source_sha: preview.local_source_sha,
             system_source_sha: preview.system_source_sha,
+            line_ref: params.line_ref,
+            local_source_ref,
+            system_source_ref,
             new_capabilities: preview
                 .new_capabilities
                 .into_iter()

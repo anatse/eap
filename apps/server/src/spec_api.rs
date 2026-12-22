@@ -136,6 +136,9 @@ pub struct ConsolidationPreviewResponse {
     pub spec_repo_id: Option<Uuid>,
     pub local_source_sha: String,
     pub system_source_sha: Option<String>,
+    pub line_ref: Option<String>,
+    pub local_source_ref: Option<String>,
+    pub system_source_ref: Option<String>,
     pub new_capabilities: Vec<ConsolidationCapabilityResponse>,
     pub new_requirements: Vec<ConsolidationRequirementResponse>,
     pub identical_requirements: usize,
@@ -149,6 +152,9 @@ impl From<spec::ConsolidationPreview> for ConsolidationPreviewResponse {
             spec_repo_id: preview.spec_repo_id.map(|id| id.as_uuid()),
             local_source_sha: preview.local_source_sha,
             system_source_sha: preview.system_source_sha,
+            line_ref: None,
+            local_source_ref: None,
+            system_source_ref: None,
             new_capabilities: preview
                 .new_capabilities
                 .into_iter()
@@ -1090,7 +1096,7 @@ pub async fn get_spec(
 /// repository's own `openspec/specs/` into its System would involve. It never
 /// writes and never allocates an id; the transfer itself is a change in the
 /// SPEC repository with human approval.
-pub async fn get_consolidation_preview(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Response {
+pub async fn get_consolidation_preview(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>, Query(query): Query<BrowsingLineQuery>) -> Response {
     let repo_id = RepoId::new(id);
     let claims = match authn::authenticate(&state, &headers).await {
         Ok(claims) => claims,
@@ -1121,6 +1127,50 @@ pub async fn get_consolidation_preview(State(state): State<AppState>, headers: H
     };
     if let Err(error) = state.authorizer.enforce(&claims, Resource::Organization(OrgId::new(system_id)), Action::Read).await {
         return authn::forbidden(error);
+    }
+    if let Some(line_key) = query.rref.as_deref() {
+        let memberships = match state.system_repositories.list_for_system(OrgId::new(system_id)).await {
+            Ok(memberships) => memberships,
+            Err(error) => return error_response(error),
+        };
+        let Some(spec_repo) = memberships.into_iter().find(|membership| membership.role == SystemRepositoryRole::Spec).map(|membership| membership.repo_id) else {
+            return (StatusCode::NOT_FOUND, "System has no SPEC repository").into_response();
+        };
+        let local_binding = match state.spec.current_line_binding(system_id, line_key, repo_id).await {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return (StatusCode::NOT_FOUND, "participant has no binding for selected line").into_response(),
+            Err(error) => return error_response(error),
+        };
+        let system_binding = match state.spec.current_line_binding(system_id, line_key, spec_repo).await {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return (StatusCode::NOT_FOUND, "SPEC repository has no binding for selected line").into_response(),
+            Err(error) => return error_response(error),
+        };
+        for binding in [&local_binding, &system_binding] {
+            if binding.continuity != "CONTINUOUS" {
+                return (StatusCode::CONFLICT, format!("selected line binding is {}", binding.continuity)).into_response();
+            }
+        }
+        let local_sha = match resolve_line_ref(&state, repo_id, &local_binding.ref_name).await { Ok(sha) => sha, Err(response) => return *response };
+        if local_binding.observed_sha.as_deref() != Some(local_sha.as_str()) {
+            return (StatusCode::CONFLICT, "participant binding is stale; refresh its observed target before consolidation").into_response();
+        }
+        let system_sha = match resolve_line_ref(&state, spec_repo, &system_binding.ref_name).await { Ok(sha) => sha, Err(response) => return *response };
+        if system_binding.observed_sha.as_deref() != Some(system_sha.as_str()) {
+            return (StatusCode::CONFLICT, "SPEC binding is stale; refresh its observed target before consolidation").into_response();
+        }
+        let local = match parse_specs_at(&state, repo_id, &local_sha).await { Ok(value) => value, Err(response) => return *response };
+        let system = match parse_specs_at(&state, spec_repo, &system_sha).await { Ok(value) => value, Err(response) => return *response };
+        return match state.spec.consolidation_preview_from_sources(system_id, Some(spec_repo), local_sha.to_string(), Some(system_sha.to_string()), &local, &system).await {
+            Ok(preview) => {
+                let mut response = ConsolidationPreviewResponse::from(preview);
+                response.line_ref = Some(line_key.to_owned());
+                response.local_source_ref = Some(local_binding.ref_name);
+                response.system_source_ref = Some(system_binding.ref_name);
+                Json(response).into_response()
+            }
+            Err(error) => error_response(error),
+        };
     }
     match state.spec.consolidation_preview(repo_id, system_id).await {
         Ok(Some(preview)) => Json(ConsolidationPreviewResponse::from(preview)).into_response(),

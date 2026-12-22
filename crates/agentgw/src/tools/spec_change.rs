@@ -1,6 +1,8 @@
 //! The bodies of the tools about spec changes, product processes, change sets and requirement ids, and their helpers. The tool
 //! methods in `lib.rs` keep their attributes and signatures and call these.
 
+use sha2::Digest;
+
 use crate::*;
 
 impl AgentGateway {
@@ -105,12 +107,25 @@ impl AgentGateway {
             .ok_or_else(|| McpError::invalid_request("this System has no SPEC repository to consolidate into", None))?;
         self.authorize_tool(&claims, spec_repo, Action::Write, "start_spec_consolidation", None).await?;
 
-        let preview = self
-            .spec
-            .consolidation_preview(repo_id, system_id)
-            .await
-            .map_err(|e| McpError::invalid_request(format!("failed to build the consolidation preview: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+        let _ref_lock = metadata::ref_lock::acquire_many(&self.db_pool, &[repo_id.as_uuid(), spec_repo.as_uuid()]).await
+            .map_err(|e| McpError::internal_error(format!("failed to lock consolidation source refs: {e}"), None))?;
+        let (preview, local, local_source_ref, system_source_ref) = if let Some(line_ref) = params.line_ref.as_deref() {
+            if !line_ref.starts_with("refs/heads/") || line_ref.len() == "refs/heads/".len() {
+                return Err(McpError::invalid_request("line_ref must be a full refs/heads/... name", None));
+            }
+            let (preview, local_ref, system_ref) = self.consolidation_preview_on_line(repo_id, system_id, line_ref).await?;
+            let sha = common::Oid::new(preview.local_source_sha.clone()).map_err(|_| McpError::invalid_request("selected participant source is not a valid Git SHA", None))?;
+            let local = self.spec_capabilities_at(repo_id, sha).await?;
+            (preview, local, Some(local_ref), Some(system_ref))
+        } else {
+            let preview = self.spec.consolidation_preview(repo_id, system_id).await
+                .map_err(|e| McpError::invalid_request(format!("failed to build the consolidation preview: {e}"), None))?
+                .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+            let local = self.spec.get_specs(repo_id).await
+                .map_err(|e| McpError::internal_error(format!("failed to read the repository's own spec tree: {e}"), None))?
+                .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
+            (preview, local.capabilities, None, None)
+        };
         if !preview.collisions.is_empty() {
             let listed: Vec<String> = preview
                 .collisions
@@ -125,20 +140,22 @@ impl AgentGateway {
         if preview.new_capabilities.is_empty() && preview.new_requirements.is_empty() {
             return Err(McpError::invalid_request("nothing to consolidate: the System already has every requirement of this repository", None));
         }
-        let local = self
-            .spec
-            .get_specs(repo_id)
-            .await
-            .map_err(|e| McpError::internal_error(format!("failed to read this repository's spec tree: {e}"), None))?
-            .ok_or_else(|| McpError::invalid_request("this repository has no own openspec/specs/ project to transfer", None))?;
         // Idempotency before any allocation: a second call for the same source
         // commit must not burn ids or create a second change.
         let repository = self.metadata.get_repository(repo_id).await.map_err(|e| McpError::internal_error(format!("failed to read the repository path: {e}"), None))?;
-        let slug = consolidation_slug(&repository.path.to_string(), &preview.local_source_sha);
+        let slug = consolidation_slug(&repository.path.to_string(), &preview.local_source_sha, params.line_ref.as_deref(), preview.system_source_sha.as_deref());
         let branch = format!("agent/spec-consolidation/{slug}");
-        let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 ORDER BY created_at DESC LIMIT 1")
+        let target_branch = if let Some(target_ref) = system_source_ref.as_deref() {
+            target_ref.strip_prefix("refs/heads/").ok_or_else(|| McpError::internal_error("selected SPEC ref is not a branch", None))?.to_owned()
+        } else {
+            self.git_backend.resolve_head(spec_repo).await.map_err(|e| McpError::internal_error(format!("failed to resolve the SPEC default branch: {e}"), None))?
+                .ok_or_else(|| McpError::invalid_request("the System's SPEC repository has no default branch", None))?
+                .trim_start_matches("refs/heads/").to_owned()
+        };
+        let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM merge_request WHERE source_repo_id = $1 AND source_branch = $2 AND target_branch = $3 ORDER BY created_at DESC LIMIT 1")
             .bind(spec_repo.as_uuid())
             .bind(&branch)
+            .bind(&target_branch)
             .fetch_optional(&self.db_pool)
             .await
             .map_err(|e| McpError::internal_error(format!("failed to look for an existing consolidation merge request: {e}"), None))?;
@@ -185,7 +202,7 @@ impl AgentGateway {
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut added_capabilities = Vec::new();
         let mut added_requirements = 0usize;
-        for capability in &local.capabilities {
+        for capability in &local {
             let take_all = new_capabilities.contains(capability.id.as_str());
             let requirements: Vec<&spec::Requirement> = capability
                 .requirements
@@ -217,23 +234,29 @@ impl AgentGateway {
             .map(|allocation| format!("| `{}` / `{}` | `{}` |", allocation.capability_key, allocation.from_key, allocation.to_key))
             .collect();
         let proposal = format!(
-            "# Перенос спецификации `{}` в систему\n\n## Почему\n\nРепозиторий пришёл в систему со своей `openspec/specs/`, но в системе она не используется: спецификацию системы ведёт её SPEC-репозиторий (REQ-AGENT-SDD-021). Этот change переносит требования, которых в системе ещё нет.\n\n## Что меняется\n\n- новых capability: {}\n- требований: {}\n\n## Источник\n\n- repository: `{}`\n- commit: `{}`\n\nКоллизий с текущей системной проекцией нет. Требования, совпавшие с системными, не переносятся. После вливания локальную `openspec/specs/` этого репозитория можно удалить обычным коммитом.\n",
+            "# Перенос спецификации `{}` в систему\n\n## Почему\n\nРепозиторий пришёл в систему со своей `openspec/specs/`, но в системе она не используется: спецификацию системы ведёт её SPEC-репозиторий (REQ-AGENT-SDD-021). Этот change переносит требования, которых в системе ещё нет.\n\n## Что меняется\n\n- новых capability: {}\n- требований: {}\n\n## Источник\n\n- repository: `{}`\n- ref: `{}`\n- commit: `{}`\n- System SPEC ref: `{}`\n- System SPEC commit: `{}`\n\nКоллизий с выбранной версией системной спецификации нет. Требования, совпавшие с системными, не переносятся. После вливания локальную `openspec/specs/` этого репозитория можно удалить обычным коммитом.\n",
             repository.path.as_str(),
             added_capabilities.len(),
             added_requirements,
             repository.path.as_str(),
+            local_source_ref.as_deref().unwrap_or("(legacy projection)"),
             preview.local_source_sha,
+            system_source_ref.as_deref().unwrap_or(target_branch.as_str()),
+            preview.system_source_sha.as_deref().unwrap_or("(not available)"),
         );
         files.push((format!("openspec/changes/{slug}/proposal.md"), proposal.into_bytes()));
         let design = format!(
-            "# Design: перенос спецификации `{}`\n\nИсточник — проекция репозитория на коммите `{}`.\n\n## Выделенные id\n\n| capability / старый ключ | новый id |\n| --- | --- |\n{}\n\nИдентификаторы выделены в пространстве системы (`allocate_requirement_ids`); уже выделенные id переиспользованы. Ни одна строка не изменила текст требования: коллизии блокируют генерацию.\n",
+            "# Design: перенос спецификации `{}`\n\nИсточник — `{}` на коммите `{}`; целевая проекция SPEC — `{}` на коммите `{}`.\n\n## Выделенные id\n\n| capability / старый ключ | новый id |\n| --- | --- |\n{}\n\nИдентификаторы выделены в пространстве системы (`allocate_requirement_ids`); уже выделенные id переиспользованы. Ни одна строка не изменила текст требования: коллизии блокируют генерацию.\n",
             repository.path.as_str(),
+            local_source_ref.as_deref().unwrap_or("legacy projection"),
             preview.local_source_sha,
+            system_source_ref.as_deref().unwrap_or(target_branch.as_str()),
+            preview.system_source_sha.as_deref().unwrap_or("not available"),
             if mapping.is_empty() { "| — | — |".to_string() } else { mapping.join("\n") },
         );
         files.push((format!("openspec/changes/{slug}/design.md"), design.into_bytes()));
 
-        let parent = self.resolve_ref(spec_repo, "").await?;
+        let parent = self.resolve_ref(spec_repo, system_source_ref.as_deref().unwrap_or("")).await?;
         let operations: Vec<git::FileOp> = files
             .iter()
             .map(|(path, content)| git::FileOp::Write { path: path.clone(), mode: git::FileMode::Regular, content: content.clone() })
@@ -266,7 +289,7 @@ impl AgentGateway {
                 &claims,
                 kind,
                 "start_spec_consolidation",
-                OpenMergeRequestSpec { repo_id: spec_repo, source_branch: &branch, target_branch: None, stacked_on_mr_id: None, title: &title, description: &description, tags: &[], change_intent: None, is_draft: true },
+                OpenMergeRequestSpec { repo_id: spec_repo, source_branch: &branch, target_branch: Some(&target_branch), stacked_on_mr_id: None, title: &title, description: &description, tags: &[], change_intent: None, is_draft: true },
                 ProvenanceMeta::default(),
             )
             .await?;
@@ -274,6 +297,9 @@ impl AgentGateway {
             system_id,
             change_slug: slug,
             branch,
+            target_ref: system_source_ref.unwrap_or_else(|| format!("refs/heads/{target_branch}")),
+            local_source_sha: preview.local_source_sha,
+            system_source_sha: preview.system_source_sha,
             commit: commit.to_string(),
             merge_request_id: mr.id,
             allocations,
@@ -1299,10 +1325,8 @@ fn consolidation_prefix(capability: &str) -> String {
     prefix
 }
 
-/// `consolidate-<path>-<sha8>`, a safe change name at most 64 characters. The
-/// short sha makes a new source revision a distinct change instead of silently
-/// rewriting one a person may already be reviewing.
-fn consolidation_slug(path: &str, source_sha: &str) -> String {
+/// Keep a source revision and each selected line as separate reviewable changes.
+fn consolidation_slug(path: &str, source_sha: &str, line_ref: Option<&str>, system_source_sha: Option<&str>) -> String {
     let mut body: String = path
         .chars()
         .map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_lowercase() } else { '-' })
@@ -1312,8 +1336,19 @@ fn consolidation_slug(path: &str, source_sha: &str) -> String {
     }
     let body = body.trim_matches('-');
     let short = &source_sha[..source_sha.len().min(8)];
-    let suffix = format!("-{short}");
+    let line: Option<String> = line_ref.map(|line| {
+        let mut normalized: String = line.chars().map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_lowercase() } else { '-' }).collect();
+        while normalized.contains("--") { normalized = normalized.replace("--", "-"); }
+        let readable: String = normalized.trim_matches('-').chars().take(12).collect();
+        let digest: String = sha2::Sha256::digest(line.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("{readable}-{}", &digest[..8])
+    });
+    let system_short = system_source_sha.map(|sha| &sha[..sha.len().min(8)]);
+    let suffix = match (line.as_deref(), system_short) {
+        (Some(line), Some(system_sha)) => format!("-{line}-{short}-{system_sha}"),
+        _ => format!("-{short}"),
+    };
     let room = 64usize.saturating_sub("consolidate-".len() + suffix.len());
     let body = if body.len() > room { &body[..room] } else { body };
-    format!("consolidate-{}-{short}", body.trim_matches('-'))
+    format!("consolidate-{}{}", body.trim_matches('-'), suffix)
 }

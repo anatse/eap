@@ -119,6 +119,8 @@ pub struct ListCapabilitiesOutput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ConsolidationPreviewParams {
     pub repo_id: Uuid,
+    #[serde(default)]
+    pub line_ref: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -155,6 +157,9 @@ pub struct ConsolidationPreviewOutput {
     pub spec_repo_id: Option<Uuid>,
     pub local_source_sha: String,
     pub system_source_sha: Option<String>,
+    pub line_ref: Option<String>,
+    pub local_source_ref: Option<String>,
+    pub system_source_ref: Option<String>,
     pub new_capabilities: Vec<ConsolidationCapabilityOutput>,
     pub new_requirements: Vec<ConsolidationRequirementOutput>,
     pub identical_requirements: usize,
