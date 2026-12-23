@@ -2,6 +2,7 @@
 //! the setting; only an admin changes it; the disabled default is an answer, not a missing row.
 
 use super::*;
+use metadata::AiReviewRuleRepository;
 
 async fn reviewer_profile(
     pool: &sqlx::PgPool,
@@ -23,8 +24,8 @@ async fn reviewer_profile(
 }
 
 #[tokio::test]
-async fn the_rule_is_readable_saved_by_an_admin_and_refused_to_a_developer() {
-    let repo_root = tempfile::tempdir().expect("temporary repository storage is created");
+async fn legacy_repo_review_api_is_read_only_and_cannot_create_a_run() {
+    let repo_root = tempfile::tempdir().unwrap();
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
     let org_id = common::OrgId::generate();
@@ -43,7 +44,7 @@ async fn the_rule_is_readable_saved_by_an_admin_and_refused_to_a_developer() {
     bind_and_invalidate(
         &state,
         org_id,
-        "developer",
+        "rule-reader",
         metadata::Role::Developer,
         metadata::Effect::Allow,
     )
@@ -51,156 +52,38 @@ async fn the_rule_is_readable_saved_by_an_admin_and_refused_to_a_developer() {
     bind_and_invalidate(
         &state,
         org_id,
-        "owner",
+        "rule-owner",
         metadata::Role::Owner,
         metadata::Effect::Allow,
     )
     .await;
-    let developer = authenticated_as(&pool, "developer").await;
-    let owner = authenticated_as(&pool, "owner").await;
+    let reader = authenticated_as(&pool, "rule-reader").await;
+    let owner = authenticated_as(&pool, "rule-owner").await;
     let app = build_app(state.clone());
-
-    let suffix = Uuid::new_v4().simple().to_string();
-    let provider_slug = format!("review-provider-{suffix}");
-    let provider = state.model_catalog.create(
-        org_id.as_uuid(),
-        metadata::CatalogKind::Provider,
-        &provider_slug,
-        &serde_json::json!({"display_name":"Review provider","kind":"openai-compatible","base_url":"http://127.0.0.1:11434/v1","secret_ref":{"store":"platform","name":"review-key"},"external":false,"enabled":true,"data_residency":"us-east"}),
-        "owner",
-    ).await.unwrap();
-    for (slug, model_id) in [("opus", "model-opus"), ("synth", "model-synth")] {
-        state.model_catalog.create(
-            org_id.as_uuid(),
-            metadata::CatalogKind::Deployment,
-            slug,
-            &serde_json::json!({"provider":provider_slug,"model_id":model_id,"compatibility_profile":"openai-chat-completions-v1","max_concurrency":1,"enabled":true}),
-            "owner",
-        ).await.unwrap();
-    }
-
-    let (status, rule) = get_json_as(
-        &app,
-        Some(&developer),
-        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{rule}");
-    assert_eq!(
-        rule["enabled"], false,
-        "a repository without a rule is disabled by default: {rule}"
-    );
-    assert_eq!(rule["follow_up_tasks"], false);
-
-    let body = serde_json::json!({
-        "enabled": true,
-        "sequence_mode": "parallel",
-        "synthesizer_model": "synth",
-        "token_budget": 10000,
-        "follow_up_tasks": true,
-        "reviewers": [{ "model": "opus", "focus": "correctness", "skills": ["review"] }],
-    });
-    let (status, blocked) = put_json_as(
+    let uri = format!("/repos/{}/ai-review-rule", repo_id.as_uuid());
+    let (status, snapshot) = get_json_as(&app, Some(&reader), &uri).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["enabled"], false);
+    let (status, response) = put_json_as(
         &app,
         Some(&owner),
-        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
-        body.clone(),
-    ).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "review cannot be enabled before its organization policy: {blocked}");
-    assert!(blocked.to_string().contains("no AI review data policy"), "{blocked}");
-
-    let (status, empty_policy) = get_json_as(
-        &app,
-        Some(&owner),
-        &format!("/orgs/{}/ai-review-data-policy", org_id.as_uuid()),
-    ).await;
-    assert_eq!(status, StatusCode::OK, "{empty_policy}");
-    assert_eq!(empty_policy["configured"], false);
-    let (status, saved_policy) = put_json_as(
-        &app,
-        Some(&owner),
-        &format!("/orgs/{}/ai-review-data-policy", org_id.as_uuid()),
-        serde_json::json!({"provider_ids":[provider.id],"allowed_regions":["us-east"]}),
-    ).await;
-    assert_eq!(status, StatusCode::OK, "{saved_policy}");
-    assert_eq!(saved_policy["configured"], true);
-
-    let policies = metadata::ai_review_policy::PostgresAiReviewDataPolicyRepository::new(pool.clone());
-
-    policies.save(org_id.as_uuid(), metadata::ai_review_policy::AiReviewDataPolicyConfig {
-        provider_ids: vec![provider.id],
-        allowed_regions: vec!["eu-west".to_owned()],
-        updated_by: "owner".to_owned(),
-    }).await.unwrap();
-    let (status, blocked) = put_json_as(
-        &app,
-        Some(&owner),
-        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
-        body.clone(),
-    ).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "a provider in a disallowed region cannot enable review: {blocked}");
-    assert!(blocked.to_string().contains("residency is not allowed"), "{blocked}");
-    policies.save(org_id.as_uuid(), metadata::ai_review_policy::AiReviewDataPolicyConfig {
-        provider_ids: vec![provider.id],
-        allowed_regions: vec!["us-east".to_owned()],
-        updated_by: "owner".to_owned(),
-    }).await.unwrap();
-
-    let (status, refused) = put_json_as(
-        &app,
-        Some(&developer),
-        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
-        body.clone(),
+        &uri,
+        serde_json::json!({"enabled":true}),
     )
     .await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "a developer cannot change the rule: {refused}"
+        StatusCode::METHOD_NOT_ALLOWED,
+        "legacy writes are removed: {response}"
     );
-
-    let (status, saved) = put_json_as(
-        &app,
-        Some(&owner),
-        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
-        body,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved["enabled"], true);
-    assert_eq!(saved["sequence_mode"], "parallel");
-    assert_eq!(saved["reviewers"][0]["model"], "opus");
-
-    let (status, reread) = get_json_as(
-        &app,
-        Some(&developer),
-        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(reread["token_budget"], 10000);
-    assert_eq!(
-        reread["follow_up_tasks"], true,
-        "the follow-up opt-in round-trips"
-    );
-
-    let too_many = serde_json::json!({
-        "enabled": true, "sequence_mode": "sequential", "synthesizer_model": "s", "token_budget": 1,
-        "reviewers": (0..6).map(|i| serde_json::json!({ "model": format!("m{i}"), "focus": "", "skills": [] })).collect::<Vec<_>>(),
-    });
-    let (status, body) = put_json_as(
-        &app,
-        Some(&owner),
-        &format!("/repos/{}/ai-review-rule", repo_id.as_uuid()),
-        too_many,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "more than five reviewers is refused: {body}"
-    );
-    assert!(body.to_string().contains("at most 5"), "{body}");
+    let rules = metadata::PostgresAiReviewRuleRepository::new(pool.clone());
+    assert!(rules.get_rule(repo_id).await.unwrap().is_none());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ai_review_run WHERE repo_id = $1")
+        .bind(repo_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]
@@ -337,8 +220,17 @@ async fn review_process_is_inherited_from_org_tree_and_can_be_overridden_by_repo
         unchanged_inherited_body,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "a repository can preserve inherited profiles when creating an override: {copied}");
-    assert_eq!(copied.pointer("/stages/0/profiles/0").and_then(serde_json::Value::as_str), Some(root_profile_id.as_str()));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a repository can preserve inherited profiles when creating an override: {copied}"
+    );
+    assert_eq!(
+        copied
+            .pointer("/stages/0/profiles/0")
+            .and_then(serde_json::Value::as_str),
+        Some(root_profile_id.as_str())
+    );
 
     let override_body = serde_json::json!({"tag":"AI Review","stages":[{"profiles":[child_profile],"mode":"sequential"}],"supervisor_profile_id":child_supervisor});
     let (status, saved_override) = put_json_as(
@@ -385,19 +277,18 @@ async fn review_process_is_inherited_from_org_tree_and_can_be_overridden_by_repo
 }
 
 #[tokio::test]
-async fn predefined_review_profiles_are_created_once_from_an_organization_worker_image() {
-    let repo_root = tempfile::tempdir().expect("temporary repository storage is created");
+async fn predefined_profile_bootstrap_route_is_removed_without_catalog_writes() {
+    let repo_root = tempfile::tempdir().unwrap();
     let state = test_state_real_db(repo_root.path()).await;
     let pool = state.db_pool.clone();
     let org = common::OrgId::generate();
-    let suffix = Uuid::new_v4().simple().to_string();
     state
         .organizations
         .create_organization(
             org,
             None,
-            "Review Presets",
-            common::OrgSlug::new(format!("review_presets_{suffix}")).unwrap(),
+            "No presets",
+            common::OrgSlug::new(format!("no_presets_{}", Uuid::new_v4().simple())).unwrap(),
         )
         .await
         .unwrap();
@@ -411,95 +302,23 @@ async fn predefined_review_profiles_are_created_once_from_an_organization_worker
     .await;
     let owner = authenticated_as(&pool, "preset-owner").await;
     let app = build_app(state.clone());
-
-    let registry = format!("review-registry-{suffix}");
-    state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Registry, &registry, &serde_json::json!({"display_name":"Review registry","url":"http://127.0.0.1:9","discovery":{},"enabled":true}), "test").await.unwrap();
-    let image = format!("review-image-{suffix}");
-    state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Image, &image, &serde_json::json!({"display_name":"Review worker","registry":registry,"reference":format!("127.0.0.1:9/agents/review@sha256:{}", "ab".repeat(32)),"roles":["explore","propose","coding","reviewer","supervisor"],"stack_tags":[],"tags":[]}), "test").await.unwrap();
-    state.model_catalog.create(org.as_uuid(), metadata::CatalogKind::Profile, &format!("worker-{suffix}"), &serde_json::json!({"display_name":"Worker","purpose":"Base worker","ready":true,"capabilities":["coding"],"allowed_tools":[],"isolation":"standard","image":image,"service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":600,"max_model_rounds":16,"max_tool_calls":64}), "test").await.unwrap();
-
     let uri = format!(
         "/orgs/{}/ai-review-processes/predefined-profiles",
         org.as_uuid()
     );
-    let (status, first) = post_json_as(&app, Some(&owner), &uri, serde_json::json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    let first = first
-        .as_array()
-        .expect("preset endpoint returns profile list");
-    assert_eq!(
-        first.len(),
-        6,
-        "all reviewer and supervisor presets are installed"
-    );
-    let ids: std::collections::BTreeSet<_> = first
-        .iter()
-        .filter_map(|profile| profile["id"].as_str())
-        .collect();
-    assert_eq!(ids.len(), 6, "preset profiles have distinct stable ids");
-    assert!(
-        first
-            .iter()
-            .any(|profile| profile["slug"] == "ai-review-review-supervisor")
-    );
-    for id in &ids {
-        let profile = state
-            .model_catalog
-            .get(Uuid::parse_str(id).expect("returned profile id is a UUID"))
-            .await
-            .unwrap();
+    let (status, body) = post_json_as(&app, Some(&owner), &uri, serde_json::json!({})).await;
         assert_eq!(
-            profile.body["ready"], true,
-            "installed profile is ready in the catalog"
+        status,
+        StatusCode::NOT_FOUND,
+        "preset bootstrap is no longer an API: {body}"
         );
-        assert_eq!(
-            profile.body["allowed_tools"],
-            serde_json::json!(agent_controller_core::REVIEW_CONTEXT_TOOLS),
-            "review presets offer only the declared read tools"
-        );
-    }
-
-    let editable = state
+    let profiles = state
         .model_catalog
-        .get(
-            Uuid::parse_str(
-                first
-                    .iter()
-                    .find(|profile| profile["slug"] == "ai-review-dba")
-                    .expect("DBA preset is installed")["id"]
-                    .as_str()
-                    .expect("profile id is text"),
-            )
-            .expect("profile id is a UUID"),
-        )
+        .list(Some(org.as_uuid()), Some(metadata::CatalogKind::Profile))
         .await
         .unwrap();
-    let mut renamed_body = editable.body.clone();
-    renamed_body["display_name"] = serde_json::json!("Database reviewer");
-    state
-        .model_catalog
-        .new_version(editable.id, editable.version, &renamed_body, "preset-owner")
-        .await
-        .unwrap();
-
-    let (status, second) = post_json_as(&app, Some(&owner), &uri, serde_json::json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{second}");
-    let second = second
-        .as_array()
-        .expect("repeated installation returns profile list");
-    let second_ids: std::collections::BTreeSet<_> = second
-        .iter()
-        .filter_map(|profile| profile["id"].as_str())
-        .collect();
-    assert_eq!(
-        second_ids, ids,
-        "re-enabling review presets reuses the existing catalog entries"
-    );
     assert!(
-        second
-            .iter()
-            .any(|profile| profile["slug"] == "ai-review-dba"
-                && profile["display_name"] == "Database reviewer"),
-        "preset identity survives a display-name edit"
+        profiles.is_empty(),
+        "removed endpoint must not seed catalog profiles"
     );
 }

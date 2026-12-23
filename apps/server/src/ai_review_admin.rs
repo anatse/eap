@@ -1,10 +1,8 @@
-//! The repo-level AI review rule over REST (`managed-mr-ai-review` 2.2): the settings a person
-//! needs to configure before the feature can run at all.
+//! Managed AI review process and read-only legacy configuration APIs.
 //!
 //! | route | requires |
 //! |---|---|
 //! | `GET /repos/{id}/ai-review-rule` | `read` on the repo |
-//! | `PUT /repos/{id}/ai-review-rule` | `admin` on the repo |
 //!
 //! `read` is enough to see how a repository is configured; only an admin changes it, the same bar
 //! `default_reviewers.rs` and `branch_protection.rs` already set for this settings page. A
@@ -25,258 +23,11 @@ use metadata::ai_review_policy::{
     AiReviewDataPolicy, AiReviewDataPolicyConfig, PostgresAiReviewDataPolicyRepository,
 };
 use metadata::{
-    AiReviewRule, AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode,
-    AiReviewTriggerMode, CatalogKind, MergeRequestStatus, NewAiReviewReviewer,
+    AiReviewRule, AiReviewRuleRepository, AiReviewTriggerMode, MergeRequestStatus,
     PostgresAiReviewRuleRepository,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-const REVIEW_PRESETS: [(&str, &str, &str, &str); 6] = [
-    (
-        "dba",
-        "DBA",
-        "reviewer",
-        "Review database schemas, migrations, indexes, locks, query plans, and data compatibility.",
-    ),
-    (
-        "developer",
-        "Developer",
-        "reviewer",
-        "Review correctness, boundaries, error handling, tests, and readability.",
-    ),
-    (
-        "architect",
-        "Software Architect",
-        "reviewer",
-        "Review module boundaries, contracts, dependencies, scalability, and architectural invariants.",
-    ),
-    (
-        "support-devops",
-        "Support Engineer / DevOps",
-        "reviewer",
-        "Review deployment, configuration, observability, rollback, and operational risks.",
-    ),
-    (
-        "security",
-        "CyberSecurity Engineer",
-        "reviewer",
-        "Review access control, secrets, injection, untrusted input, and data leaks.",
-    ),
-    (
-        "review-supervisor",
-        "Review supervisor",
-        "supervisor",
-        "Synthesize reviewer findings, remove duplicates, preserve provenance, and do not review code independently.",
-    ),
-];
-
-#[derive(Debug, Serialize)]
-pub struct AiReviewPresetProfileResponse {
-    pub id: Uuid,
-    pub slug: String,
-    pub display_name: String,
-    pub role: String,
-    pub origin: &'static str,
-}
-
-pub async fn install_ai_review_profile_presets(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> Response {
-    let claims = match authn::authenticate(&state, &headers).await {
-        Ok(claims) => claims,
-        Err(response) => return response,
-    };
-    if let Err(response) = state
-        .authorizer
-        .enforce(
-            &claims,
-            Resource::Organization(common::OrgId::new(id)),
-            Action::Admin,
-        )
-        .await
-        .map_err(authn::forbidden)
-    {
-        return response;
-    }
-    match ensure_ai_review_profile_presets(&state, id, &claims.subject).await {
-        Ok(profiles) => Json(profiles).into_response(),
-        Err(error) => error_response(error),
-    }
-}
-
-async fn ensure_ai_review_profile_presets(
-    state: &AppState,
-    org_id: Uuid,
-    actor: &str,
-) -> Result<Vec<AiReviewPresetProfileResponse>, Error> {
-    let catalog = &state.model_catalog;
-    let mut profiles = catalog
-        .list(Some(org_id), Some(CatalogKind::Profile))
-        .await?;
-    let images = catalog.list(Some(org_id), Some(CatalogKind::Image)).await?;
-    let template = profiles
-        .iter()
-        .filter(|profile| {
-            profile
-                .body
-                .get("ready")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        })
-        .filter_map(|profile| {
-            let image_slug = profile.body.get("image")?.as_str()?;
-            let image_supports_review = images.iter().any(|image| {
-                image.slug == image_slug
-                    && ["reviewer", "supervisor"].iter().all(|role| {
-                        image
-                            .body
-                            .get("roles")
-                            .and_then(serde_json::Value::as_array)
-                            .is_some_and(|roles| {
-                                roles.iter().any(|value| value.as_str() == Some(role))
-                            })
-                    })
-            });
-            image_supports_review.then_some(((*profile).clone(), image_slug.to_owned()))
-        })
-        .min_by(|left, right| left.0.slug.cmp(&right.0.slug));
-    let mut installed = Vec::with_capacity(REVIEW_PRESETS.len());
-    for (slug, display_name, role, purpose) in REVIEW_PRESETS {
-        let preset_slug = format!("ai-review-{slug}");
-        let profile = match profiles
-            .iter()
-            .find(|profile| profile.slug == preset_slug)
-            .cloned()
-        {
-            Some(profile) => profile,
-            None => {
-                let (template, image_slug) = template.as_ref().ok_or_else(|| Error::InvalidInput(
-                    "AI review presets need a ready organization profile whose image supports reviewer and supervisor roles".to_owned(),
-                ))?;
-                let body = review_preset_body(
-                    &template.body,
-                    image_slug,
-                    slug,
-                    display_name,
-                    role,
-                    purpose,
-                )?;
-                match crate::model_catalog_write::create_catalog_entity(
-                    state,
-                    actor,
-                    crate::model_catalog_write::CatalogCreateSpec {
-                        org_id,
-                        kind: CatalogKind::Profile,
-                        slug: preset_slug.clone(),
-                        body,
-                        accept_unverified: false,
-                        reason: None,
-                        actor_kind: crate::model_catalog_write::CatalogActorKind::Human,
-                    },
-                )
-                .await
-                {
-                    Ok(profile) => {
-                        profiles.push(profile.clone());
-                        profile
-                    }
-                    Err(Error::Conflict(_)) => {
-                        let profile = catalog
-                        .list(Some(org_id), Some(CatalogKind::Profile))
-                        .await?
-                        .into_iter()
-                        .find(|profile| profile.slug == preset_slug)
-                        .ok_or_else(|| Error::Conflict(format!("catalog slug {preset_slug} was claimed during preset installation")))?;
-                        profiles.push(profile.clone());
-                        profile
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        };
-        let capabilities = profile
-            .body
-            .get("capabilities")
-            .and_then(serde_json::Value::as_array);
-        if profile
-            .body
-            .get("review_preset")
-            .and_then(serde_json::Value::as_str)
-            != Some(slug)
-            || !capabilities.is_some_and(|items| {
-                items.iter().any(|item| item.as_str() == Some(role))
-                    && items.iter().any(|item| item.as_str() == Some("read-only"))
-            })
-            || profile
-                .body
-                .get("allowed_tools")
-                .and_then(serde_json::Value::as_array)
-                .is_none_or(|tools| tools.is_empty())
-        {
-            return Err(Error::Conflict(format!(
-                "catalog profile slug {preset_slug} is reserved for the managed review preset"
-            )));
-        }
-        installed.push(AiReviewPresetProfileResponse {
-            id: profile.id,
-            slug: profile.slug,
-            display_name: profile
-                .body
-                .get("display_name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(display_name)
-                .to_owned(),
-            role: role.to_owned(),
-            origin: "predefined",
-        });
-    }
-    Ok(installed)
-}
-
-fn review_preset_body(
-    template: &serde_json::Value,
-    image: &str,
-    preset: &str,
-    display_name: &str,
-    role: &str,
-    purpose: &str,
-) -> Result<serde_json::Value, Error> {
-    let required = |key: &str| {
-        template.get(key).cloned().ok_or_else(|| {
-            Error::InvalidInput(format!("worker profile is missing required field {key}"))
-        })
-    };
-    let deadline = template
-        .get("deadline_seconds")
-        .and_then(serde_json::Value::as_u64)
-        .filter(|seconds| *seconds > 0)
-        .ok_or_else(|| {
-            Error::InvalidInput("worker profile needs a positive deadline_seconds".to_owned())
-        })?
-        .min(600);
-    Ok(serde_json::json!({
-        "display_name": display_name,
-        "purpose": purpose,
-        "review_preset": preset,
-        "ready": true,
-        "capabilities": [role, "read-only"],
-        "allowed_tools": agent_controller_core::REVIEW_CONTEXT_TOOLS,
-        "isolation": required("isolation")?,
-        "image": image,
-        "service_account": required("service_account")?,
-        "cpu_limit": required("cpu_limit")?,
-        "memory_limit": required("memory_limit")?,
-        "deadline_seconds": deadline,
-        "max_attempts": 1,
-        "max_model_rounds": 16,
-        "max_tool_calls": 64,
-        "max_model_limit_wait_seconds": 0,
-        "provider_retry_delay_seconds": 0
-    }))
-}
 
 #[derive(Debug, Serialize)]
 pub struct AiReviewProcessResponse {
@@ -768,32 +519,6 @@ pub async fn get_ai_review_rule(
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AiReviewReviewerRequest {
-    pub model: String,
-    #[serde(default)]
-    pub focus: String,
-    #[serde(default)]
-    pub skills: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AiReviewRuleRequest {
-    pub auto_fix_categories: Option<Vec<metadata::ai_review::AiReviewFindingCategory>>,
-    pub enabled: bool,
-    #[serde(default)]
-    pub trigger_mode: Option<String>,
-    pub sequence_mode: String,
-    #[serde(default)]
-    pub synthesizer_model: Option<String>,
-    #[serde(default)]
-    pub token_budget: Option<i64>,
-    #[serde(default)]
-    pub follow_up_tasks: bool,
-    #[serde(default)]
-    pub reviewers: Vec<AiReviewReviewerRequest>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct AiReviewDataPolicyResponse {
     pub configured: bool,
@@ -834,12 +559,18 @@ pub async fn get_org_ai_review_language(
     if let Err(response) = authorize_org(&state, &headers, id, Action::Read).await {
         return response;
     }
-    match sqlx::query_scalar::<_, String>("SELECT ai_review_language FROM organization WHERE id = $1")
-        .bind(id).fetch_optional(&state.db_pool).await
+    match sqlx::query_scalar::<_, String>(
+        "SELECT ai_review_language FROM organization WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db_pool)
+    .await
     {
         Ok(Some(language)) => Json(serde_json::json!({ "language": language })).into_response(),
         Ok(None) => error_response(Error::NotFound(format!("organization {id}"))),
-        Err(error) => error_response(Error::Other(format!("failed to read organization AI review language: {error}"))),
+        Err(error) => error_response(Error::Other(format!(
+            "failed to read organization AI review language: {error}"
+        ))),
     }
 }
 
@@ -853,11 +584,16 @@ pub async fn put_org_ai_review_language(
         return response;
     }
     match sqlx::query("UPDATE organization SET ai_review_language = $2 WHERE id = $1")
-        .bind(id).bind(setting.language.as_str()).execute(&state.db_pool).await
+        .bind(id)
+        .bind(setting.language.as_str())
+        .execute(&state.db_pool)
+        .await
     {
         Ok(result) if result.rows_affected() == 1 => Json(setting).into_response(),
         Ok(_) => error_response(Error::NotFound(format!("organization {id}"))),
-        Err(error) => error_response(Error::Other(format!("failed to update organization AI review language: {error}"))),
+        Err(error) => error_response(Error::Other(format!(
+            "failed to update organization AI review language: {error}"
+        ))),
     }
 }
 
@@ -926,94 +662,6 @@ pub async fn put_org_ai_review_data_policy(
     }
 }
 
-pub async fn put_ai_review_rule(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    Json(req): Json<AiReviewRuleRequest>,
-) -> Response {
-    let repo_id = RepoId::new(id);
-    if let Err(response) = authorize(&state, &headers, repo_id, Action::Admin).await {
-        return response;
-    }
-    let trigger_mode =
-        match AiReviewTriggerMode::parse(req.trigger_mode.as_deref().unwrap_or("title")) {
-            Ok(mode) => mode,
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "trigger_mode must be title or tags",
-                )
-                    .into_response();
-            }
-        };
-    let sequence_mode = match AiReviewSequenceMode::parse(&req.sequence_mode) {
-        Ok(mode) => mode,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "sequence_mode must be sequential or parallel, got {:?}",
-                    req.sequence_mode
-                ),
-            )
-                .into_response();
-        }
-    };
-    let config = AiReviewRuleConfig {
-        enabled: req.enabled,
-        trigger_mode,
-        sequence_mode,
-        synthesizer_model: req
-            .synthesizer_model
-            .map(|model| model.trim().to_owned())
-            .filter(|model| !model.is_empty()),
-        token_budget: req.token_budget,
-        follow_up_tasks: req.follow_up_tasks,
-        auto_fix_categories: req.auto_fix_categories,
-        reviewers: req
-            .reviewers
-            .into_iter()
-            .map(|reviewer| NewAiReviewReviewer {
-                model: reviewer.model.trim().to_owned(),
-                focus: reviewer.focus.trim().to_owned(),
-                skills: reviewer.skills,
-            })
-            .collect(),
-    };
-    if let Err(error) = metadata::ai_review::validate_ai_review_rule(&config) {
-        return error_response(error);
-    }
-    if config.enabled {
-        if !agent_controller_core::review_redaction::is_available() {
-            return error_response(Error::Conflict(
-                "managed review cannot be enabled because request redaction is unavailable".into(),
-            ));
-        }
-        let models = config
-            .reviewers
-            .iter()
-            .map(|reviewer| reviewer.model.as_str())
-            .chain(config.synthesizer_model.iter().map(String::as_str));
-        for model in models {
-            if let Err(reason) =
-                crate::ai_review_worker::resolve_deployment(&state.db_pool, repo_id, model).await
-            {
-                return error_response(Error::InvalidInput(format!(
-                    "managed review cannot be enabled: {reason}"
-                )));
-            }
-        }
-    }
-    match PostgresAiReviewRuleRepository::new(state.db_pool.clone())
-        .save_rule(repo_id, config)
-        .await
-    {
-        Ok(rule) => Json(AiReviewRuleResponse::from(rule)).into_response(),
-        Err(e) => error_response(e),
-    }
-}
-
 /// Requests a manual review rerun. Repeating one Idempotency-Key returns the same run.
 #[derive(Serialize, sqlx::FromRow)]
 struct ReviewProcessAttempt {
@@ -1041,7 +689,9 @@ pub async fn confirm_ai_review_finding(
         Err(response) => return response,
     };
     if claims.token_kind != auth::pat::TokenKind::Human {
-        return error_response(Error::Forbidden("only a human can confirm a review finding".into()));
+        return error_response(Error::Forbidden(
+            "only a human can confirm a review finding".into(),
+        ));
     }
     match record_ai_review_confirmation(&state, repo, mr_id, comment_id, &claims.subject).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1065,11 +715,14 @@ pub(crate) async fn record_ai_review_confirmation(
         return Err(Error::NotFound(format!("merge request {mr_id}")));
     }
     let mut tx = metadata::ref_lock::acquire_many(
-        &state.db_pool, &[repo.as_uuid(), mr.source_repo_id.as_uuid()],
-    ).await.map_err(db_error)?;
-    type ConfirmationSnapshot = (String, String, String, String, String, Option<Uuid>);
+        &state.db_pool,
+        &[repo.as_uuid(), mr.source_repo_id.as_uuid()],
+    )
+    .await
+    .map_err(db_error)?;
+    type ConfirmationSnapshot = (String, String, String, String, Uuid);
     let current: Option<ConfirmationSnapshot> = sqlx::query_as(
-        "SELECT review.head_sha, review.base_sha, mr.source_branch, mr.target_branch, mr.title, review.process_id
+        "SELECT review.head_sha, review.base_sha, mr.source_branch, mr.target_branch, review.process_id
          FROM ai_review_finding finding
          JOIN ai_review_run review ON review.id = finding.review_run_id
          JOIN merge_request mr ON mr.id = review.mr_id
@@ -1081,7 +734,8 @@ pub(crate) async fn record_ai_review_confirmation(
            AND comment.review_state = 'open' AND comment.category = 'issue'
            AND review.state = 'published' AND NOT review.dry_run
            AND generation.marker_present AND generation.generation = review.generation
-           AND (review.process_id IS NULL OR review.selected_tag = ANY(mr.tags))
+           AND review.process_id IS NOT NULL AND review.process_version IS NOT NULL
+           AND review.selected_tag = ANY(mr.tags)
            AND review.id = (
                SELECT latest.id FROM ai_review_run latest
                WHERE latest.repo_id = $2 AND latest.mr_id = $3 AND NOT latest.dry_run
@@ -1092,24 +746,36 @@ pub(crate) async fn record_ai_review_confirmation(
     )
     .bind(comment_id).bind(repo.as_uuid()).bind(mr_id).bind(mr.source_repo_id.as_uuid())
     .fetch_optional(&mut *tx).await.map_err(db_error)?;
-    let Some((head_sha, base_sha, source_branch, target_branch, title, process)) = current else {
-        return Err(Error::Conflict("the finding is not open in the current published review".into()));
+    let Some((head_sha, base_sha, source_branch, target_branch, _process)) = current else {
+        return Err(Error::Conflict(
+            "the finding is not open in the current published review".into(),
+        ));
     };
-    if process.is_none() && !crate::ai_review_trigger::title_carries_marker(&title) {
-        return Err(Error::Conflict("the merge request no longer carries the AI Review marker".into()));
-    }
-    let head = resolve_branch_tip(state.git_backend.as_ref(), mr.source_repo_id, &source_branch).await?;
+    let head = resolve_branch_tip(
+        state.git_backend.as_ref(),
+        mr.source_repo_id,
+        &source_branch,
+    )
+    .await?;
     let target = resolve_branch_tip(state.git_backend.as_ref(), repo, &target_branch).await?;
-    let base = state.git_backend.merge_base(repo, target, head.clone(), None).await?;
+    let base = state
+        .git_backend
+        .merge_base(repo, target, head.clone(), None)
+        .await?;
     if head.as_str() != head_sha || base.as_str() != base_sha {
-        return Err(Error::Conflict("the review head or merge base has changed".into()));
+        return Err(Error::Conflict(
+            "the review head or merge base has changed".into(),
+        ));
     }
     sqlx::query(
         "UPDATE ai_review_finding SET confirmed_by = $2, confirmed_at = now()
          WHERE comment_id = $1 AND confirmed_at IS NULL",
     )
-    .bind(comment_id).bind(subject)
-    .execute(&mut *tx).await.map_err(db_error)?;
+    .bind(comment_id)
+    .bind(subject)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
     tx.commit().await.map_err(db_error)?;
     if let Err(error) = crate::ai_review_fix::enqueue(state, repo, mr_id, Some(comment_id)).await {
         tracing::warn!(%repo, %mr_id, %comment_id, %error, "confirmed AI review fix could not be enqueued");
@@ -1138,7 +804,11 @@ pub async fn get_mr_ai_review_process(
     .await
     {
         Ok(run) => run,
-        Err(error) => return error_response(Error::Other(format!("failed to read MR review run: {error}"))),
+        Err(error) => {
+            return error_response(Error::Other(format!(
+                "failed to read MR review run: {error}"
+            )));
+        }
     };
     let Some((run_id, state_name, tag, process_id, version)) = run else {
         return Json(serde_json::Value::Null).into_response();
@@ -1146,7 +816,11 @@ pub async fn get_mr_ai_review_process(
     let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
     let process = match rules.get_process_version(process_id, version).await {
         Ok(Some(process)) => process,
-        Ok(None) => return error_response(Error::NotFound(format!("AI review process {process_id} version {version}"))),
+        Ok(None) => {
+            return error_response(Error::NotFound(format!(
+                "AI review process {process_id} version {version}"
+            )));
+        }
         Err(error) => return error_response(error),
     };
     let blocks: Vec<(Vec<i32>, String, Option<i32>)> = match sqlx::query_as(
@@ -1188,7 +862,8 @@ pub async fn get_mr_ai_review_process(
             "path": path, "status": status, "selected_case": selected_case,
         })).collect::<Vec<_>>(),
         "attempts": attempts,
-    })).into_response()
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1208,13 +883,21 @@ pub async fn retry_mr_ai_review_stage(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let Some(key) = headers.get("idempotency-key").and_then(|value| value.to_str().ok()).map(str::trim) else {
-        return error_response(Error::InvalidInput("Idempotency-Key header is required".to_owned()));
+    let Some(key) = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    else {
+        return error_response(Error::InvalidInput(
+            "Idempotency-Key header is required".to_owned(),
+        ));
     };
     let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
     let run = match rules.get_run(request.run_id).await {
         Ok(Some(run)) if run.repo_id == repo_id && run.mr_id == mr_id => run,
-        Ok(_) => return error_response(Error::NotFound(format!("AI review run {}", request.run_id))),
+        Ok(_) => {
+            return error_response(Error::NotFound(format!("AI review run {}", request.run_id)));
+        }
         Err(error) => return error_response(error),
     };
     let mr = match state.merge_requests.get(mr_id).await {
@@ -1231,14 +914,22 @@ pub async fn retry_mr_ai_review_stage(
         Ok(target) => target,
         Err(error) => return error_response(error),
     };
-    let base = match git.merge_base(mr.target_repo_id, target, head.clone(), None).await {
+    let base = match git
+        .merge_base(mr.target_repo_id, target, head.clone(), None)
+        .await
+    {
         Ok(base) => base,
         Err(error) => return error_response(error),
     };
     if head.as_str() != run.head_sha || base.as_str() != run.base_sha {
-        return error_response(Error::Conflict("the review snapshot has been superseded".to_owned()));
+        return error_response(Error::Conflict(
+            "the review snapshot has been superseded".to_owned(),
+        ));
     }
-    match rules.retry_stage(&run, request.stage_id, &claims.subject, key).await {
+    match rules
+        .retry_stage(&run, request.stage_id, &claims.subject, key)
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => error_response(error),
     }
@@ -1265,7 +956,9 @@ pub async fn dry_run_ai_review(
     body: Option<Json<AiReviewDryRunRequest>>,
 ) -> Response {
     match body.and_then(|Json(body)| body.source_run_id) {
-        Some(source_run_id) => start_historical_dry_run(&state, &headers, RepoId::new(id), mr_id, source_run_id).await,
+        Some(source_run_id) => {
+            start_historical_dry_run(&state, &headers, RepoId::new(id), mr_id, source_run_id).await
+        }
         None => start_ai_review_run(state, headers, id, mr_id, true).await,
     }
 }
@@ -1281,11 +974,20 @@ async fn start_historical_dry_run(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let Some(key) = headers.get("idempotency-key").and_then(|value| value.to_str().ok()).map(str::trim) else {
-        return error_response(Error::InvalidInput("Idempotency-Key header is required".to_owned()));
+    let Some(key) = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    else {
+        return error_response(Error::InvalidInput(
+            "Idempotency-Key header is required".to_owned(),
+        ));
     };
     let runs = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
-    match runs.replay_review(mr_id, repo_id, source_run_id, &claims.subject, key).await {
+    match runs
+        .replay_review(mr_id, repo_id, source_run_id, &claims.subject, key)
+        .await
+    {
         Ok(run) => review_run_response(&run, true),
         Err(error) => error_response(error),
     }
@@ -1328,30 +1030,6 @@ async fn start_ai_review_run(
         ));
     }
     let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
-    let trigger_mode = if dry_run {
-        AiReviewTriggerMode::Tags
-    } else {
-        match rules.get_rule(repo_id).await {
-            Ok(Some(rule)) if rule.enabled => rule.trigger_mode,
-            Ok(_) => return error_response(Error::Conflict(
-                "AI review is not enabled for this repository".to_owned(),
-            )),
-            Err(error) => return error_response(error),
-        }
-    };
-    let (selected_tag, process) = match trigger_mode {
-        AiReviewTriggerMode::Title if crate::ai_review_trigger::title_carries_marker(&mr.title) => {
-            (
-                crate::ai_review_trigger::AI_REVIEW_TITLE_TAG.to_owned(),
-                None,
-            )
-        }
-        AiReviewTriggerMode::Title => {
-            return error_response(Error::Conflict(
-                "the merge request no longer carries the AI Review title marker".to_owned(),
-            ));
-        }
-        AiReviewTriggerMode::Tags => {
             let deps = crate::ai_review_trigger::AiReviewTriggerDeps {
                 rules: &rules,
                 merge_requests: state.merge_requests.as_ref(),
@@ -1360,16 +1038,15 @@ async fn start_ai_review_run(
                 organizations: state.organizations.as_ref(),
                 check_runs: state.check_runs.as_ref(),
             };
+    let (selected_tag, process) =
             match crate::ai_review_trigger::select_tagged_process(&deps, repo_id, &mr.tags).await {
-                Ok(Some((process, tag))) => (tag, Some(process)),
+            Ok(Some((process, tag))) => (tag, process),
                 Ok(None) => {
                     return error_response(Error::Conflict(
                         "no configured AI review process matches the merge request tags".to_owned(),
                     ));
                 }
                 Err(error) => return error_response(Error::Other(error)),
-            }
-        }
     };
     let head = match resolve_branch_tip(
         state.git_backend.as_ref(),
@@ -1399,25 +1076,20 @@ async fn start_ai_review_run(
         Ok(base) => base,
         Err(error) => return error_response(error),
     };
-    let process_id = process.as_ref().map(|process| process.id);
-    let process_version = process.as_ref().map(|process| process.version);
+    let process_id = Some(process.id);
+    let process_version = Some(process.version);
     let request = metadata::ManualAiReviewRerun {
         id: Uuid::new_v4(),
         repo_id,
         mr_id,
         idempotency_key: key,
-        trigger_mode,
+        trigger_mode: AiReviewTriggerMode::Tags,
         head_sha: head.as_str(),
         base_sha: base.as_str(),
         selected_tag: &selected_tag,
         process_id,
         process_version,
     };
-    if dry_run && process_id.is_none() {
-        return error_response(Error::Conflict(
-            "AI review dry-run requires a configured tag process".to_owned(),
-        ));
-    }
     let run_result = if dry_run {
         rules.enqueue_dry_run(request).await
     } else {
@@ -1512,7 +1184,11 @@ pub async fn get_ai_review_dry_run(
     .await
     {
         Ok(row) => row,
-        Err(error) => return error_response(Error::Other(format!("failed to read dry-run audit: {error}"))),
+        Err(error) => {
+            return error_response(Error::Other(format!(
+                "failed to read dry-run audit: {error}"
+            )));
+        }
     };
     let usage: serde_json::Value = match sqlx::query_scalar(
         "SELECT jsonb_build_object(
@@ -1530,7 +1206,11 @@ pub async fn get_ai_review_dry_run(
     .await
     {
         Ok(row) => row,
-        Err(error) => return error_response(Error::Other(format!("failed to read dry-run usage: {error}"))),
+        Err(error) => {
+            return error_response(Error::Other(format!(
+                "failed to read dry-run usage: {error}"
+            )));
+        }
     };
     Json(serde_json::json!({
         "run_id": run_id,

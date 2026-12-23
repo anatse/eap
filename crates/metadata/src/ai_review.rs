@@ -1132,14 +1132,13 @@ impl PostgresAiReviewRuleRepository {
             "SELECT EXISTS (
                 SELECT 1 FROM ai_review_generation generation
                 JOIN merge_request mr ON mr.id = generation.mr_id
-                JOIN ai_review_rule rule ON rule.repo_id = generation.repo_id
                 WHERE generation.repo_id = $1 AND generation.mr_id = $2
                   AND generation.generation = $3 AND generation.marker_present
-                  AND generation.selected_tag = $4 AND rule.enabled AND rule.trigger_mode = 'tags'
+                  AND generation.selected_tag = $4
                   AND mr.status = 'open' AND NOT mr.is_draft AND $4 = ANY(mr.tags)
                   AND $5 = (SELECT id FROM ai_review_run WHERE repo_id = $1 AND mr_id = $2 AND NOT dry_run
                             ORDER BY created_at DESC, id DESC LIMIT 1)
-                FOR SHARE OF generation, mr, rule
+                FOR SHARE OF generation, mr
             )",
         ).bind(run.repo_id.as_uuid()).bind(run.mr_id).bind(run.generation).bind(&run.selected_tag).bind(run.id)
             .fetch_one(&mut *tx).await.map_err(review_retry_error)?;

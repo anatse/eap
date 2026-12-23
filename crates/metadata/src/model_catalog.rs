@@ -846,8 +846,14 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if !(body.base_url.starts_with("http://") || body.base_url.starts_with("https://")) {
                 return Err(invalid("provider base_url must be an http(s) URL"));
             }
-            if body.data_residency.as_deref().is_some_and(|region| !crate::ai_review_policy::valid_region(region)) {
-                return Err(invalid("provider data_residency must be a canonical region identifier"));
+            if body
+                .data_residency
+                .as_deref()
+                .is_some_and(|region| !crate::ai_review_policy::valid_region(region))
+            {
+                return Err(invalid(
+                    "provider data_residency must be a canonical region identifier",
+                ));
             }
             non_empty("secret_ref.store", &body.secret_ref.store)?;
             non_empty("secret_ref.name", &body.secret_ref.name)?;
@@ -1088,21 +1094,6 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
         CatalogKind::Profile => {
             let body: ProfileBody = serde_json::from_value(body.clone())
                 .map_err(|e| invalid(format!("invalid profile: {e}")))?;
-            if body.review_preset.as_deref().is_some_and(|preset| {
-                !matches!(
-                    preset,
-                    "dba"
-                        | "developer"
-                        | "architect"
-                        | "support-devops"
-                        | "security"
-                        | "review-supervisor"
-                )
-            }) {
-                return Err(invalid(
-                    "review_preset must name a supported managed review preset",
-                ));
-            }
             // D17: a profile runs the image the catalog holds, never a reference typed into it. A profile without `image` is not saved,
             // and neither is one that still carries an `image_digest` string.
             if body.image.as_deref().is_none_or(str::is_empty) {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { getOrgAncestors, installOrgAiReviewProfilePresets, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, type AiReviewBlock, type AiReviewCondition, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
+import { getOrgAncestors, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, type AiReviewBlock, type AiReviewCondition, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -21,7 +21,6 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   const [treeEditorOpen, setTreeEditorOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [presetBusy, setPresetBusy] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
 
   useEffect(() => {
@@ -85,19 +84,6 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
     }
   }
 
-  async function installPresets() {
-    setPresetBusy(true);
-    setMessage(null);
-    try {
-      const installed = await installOrgAiReviewProfilePresets(orgId);
-      setMessage({ error: false, text: t("org_ai_review.presets_installed", { count: installed.length }) });
-    } catch (error) {
-      setMessage({ error: true, text: String(error) });
-    } finally {
-      setPresetBusy(false);
-    }
-  }
-
   function profileName(id: string) {
     const profile = profileById.get(id);
     return (typeof profile?.body.display_name === "string" && profile.body.display_name) || profile?.slug || id;
@@ -153,12 +139,8 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
           <h2 className="font-heading text-sm font-medium">{t(repoId ? "org_ai_review.repo_title" : "org_ai_review.title")}</h2>
           <p className="mt-1 text-xs text-muted-foreground">{t(repoId ? "org_ai_review.repo_description" : "org_ai_review.description")}</p>
         </div>
-        <div className="flex gap-2">
-          {!repoId && <Button size="sm" variant="outline" disabled={presetBusy} onClick={() => void installPresets()}>{presetBusy ? t("org_ai_review.installing_presets") : t("org_ai_review.install_presets")}</Button>}
           <Button size="sm" onClick={() => edit()}>{t("org_ai_review.new_process")}</Button>
         </div>
-      </div>
-      {!repoId && <p className="text-xs text-muted-foreground">{t("org_ai_review.preset_runtime_hint")}</p>}
 
       {message && <p role={message.error ? "alert" : "status"} className={message.error ? "text-sm text-destructive" : "text-sm text-emerald-700"}>{message.text}</p>}
       {processes === null && <p className="text-sm text-muted-foreground">{t("org_ai_review.loading")}</p>}
@@ -200,7 +182,7 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
               <div className="grid gap-2 sm:grid-cols-2">
                 {profiles.map((profile) => <label key={profile.id} className="flex items-center gap-2 text-xs">
                   <input type="checkbox" checked={stage.profiles.includes(profile.id)} onChange={(event) => setStages((current) => current.map((item, i) => i !== index ? item : { ...item, profiles: event.target.checked ? [...item.profiles, profile.id] : item.profiles.filter((id) => id !== profile.id) }))} />
-                  {profileName(profile.id)} <span className="text-muted-foreground">· {typeof profile.body.review_preset === "string" ? t("org_ai_review.predefined") : t("org_ai_review.custom")}</span>
+                  {profileName(profile.id)}
                 </label>)}
               </div>
               {stages.length > 1 && <Button size="sm" variant="ghost" className="self-start" onClick={() => setStages((current) => current.filter((_, i) => i !== index))}>{t("org_ai_review.remove_stage")}</Button>}
