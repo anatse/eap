@@ -22,7 +22,8 @@
     "collapse_sidebar": "Свернуть панель",
     "expand_sidebar": "Развернуть панель",
     "stat_strip_updated": "обновлялись за 7 дней",
-    "show_more_of": "Показано {{shown}} из {{total}}"
+    "show_more_of": "Показано {{shown}} из {{total}}",
+    "pslc_work_items": "Поручения PSLC"
   },
   "stats_page": {
     "title": "Статистика",

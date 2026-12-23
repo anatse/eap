@@ -137,6 +137,7 @@ mod server_tls;
 mod ssh_keys;
 pub(crate) mod spec_api;
 mod spec_trace;
+mod pslc_work_items;
 mod proposal_adoption;
 mod spec_import;
 mod ssh_server;

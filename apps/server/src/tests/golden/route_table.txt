@@ -81,6 +81,8 @@ GET /pat-identities -> 200 [application/json] [
 GET /pats -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /pats/agent-run-retention -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /product-process-executions/cancelling-work -> 200 [application/json] [
+GET /pslc/work-items -> 200 [application/json] [
+GET /pslc/work-items/{id} -> 404 [text/plain; charset=utf-8] work item not found
 GET /repos -> 200 [application/json] [
 GET /repos/{id} -> 404 [text/plain; charset=utf-8] repository <uuid>
 GET /repos/{id}/agent-activity -> 404 [text/plain; charset=utf-8] repository <uuid>

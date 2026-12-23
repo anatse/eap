@@ -24,6 +24,7 @@ import { RepoProductProcessesPage } from "@/pages/RepoProductProcessesPage";
 import { RepoBranchesPage } from "@/pages/RepoBranchesPage";
 import { RepoReleasesPage } from "@/pages/RepoReleasesPage";
 import { RepoTasksPage } from "@/pages/RepoTasksPage";
+import { PslcWorkItemsPage } from "@/pages/PslcWorkItemsPage";
 import { ProposalWorkbenchPage } from "@/pages/ProposalWorkbenchPage";
 import { RepoMirrorsPage } from "@/pages/RepoMirrorsPage";
 import { RepoWebhooksPage } from "@/pages/RepoWebhooksPage";
@@ -149,6 +150,7 @@ function App() {
           <Route path="/repos/:repoId/approvals" element={<RepoApprovalsPage />} />
           <Route path="/repos/:repoId/validations" element={<RepoValidationsPage />} />
           <Route path="/stats" element={<StatsPage />} />
+          <Route path="/pslc/work-items" element={<PslcWorkItemsPage />} />
           <Route path="/orgs" element={<OrgsPage />} />
           <Route path="/orgs/:orgId" element={<OrgDetailPage />} />
           <Route path="/orgs/:orgId/models" element={<OrgModelsRedirect />} />

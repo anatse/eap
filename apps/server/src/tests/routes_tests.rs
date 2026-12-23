@@ -48,6 +48,8 @@ use super::*;
 
     const GATED_ROUTES: &[RouteSpec] = &[
         RouteSpec { method: "GET", path: "/build-info", body: None },
+        RouteSpec { method: "GET", path: "/pslc/work-items", body: None },
+        RouteSpec { method: "GET", path: "/pslc/work-items/{id}", body: None },
         RouteSpec { method: "GET", path: "/repos", body: None },
         RouteSpec { method: "POST", path: "/repos", body: Some(r#"{"path":"x"}"#) },
         RouteSpec {

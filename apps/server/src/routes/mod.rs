@@ -13,6 +13,7 @@ mod conversations;
 mod access;
 mod spec;
 mod gateways;
+mod pslc_work_items;
 
 pub(crate) fn api_routes(state: &AppState) -> Router<AppState> {
     Router::new()
@@ -25,5 +26,6 @@ pub(crate) fn api_routes(state: &AppState) -> Router<AppState> {
         .merge(access::routes())
         .merge(spec::routes())
         .merge(gateways::routes(state))
+        .merge(pslc_work_items::routes())
         .merge(pslc_reference::intake_routes(state.db_pool.clone()))
 }

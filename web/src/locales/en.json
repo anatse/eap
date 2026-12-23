@@ -22,7 +22,8 @@
     "collapse_sidebar": "Collapse sidebar",
     "expand_sidebar": "Expand sidebar",
     "stat_strip_updated": "updated in the last 7 days",
-    "show_more_of": "Showing {{shown}} of {{total}}"
+    "show_more_of": "Showing {{shown}} of {{total}}",
+    "pslc_work_items": "PSLC work items"
   },
   "stats_page": {
     "title": "Statistics",
