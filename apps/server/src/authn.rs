@@ -56,7 +56,29 @@ use common::Error;
 /// cleanup that added this note; see `tasks/phase-9-context.md`.
 #[allow(clippy::result_large_err)]
 pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Claims, Response> {
+    authenticate_for_run(state, headers, None).await
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) async fn authenticate_for_run(state: &AppState, headers: &HeaderMap, lifecycle_run: Option<uuid::Uuid>) -> Result<Claims, Response> {
     let claims = authenticate_credentials(state, headers).await?;
+    if let Some(run_id) = claims.agent_scope.agent_run_id
+        && lifecycle_run != Some(run_id)
+        && claims.agent_scope.tool_allowlist.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "pslc-prepare"))
+    {
+        if let Err(error) = sqlx::query(
+            "INSERT INTO agent_provenance (repo_id, subject, token_kind, action, resource_ref, agent_run_id, outcome)
+             SELECT run.repo_id, run.subject, 'agent', 'pslc_rest_access', attempt.request_id::text, run.id,
+                    'error: PSLC agent access is limited to preparation tools and Model Gateway'
+               FROM agent_run run JOIN pslc_workflow_attempt attempt ON attempt.agent_run_id = run.id
+              WHERE run.id = $1 AND run.subject = $2",
+        ).bind(run_id).bind(&claims.subject).execute(&state.db_pool).await
+        {
+            tracing::error!(%error, %run_id, "failed to record denied PSLC REST access");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response());
+        }
+        return Err(forbidden(Error::Forbidden("PSLC agent access is limited to preparation tools and Model Gateway".into())));
+    }
     if claims.agent_scope.tool_allowlist.as_ref().is_some_and(|tools| {
         tools.iter().any(|tool| tool == "apply_review_fix")
     }) {

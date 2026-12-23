@@ -39,7 +39,7 @@ async fn resume_keeps_pinned_conditions_and_rechecks_access_and_freshness(pool: 
     set_environment_access(&pool, &environment, true, 3600).await.unwrap();
     let key = format!("lkk-{}", Uuid::new_v4());
     let criteria_v1 = json!({"probe": "/accounts/demo", "version": "a"});
-    let limits_v1 = json!({"attempts": 2, "budget_seconds": 60});
+    let limits_v1 = json!({"attempts": 3, "budget_seconds": 60});
     let v1 = publish_regulation(&pool, regulation(&key, &environment, "owner-a", criteria_v1.clone(), limits_v1.clone())).await.unwrap();
     assert_eq!(v1.version, 1);
 

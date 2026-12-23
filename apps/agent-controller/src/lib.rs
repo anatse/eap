@@ -3500,6 +3500,11 @@ impl PlatformTaskClient {
         // run traceable from its first persisted record and therefore cold
         // recoverable after a waiting checkpoint.
         let task = self.task_details(repo_id, task_id).await?;
+        if task.skill_tags.iter().any(|tag| tag == "pslc-prepare")
+            && std::env::var("APP_MODEL_GATEWAY_URL").ok().is_none_or(|url| url.trim().is_empty())
+        {
+            anyhow::bail!("PSLC preparation requires APP_MODEL_GATEWAY_URL");
+        }
         // Somebody else holds it (an agent claimed it through MCP): no run is created
         // for a dispatch that cannot succeed.
         if task.status != "open" {
@@ -3546,6 +3551,9 @@ impl PlatformTaskClient {
         deployment: &agent_controller_core::ModelDeployment,
     ) -> anyhow::Result<(CreatedAgentRun, ClaimedTask)> {
         let task = self.task_details(&retry.repo_id, &retry.task_id).await?;
+        if task.skill_tags.iter().any(|tag| tag == "pslc-prepare") {
+            anyhow::bail!("PSLC retries require a new workflow attempt");
+        }
         if task.status != "in_progress" || task.claimed_by.is_none() {
             anyhow::bail!("managed retry requires the original task claim to remain in progress");
         }

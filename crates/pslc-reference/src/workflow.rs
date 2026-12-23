@@ -363,6 +363,18 @@ pub async fn start_instance(
         return Err(WorkflowError::Blocked("access_denied"));
     }
 
+    attempt_limit(&limits)?;
+    lock_attempt_budget(&mut tx, start.request_id).await?;
+    let already_started: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pslc_workflow_instance WHERE request_id = $1)",
+    )
+    .bind(start.request_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_started {
+        return Err(WorkflowError::Blocked("request_already_started"));
+    }
+
     let instance_id = Uuid::new_v4();
     let attempt_id = Uuid::new_v4();
     let first_step = steps[0].name.clone();
@@ -403,6 +415,27 @@ pub async fn start_instance(
     tx.commit().await?;
     let instance = get_instance(pool, instance_id).await?;
     Ok(Started { instance, attempt_id })
+}
+
+fn attempt_limit(limits: &Value) -> Result<i64, WorkflowError> {
+    match limits.get("attempts") {
+        None => Ok(1),
+        Some(limit) => limit
+            .as_i64()
+            .filter(|limit| *limit > 0)
+            .ok_or(WorkflowError::Blocked("invalid_attempt_budget")),
+    }
+}
+
+async fn lock_attempt_budget(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    request_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("pslc-attempt-budget:{request_id}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 pub async fn resume_instance(
@@ -446,6 +479,23 @@ pub async fn resume_instance(
         return Ok(ResumeOutcome::Blocked { reason, instance });
     }
     let request_id: Uuid = row.try_get("request_id")?;
+    let limits: Value = row.try_get("limits")?;
+    let limit = attempt_limit(&limits)?;
+    // Serialize budget reservations even when legacy data has multiple instances.
+    lock_attempt_budget(&mut tx, request_id).await?;
+    let attempts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pslc_workflow_attempt WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if attempts >= limit {
+        tx.rollback().await?;
+        return Ok(ResumeOutcome::Blocked {
+            reason: "attempt_budget_exhausted",
+            instance: get_instance(pool, instance_id).await?,
+        });
+    }
     let execution_project_id: Uuid = row.try_get("execution_project_id")?;
     let current_step: String = row.try_get("current_step")?;
     let attempt_id = Uuid::new_v4();
