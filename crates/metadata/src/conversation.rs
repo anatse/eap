@@ -777,6 +777,19 @@ pub trait ConversationRepository: Send + Sync {
         intent_sha: &str,
         spec_sha: &str,
     ) -> Result<()>;
+    /// ITD-R01/D2 (intent-to-delivery-short-path): the owner's first version
+    /// publication is one transaction -- the session pair moves and the
+    /// provenance event lands together, or neither happens. `inserted` is
+    /// false when the same `client_event_id` already recorded this exact
+    /// publication; the caller must then return the stored pair and leave the
+    /// session's current version alone.
+    async fn publish_owner_version(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+        provenance: NewConversationEvent,
+    ) -> Result<(ConversationEvent, bool)>;
     async fn list_events(
         &self,
         session_id: Uuid,
@@ -1402,6 +1415,71 @@ impl ConversationRepository for PostgresConversationRepository {
         Ok(())
     }
 
+    async fn publish_owner_version(
+        &self,
+        session_id: Uuid,
+        intent_sha: &str,
+        spec_sha: &str,
+        provenance: NewConversationEvent,
+    ) -> Result<(ConversationEvent, bool)> {
+        let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start owner-version transaction: {e}")))?;
+        let updated = sqlx::query("UPDATE conversation_session SET intent_sha = $2, spec_sha = $3, updated_at = now() WHERE id = $1")
+            .bind(session_id)
+            .bind(intent_sha)
+            .bind(spec_sha)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Other(format!("failed to record the owner-published conversation version: {e}")))?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::NotFound(format!(
+                "conversation session {session_id} not found"
+            )));
+        }
+        let row: Option<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO conversation_event (session_id, sequence, client_event_id, kind, actor_subject, payload) \
+             SELECT id, next_sequence, $2, $3, $4, $5 FROM conversation_session WHERE id = $1 \
+             ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {EVENT_COLUMNS}"
+        )))
+        .bind(session_id)
+        .bind(&provenance.client_event_id)
+        .bind(&provenance.kind)
+        .bind(&provenance.actor_subject)
+        .bind(&provenance.payload)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| Error::Other(format!("failed to append owner-version provenance: {e}")))?;
+        let (row, inserted) = match row {
+            Some(row) => (row, true),
+            // Same client_event_id again: the publication already happened.
+            // The pair must stay exactly what the first call published.
+            None => {
+                let row: EventRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT {EVENT_COLUMNS} FROM conversation_event WHERE session_id = $1 AND client_event_id = $2"
+                )))
+                .bind(session_id)
+                .bind(&provenance.client_event_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to read duplicate owner-version provenance: {e}")))?
+                .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
+                (row, false)
+            }
+        };
+        if inserted {
+            sqlx::query("UPDATE conversation_session SET next_sequence = next_sequence + 1 WHERE id = $1")
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to advance conversation sequence: {e}")))?;
+            sqlx::query("UPDATE proposal_adoption_work SET state = CASE WHEN state = 'import_blocked' THEN 'import_pending' ELSE 'pending' END, due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state IN ('blocked', 'import_blocked')")
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::Other(format!("failed to wake blocked proposal adoption work after owner publication: {e}")))?;
+        }
+        tx.commit().await.map_err(|e| Error::Other(format!("failed to commit owner-version publication: {e}")))?;
+        Ok((event(row), inserted))
+    }
     async fn has_version_approval(
         &self,
         session_id: Uuid,
