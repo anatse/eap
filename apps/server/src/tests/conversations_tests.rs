@@ -1044,3 +1044,96 @@ async fn the_owner_publishes_the_first_version_without_client_shas_and_only_a_hu
     let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/proposal-request"), serde_json::json!({"client_event_id": "pr-3", "instruction": "Write the proposal"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "an approval of an older version does not carry after an edit");
 }
+
+/// intent-to-delivery-short-path, review round 2: the worker builds its
+/// assignment from the instruction and the proposal-context messages, so the
+/// APPROVED intent text -- not the discussion -- must arrive verbatim, both
+/// for a direct intent start and for an Explore transition whose final intent
+/// differs from the discussion. The platform's own provenance shapes are
+/// reserved against plain appends, a late duplicate client_event_id is
+/// handled by the store beyond the handler's 500-event pre-check, and
+/// concurrent conflicting publications with one client_event_id leave the
+/// pair exactly what the winner published.
+#[tokio::test]
+async fn the_approved_intent_reaches_the_proposal_context_and_provenance_shapes_are_reserved() {
+    let fixture = proposal_fixture(false).await;
+    let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+    let repo = fixture.repo_id;
+
+    // An exploration with the discussion in it.
+    let (_, explore) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({"title": "Research"})).await;
+    let explore_id = explore["id"].as_str().unwrap().to_owned();
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{explore_id}/events"), serde_json::json!({"client_event_id": "d-1", "kind": "message", "payload": {"text": "В обсуждении: приветствие и каталог"}})).await;
+    assert!(status.is_success());
+
+    // The linked intent session, and the owner publishes the FINAL intent --
+    // deliberately different from the discussion, with no spec files at all:
+    // the technical specification is the propose agent's job.
+    let (_, linked) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({"mode": "intent", "title": "Greeting", "linked_source_session_id": explore_id})).await;
+    let intent_id = linked["id"].as_str().unwrap().to_owned();
+    let publish_uri = format!("/repos/{repo}/conversations/{intent_id}/publish-version");
+    let body = serde_json::json!({"client_event_id": "pv-1", "intent_text": "Финальное намерение: только команда приветствия, каталог не трогаем"});
+    let (status, published) = post_json_as(&fixture.app, Some(&human), &publish_uri, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let intent_sha = published["intent_sha"].as_str().unwrap().to_owned();
+    let spec_sha = published["spec_sha"].as_str().unwrap().to_owned();
+
+    // The platform's own provenance shapes are reserved: a plain append with
+    // either is refused before it can forge what approval trusts.
+    for (client_event_id, action) in [("f-1", "session_linked"), ("f-2", "version_published")] {
+        let (status, refused) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/events"), serde_json::json!({"client_event_id": client_event_id, "kind": "provenance", "payload": {"action": action}})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{action} must not be appendable as a plain event: {refused}");
+    }
+
+    // Approve the exact pair; the existing gate opens and the propose task is queued.
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/actions"), serde_json::json!({"client_event_id": "a-1", "action": "approval", "intent_sha": intent_sha, "spec_sha": spec_sha})).await;
+    assert!(status.is_success());
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/proposal-request"), serde_json::json!({"client_event_id": "pr-1", "instruction": "Подготовь proposal по одобренному намерению"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (task_id,): (Uuid,) = sqlx::query_as("SELECT id FROM agent_task WHERE status = 'open' AND title LIKE 'Propose:%' ORDER BY created_at DESC LIMIT 1").fetch_one(&fixture.pool).await.unwrap();
+
+    // A real worker's view: a run on that task reads the proposal context.
+    let (status, run) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/agent-runs"), serde_json::json!({"harness": "opencode", "agent_task_id": task_id})).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    let run_id: Uuid = run["id"].as_str().unwrap().parse().unwrap();
+    let sid = mcp_initialize(&fixture.app).await;
+    let answer = mcp_call_tool(&fixture.app, &sid, Some(&fixture.agent_bearer), "get_proposal_context", serde_json::json!({ "repo_id": repo.as_uuid(), "agent_run_id": run_id })).await;
+    let context = &answer["result"]["structuredContent"];
+    assert!(context.is_object(), "{answer}");
+    assert_eq!(context["intent_sha"].as_str(), Some(intent_sha.as_str()), "{context}");
+    let messages = context["messages"].to_string();
+    assert!(messages.contains("[approved intent] Финальное намерение: только команда приветствия"), "the exact approved intent reaches the worker: {messages}");
+    assert!(messages.contains("[explore] В обсуждении: приветствие"), "the carried research context reaches the worker: {messages}");
+    assert!(!messages.contains("Хотим приветствие и каталог не трогаем") || messages.contains("Финальное намерение"), "the final intent is present, not just the discussion");
+
+    // Late duplicate, far beyond the handler's 500-event pre-check: the
+    // store decides. Same content is idempotent; different content is a
+    // conflict and leaves the pair alone.
+    for i in 0..505 {
+        let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/events"), serde_json::json!({"client_event_id": format!("noise-{i}"), "kind": "message", "payload": {"text": "noise"}})).await;
+        assert!(status.is_success(), "noise event {i}: {status}");
+    }
+    let (status, again) = post_json_as(&fixture.app, Some(&human), &publish_uri, body.clone()).await;
+    assert_eq!((status, again["inserted"].as_bool(), again["intent_sha"].as_str()), (StatusCode::OK, Some(false), Some(intent_sha.as_str())), "{again}");
+    let mut different = body.clone();
+    different["intent_text"] = serde_json::json!("Поздний повтор с другим содержанием");
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &publish_uri, different).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, session) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}")).await;
+    assert_eq!((session["intent_sha"].as_str(), session["spec_sha"].as_str()), (Some(intent_sha.as_str()), Some(spec_sha.as_str())), "a late refused duplicate leaves the version alone");
+
+    // Concurrent publications sharing one client_event_id with different
+    // content: exactly one wins, the loser is a conflict, and the pair is
+    // the winner's.
+    let owned = publish_uri.clone();
+    let body_a = serde_json::json!({"client_event_id": "pv-race", "intent_text": "Победитель A"});
+    let body_b = serde_json::json!({"client_event_id": "pv-race", "intent_text": "Победитель B"});
+    let fut_a = post_json_as(&fixture.app, Some(&human), &owned, body_a);
+    let fut_b = post_json_as(&fixture.app, Some(&human), &owned, body_b);
+    let (race_a, race_b) = tokio::join!(fut_a, fut_b);
+    let statuses = (race_a.0.as_u16(), race_b.0.as_u16());
+    assert!(statuses.0 == 200 && statuses.1 == 409 || statuses.0 == 409 && statuses.1 == 200, "one winner, one conflict: {statuses:?}");
+    let winner_sha = if statuses.0 == 200 { race_a.1["intent_sha"].as_str().unwrap().to_owned() } else { race_b.1["intent_sha"].as_str().unwrap().to_owned() };
+    let (_, session) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}")).await;
+    assert_eq!(session["intent_sha"].as_str(), Some(winner_sha.as_str()), "the pair is exactly the winner's publication");
+}
