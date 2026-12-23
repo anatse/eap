@@ -1582,3 +1582,44 @@ async fn a_held_task_and_a_held_change_refuse_runs_on_rest_and_on_mcp() {
     assert!(answer["error"].is_object(), "the MCP path refuses a held change too: {answer}");
     assert!(answer.to_string().contains("held"), "{answer}");
 }
+
+/// REQ-SDEL-005: the admission check and the run INSERT are two statements,
+/// so the fence has a second half -- a hold installed in between fails the
+/// just-created run (no grant minted yet) and returns the same refusal REST
+/// has always given. Proven deterministically: run created while released,
+/// hold installed, the post-creation re-check invoked, the run is dead.
+#[tokio::test]
+async fn a_hold_installed_after_admission_fails_the_just_created_run() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(org_id, None, "Race Org", common::OrgSlug::new(format!("race_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+    let repo_id = RepoId::generate();
+    state.git_backend.create_repo(repo_id).await.unwrap();
+    state.metadata.create_repository(repo_id, common::RepoPath::new(format!("race-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+    bind_and_invalidate(&state, org_id, "race-owner", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    let auth = authenticated_as(&pool, "race-owner").await;
+    let change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO repository_change (id, repo_id, kind, status, execution_release) VALUES ($1, $2, 'operations', 'IN_PROGRESS', 'released')")
+        .bind(change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+    let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "race task", "task text", metadata::AgentTaskPriority::Normal, "race-owner", None, Some(change_id), &[]).await.unwrap();
+    let app = build_app(state.clone());
+
+    // Admitted while everything is released.
+    let (status, created) = post_json_as(&app, Some(&auth), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({"harness": "claude", "agent_task_id": task.id})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let run_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+
+    // The hold arrives between admission and the post-creation fence.
+    sqlx::query("UPDATE agent_task SET execution_release = 'held' WHERE id = $1").bind(task.id).execute(&pool).await.unwrap();
+
+    let run = state.agent_runs.get(run_id).await.unwrap();
+    let error = crate::agent_runs::reject_if_held_after_creation(&state, &run, "race-owner").await.unwrap_err();
+    let common::Error::Conflict(reason) = error else { panic!("expected a conflict: {error:?}") };
+    assert!(reason.contains("held"), "{reason}");
+    let (status,): (String,) = sqlx::query_as("SELECT status FROM agent_run WHERE id = $1").bind(run_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "failed", "the run of a now-held task is dead, not live");
+    let (outcome,): (Option<String>,) = sqlx::query_as("SELECT outcome FROM agent_run WHERE id = $1").bind(run_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(outcome.as_deref(), Some("execution_hold_race"), "{outcome:?}");
+}

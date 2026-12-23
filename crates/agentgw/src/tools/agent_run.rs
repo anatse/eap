@@ -463,6 +463,19 @@ impl AgentGateway {
             Ok(run) => run,
             Err(error) => return Err(Self::map_agent_run_error(error)),
         };
+        // REQ-SDEL-005: the pre-admission hold check and this INSERT are two
+        // statements; a hold installed in between is closed here by failing
+        // the just-created run before any grant exists.
+        if let Some(task_id) = run.agent_task_id
+            && let Err(error) = metadata::agent_task::ensure_execution_released(&self.db_pool, task_id).await
+        {
+            let reason = match error {
+                common::Error::Conflict(reason) => reason,
+                other => other.to_string(),
+            };
+            let _ = self.agent_runs.transition(run.id, &claims.subject, AgentRunStatus::Failed, Some("execution release installed between admission and creation"), Some("execution_hold_race"), &metadata::AgentRunUsageReport::default()).await;
+            return Err(McpError::invalid_request(reason, None));
+        }
         if let Some(reference) = params.reference_merge_request_id {
             crate::context_reference::pin_reference_merge_request(&self.db_pool, run.id, reference).await
                 .map_err(|reason| McpError::internal_error(reason, None))?;

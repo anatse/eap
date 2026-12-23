@@ -636,6 +636,33 @@ pub(crate) async fn token_kind(state: &AppState, headers: &HeaderMap) -> &'stati
     }
 }
 
+/// REQ-SDEL-005: the post-creation half of the hold fence. The admission
+/// check and the run INSERT are two statements, so a hold installed in
+/// between is caught here: the just-created run is failed (no grant has been
+/// minted yet) and the same human-readable refusal REST has always given is
+/// returned.
+pub(crate) async fn reject_if_held_after_creation(
+    state: &AppState,
+    run: &AgentRun,
+    subject: &str,
+) -> Result<(), Error> {
+    let Some(task_id) = run.agent_task_id else {
+        return Ok(());
+    };
+    if let Err(error) = metadata::agent_task::ensure_execution_released(&state.db_pool, task_id).await {
+        let reason = match error {
+            Error::Conflict(message) => message,
+            other => other.to_string(),
+        };
+        let _ = state.agent_runs.transition(
+            run.id, subject, AgentRunStatus::Failed, Some("execution release installed between admission and creation"),
+            Some("execution_hold_race"), &metadata::AgentRunUsageReport::default(),
+        ).await;
+        return Err(Error::Conflict(reason));
+    }
+    Ok(())
+}
+
 async fn validate_links(
     state: &AppState,
     repo_id: RepoId,
@@ -981,6 +1008,16 @@ pub async fn create_agent_run(
         && let Err(reason) = agentgw::context_reference::pin_reference_merge_request(&state.db_pool, run.id, reference).await
     {
         return error_response(Error::Other(reason));
+    }
+    // REQ-SDEL-005: validate_links checked the hold before admission, but the
+    // check and the run INSERT are two statements -- a hold installed in
+    // between must not leave a live run behind. The re-check after creation
+    // (skipped for a replayed identity) closes that window: the just-created
+    // run is failed before any grant is minted.
+    if !replayed
+        && let Err(reason) = reject_if_held_after_creation(&state, &run, &subject).await
+    {
+        return error_response(reason);
     }
     if let Some(identity_id) = agent_identity_id
         && let Err(error) = sqlx::query("UPDATE agent_run SET agent_identity_id = $1 WHERE id = $2")
