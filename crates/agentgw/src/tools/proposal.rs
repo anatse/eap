@@ -327,14 +327,22 @@ impl AgentGateway {
                 .list_events(source_session_id, 0, 500)
                 .await
                 .map_err(Self::map_conversation_error)?;
-            messages.extend(source_events.iter().filter(|event| event.kind == "message").filter_map(|event| {
-                let text = event.payload.get("text").and_then(serde_json::Value::as_str)?;
-                Some(ProposalContextMessage {
-                    sequence: event.sequence,
-                    actor_subject: event.actor_subject.clone(),
-                    text: format!("[explore] {}", text.chars().take(4000).collect::<String>()),
-                })
-            }));
+            // ITD-R01, review round 2: the source is read only through the
+            // same visibility the owner has -- the propose worker acts on the
+            // session owner's behalf, so an exploration they cannot see
+            // contributes nothing (and its existence is not disclosed).
+            if let Ok(source_session) = conversations.get_session(source_session_id).await {
+                if source_session.repo_id == repo_id && source_session.is_visible_to(&session.subject) {
+                    messages.extend(source_events.iter().filter(|event| event.kind == "message").filter_map(|event| {
+                        let text = event.payload.get("text").and_then(serde_json::Value::as_str)?;
+                        Some(ProposalContextMessage {
+                            sequence: event.sequence,
+                            actor_subject: event.actor_subject.clone(),
+                            text: format!("[explore] {}", text.chars().take(4000).collect::<String>()),
+                        })
+                    }));
+                }
+            }
         }
         messages.extend(
             events
@@ -352,7 +360,44 @@ impl AgentGateway {
                     })
                 }),
         );
-        let messages = messages;
+        // ITD-R01, review round 2: the worker builds its assignment from the
+        // instruction and these messages, so the APPROVED intent/spec content
+        // must be among them -- verbatim, from the version_published
+        // provenance whose pair is the session's current (approved) pair.
+        // Without this, an owner's published intent that differs from the
+        // discussion never reaches the worker at all.
+        if let (Some(current_intent), Some(current_spec)) =
+            (session.intent_sha.as_deref(), session.spec_sha.as_deref())
+        {
+            if let Some(approved) = events.iter().rev().find(|event| {
+                event.kind == "provenance"
+                    && event.payload.get("action").and_then(serde_json::Value::as_str) == Some("version_published")
+                    && event.payload.get("intent_sha").and_then(serde_json::Value::as_str) == Some(current_intent)
+                    && event.payload.get("spec_sha").and_then(serde_json::Value::as_str) == Some(current_spec)
+            }) {
+                let approved_intent = approved.payload.get("intent_text").and_then(serde_json::Value::as_str).unwrap_or_default();
+                if !approved_intent.is_empty() {
+                    messages.push(ProposalContextMessage {
+                        sequence: approved.sequence,
+                        actor_subject: approved.actor_subject.clone(),
+                        text: format!("[approved intent] {}", approved_intent.chars().take(8000).collect::<String>()),
+                    });
+                }
+                if let Some(specs) = approved.payload.get("specs").and_then(serde_json::Value::as_array) {
+                    for file in specs {
+                        let capability = file.get("capability").and_then(serde_json::Value::as_str).unwrap_or_default();
+                        let content = file.get("content").and_then(serde_json::Value::as_str).unwrap_or_default();
+                        if !content.is_empty() {
+                            messages.push(ProposalContextMessage {
+                                sequence: approved.sequence,
+                                actor_subject: approved.actor_subject.clone(),
+                                text: format!("[approved spec: {capability}] {}", content.chars().take(8000).collect::<String>()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let published_payload: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT event.payload FROM conversation_event event
              WHERE event.session_id = $1
