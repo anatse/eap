@@ -1045,15 +1045,6 @@ async fn the_owner_publishes_the_first_version_without_client_shas_and_only_a_hu
     assert_eq!(status, StatusCode::CONFLICT, "an approval of an older version does not carry after an edit");
 }
 
-/// intent-to-delivery-short-path, review round 2: the worker builds its
-/// assignment from the instruction and the proposal-context messages, so the
-/// APPROVED intent text -- not the discussion -- must arrive verbatim, both
-/// for a direct intent start and for an Explore transition whose final intent
-/// differs from the discussion. The platform's own provenance shapes are
-/// reserved against plain appends, a late duplicate client_event_id is
-/// handled by the store beyond the handler's 500-event pre-check, and
-/// concurrent conflicting publications with one client_event_id leave the
-/// pair exactly what the winner published.
 #[tokio::test]
 async fn the_approved_intent_reaches_the_proposal_context_and_provenance_shapes_are_reserved() {
     let fixture = proposal_fixture(false).await;
@@ -1073,18 +1064,7 @@ async fn the_approved_intent_reaches_the_proposal_context_and_provenance_shapes_
     let intent_id = linked["id"].as_str().unwrap().to_owned();
     let publish_uri = format!("/repos/{repo}/conversations/{intent_id}/publish-version");
     let body = serde_json::json!({"client_event_id": "pv-1", "intent_text": "Финальное намерение: только команда приветствия, каталог не трогаем"});
-    let (status, published) = post_json_as(&fixture.app, Some(&human), &publish_uri, body.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{published}");
-    let intent_sha = published["intent_sha"].as_str().unwrap().to_owned();
-    let spec_sha = published["spec_sha"].as_str().unwrap().to_owned();
 
-    // Late duplicate, far beyond the handler's 500-event pre-check: the
-    // store decides. Same content is idempotent; different content is a
-    // conflict and leaves the pair alone.
-    for i in 0..505 {
-        let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/events"), serde_json::json!({"client_event_id": format!("noise-{i}"), "kind": "message", "payload": {"text": "noise"}})).await;
-        assert!(status.is_success(), "noise event {i}: {status}");
-    }
 
     // The platform's own provenance shapes are reserved: a plain append with
     // either is refused before it can forge what approval trusts.
@@ -1092,6 +1072,30 @@ async fn the_approved_intent_reaches_the_proposal_context_and_provenance_shapes_
         let (status, refused) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/events"), serde_json::json!({"client_event_id": client_event_id, "kind": "provenance", "payload": {"action": action}})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{action} must not be appendable as a plain event: {refused}");
     }
+
+    // Review round 4: the 505 events are created FIRST, so the tested
+    // publication's provenance lives far beyond the first 500 events the
+    // handler's pre-check would scan.
+    for i in 0..505 {
+        let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/events"), serde_json::json!({"client_event_id": format!("noise-{i}"), "kind": "message", "payload": {"text": "noise"}})).await;
+        assert!(status.is_success(), "noise event {i}: {status}");
+    }
+    // Now the owner publishes the FINAL intent -- its provenance lands
+    // beyond sequence 500, where only the store can find it.
+    let (status, published) = post_json_as(&fixture.app, Some(&human), &publish_uri, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let intent_sha = published["intent_sha"].as_str().unwrap().to_owned();
+    let spec_sha = published["spec_sha"].as_str().unwrap().to_owned();
+    let (provenance_sequence,): (i64,) = sqlx::query_as("SELECT sequence FROM conversation_event WHERE session_id = $1 AND kind = 'provenance' AND payload->>'action' = 'version_published' AND payload->>'intent_sha' = $2")
+        .bind(Uuid::parse_str(&intent_id).unwrap()).bind(&intent_sha).fetch_one(&fixture.pool).await.unwrap();
+    assert!(provenance_sequence > 500, "the publication provenance must live beyond the pre-check window: {provenance_sequence}");
+    // Review round 4: the authoritative version-content route answers from
+    // the whole history and refuses a pair that was never published.
+    let (status, content) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/version-content?intent_sha={intent_sha}&spec_sha={spec_sha}")).await;
+    assert_eq!(status, StatusCode::OK, "{content}");
+    assert_eq!(content["intent_text"].as_str(), Some("Финальное намерение: только команда приветствия, каталог не трогаем"));
+    let (status, _) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/version-content?intent_sha=0000000000000000000000000000000000000000000000000000000000000000&spec_sha={spec_sha}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a pair that was never published has no content");
 
     // Approve the exact pair; the existing gate opens and the propose task is queued.
     let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/actions"), serde_json::json!({"client_event_id": "a-1", "action": "approval", "intent_sha": intent_sha, "spec_sha": spec_sha})).await;
@@ -1114,6 +1118,12 @@ async fn the_approved_intent_reaches_the_proposal_context_and_provenance_shapes_
     let (status, republished) = post_json_as(&fixture.app, Some(&human), &publish_uri, serde_json::json!({"client_event_id": "pv-B", "intent_text": "Версия B: совсем другое намерение"})).await;
     assert_eq!(status, StatusCode::OK, "{republished}");
     assert_ne!(republished["intent_sha"].as_str().unwrap(), intent_sha);
+    // Repeating the OLD publication after a NEW one is still idempotent and
+    // must keep the CURRENT version (B) exactly as it is.
+    let (status, stale) = post_json_as(&fixture.app, Some(&human), &publish_uri, body.clone()).await;
+    assert_eq!((status, stale["inserted"].as_bool()), (StatusCode::OK, Some(false)), "{stale}");
+    let (_, session_now) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}")).await;
+    assert_eq!(session_now["intent_sha"].as_str(), republished["intent_sha"].as_str(), "a stale repeat never moves the current version");
     let (task_id,): (Uuid,) = sqlx::query_as("SELECT id FROM agent_task WHERE status = 'open' AND title LIKE 'Propose:%' ORDER BY created_at DESC LIMIT 1").fetch_one(&fixture.pool).await.unwrap();
 
     // A real worker's view: a run on that task reads the proposal context.
