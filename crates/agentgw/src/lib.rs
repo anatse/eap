@@ -1269,9 +1269,16 @@ fn validation_commands_script(commands: &[ValidationCommand]) -> String {
         // they are safe inside the single-quoted printf format unquoted.
         for (seq, invocation) in verification_results::enumeration_invocations(&task.command).into_iter().enumerate() {
             let list = verification_results::list_invocation(&invocation);
+            // EE-1B (owner decision 2026-12-22 §4): an empty listing used to be
+            // undiagnosable — stderr was discarded, so a failed enumeration (e.g. a
+            // container-side compile failure of the server test binary) looked like a
+            // silently empty expected set and forced extra physical Jobs. The stderr
+            // tail now lands in the log right after the END marker; the ingestion
+            // binds only BEGIN/END markers, so the diagnostics never enter the
+            // expected set, and an empty segment still fails closed.
             script.push_str(&format!(
-                "printf 'VERIFICATION_LIST_BEGIN task={} seq={}\\n'; {list} 2>/dev/null || true; printf 'VERIFICATION_LIST_END task={} seq={}\\n'; ",
-                task.id, seq, task.id, seq
+                "printf 'VERIFICATION_LIST_BEGIN task={} seq={}\\n'; {{ {list} >/tmp/ee-list-out-{}-{}.log 2>/tmp/ee-list-err-{}-{}.log || true; }}; cat /tmp/ee-list-out-{}-{}.log; grep -q ': test' /tmp/ee-list-out-{}-{}.log || {{ printf 'VERIFICATION_LIST_DIAG task={} seq={} stderr='; tail -c 400 /tmp/ee-list-err-{}-{}.log | tr '\\n' ' '; echo; }}; printf 'VERIFICATION_LIST_END task={} seq={}\\n'; ",
+                task.id, seq, task.id, seq, task.id, seq, task.id, seq, task.id, seq, task.id, seq, task.id, seq, task.id, seq
             ));
         }
     }

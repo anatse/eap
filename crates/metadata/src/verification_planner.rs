@@ -270,37 +270,11 @@ impl VerificationPlanner {
                 else {
                     return Ok(None);
                 };
-                let Some(declared) = declared_command(check) else {
-                    return Ok(None);
-                };
-                let matched = trusted.iter().find_map(|execution| {
-                    if !reused_evidence_supported(execution, &declared, candidate_sha) {
-                        return None;
-                    }
-                    let manifest = execution.manifest.as_ref()?;
-                    let parsed: verification_results::Manifest = serde_json::from_value(manifest.manifest_json.clone()).ok()?;
-                    let attempt = parsed
-                        .results
-                        .iter()
-                        .find(|result| result.identity.contains(&*identity) && result.status == verification_results::Status::Passed)
-                        .map(|result| i32::try_from(result.attempt).unwrap_or(i32::MAX))?;
-                    Some((execution, manifest, parsed, attempt))
-                });
-                match matched {
-                    Some((execution, manifest, parsed, attempt)) => {
-                        let integrity = verification_results::verify_manifest_binding(&manifest.manifest_json, &manifest.manifest_sha256);
-                        results.push(TrustedResult {
-                            execution_id: execution.id.to_string(),
-                            test_identity: identity.clone(),
-                            candidate_sha: candidate_sha.to_owned(),
-                            config_hash,
-                            attempt,
-                            outcome: Outcome::Passed,
-                            tests_executed: Some(parsed.counts.executed),
-                            provenance_valid: integrity && manifest.provenance,
-                        });
-                        if !source_execution_ids.contains(&execution.id) {
-                            source_execution_ids.push(execution.id);
+                match trusted_coverage::match_identity(identity, check, trusted, candidate_sha) {
+                    Some((result, execution_id)) => {
+                        results.push(result);
+                        if !source_execution_ids.contains(&execution_id) {
+                            source_execution_ids.push(execution_id);
                         }
                         reused_identities.push(identity.clone());
                         covered_here.push(identity.clone());
@@ -386,6 +360,120 @@ fn declared_command(check: &RequiredCheck) -> Option<String> {
     }
     let command = check.execution_config.get("command")?.clone();
     serde_json::from_value::<Vec<String>>(command).ok().map(|argv| argv.join(" "))
+}
+
+/// The authoritative reuse evaluation of one declared check against trusted
+/// executions, shared verbatim by `run_required_acceptance`, the Merge Gate
+/// and the MCP surface (EE-1B unification, 21dcc54c class): the verdicts
+/// cannot diverge because every surface calls this one function.
+pub(crate) mod trusted_coverage {
+    use super::*;
+
+    /// Match one declared identity against trusted manifests. `Some` yields the
+    /// trusted result for the projection plus the citing execution id.
+    pub(super) fn match_identity(
+        identity: &str,
+        check: &RequiredCheck,
+        trusted: &[TrustedExecution],
+        candidate_sha: &str,
+    ) -> Option<(TrustedResult, uuid::Uuid)> {
+        let declared = declared_command(check)?;
+        let matched = trusted.iter().find_map(|execution| {
+            if !reused_evidence_supported(execution, &declared, candidate_sha) {
+                return None;
+            }
+            let manifest = execution.manifest.as_ref()?;
+            let parsed: verification_results::Manifest = serde_json::from_value(manifest.manifest_json.clone()).ok()?;
+            let attempt = parsed
+                .results
+                .iter()
+                .find(|result| result.identity.contains(identity) && result.status == verification_results::Status::Passed)
+                .map(|result| i32::try_from(result.attempt).unwrap_or(i32::MAX))?;
+            Some((execution, manifest, parsed, attempt))
+        })?;
+        let (execution, manifest, parsed, attempt) = matched;
+        let integrity = verification_results::verify_manifest_binding(&manifest.manifest_json, &manifest.manifest_sha256);
+        Some((
+            TrustedResult {
+                execution_id: execution.id.to_string(),
+                test_identity: identity.to_string(),
+                candidate_sha: candidate_sha.to_owned(),
+                config_hash: execution_config_hash(&check.execution_config),
+                attempt,
+                outcome: Outcome::Passed,
+                tests_executed: Some(parsed.counts.executed),
+                provenance_valid: integrity && manifest.provenance,
+            },
+            execution.id,
+        ))
+    }
+
+    /// The full scenario answer over trusted results only — no durable state,
+    /// no leases: `Some` only when every declared check is covered, nothing is
+    /// missing, and the acceptance projection classified the scenario
+    /// `Satisfied`. This is the automatic suite projection (EE-1B): a green
+    /// suite with complete invocations satisfies the scenario without a
+    /// per-scenario acceptance check run.
+    pub fn scenario_satisfied(
+        checks: &[RequiredCheck],
+        trusted: &[TrustedExecution],
+        scenario: &str,
+        normative_fingerprint: &str,
+        candidate_sha: &str,
+        retry_policy: RetryPolicy,
+    ) -> Option<ReusableCoverage> {
+        if checks.is_empty() {
+            return None;
+        }
+        let mut results = Vec::new();
+        let mut source_execution_ids = Vec::new();
+        let mut reused_identities = Vec::new();
+        for check in checks {
+            match match_identity(&check.identity, check, trusted, candidate_sha) {
+                Some((result, execution_id)) => {
+                    if !source_execution_ids.contains(&execution_id) {
+                        source_execution_ids.push(execution_id);
+                    }
+                    reused_identities.push(check.identity.clone());
+                    results.push(result);
+                }
+                None => return None,
+            }
+        }
+        let evidence = project_scenario(
+            &ScenarioRequirement {
+                scenario: scenario.to_owned(),
+                normative_fingerprint: normative_fingerprint.to_owned(),
+                candidate_sha: candidate_sha.to_owned(),
+                bindings: checks
+                    .iter()
+                    .map(|check| Binding {
+                        test_identity: check.identity.clone(),
+                        config_hash: execution_config_hash(&check.execution_config),
+                    })
+                    .collect(),
+            },
+            &results,
+            crate::acceptance_projection::RetryPolicy { max_attempts: retry_policy.max_attempts },
+        );
+        if evidence.state != AcceptanceState::Satisfied {
+            return None;
+        }
+        Some(ReusableCoverage { source_execution_ids, reused_identities, evidence })
+    }
+}
+
+/// Scenario satisfaction over trusted results only — the one authoritative
+/// evaluation the Merge Gate consumes. Exposes [`trusted_coverage`].
+pub fn scenario_satisfied_from_trusted(
+    checks: &[RequiredCheck],
+    trusted: &[TrustedExecution],
+    scenario: &str,
+    normative_fingerprint: &str,
+    candidate_sha: &str,
+    retry_policy: RetryPolicy,
+) -> Option<ReusableCoverage> {
+    trusted_coverage::scenario_satisfied(checks, trusted, scenario, normative_fingerprint, candidate_sha, retry_policy)
 }
 
 /// The trusted-results classification of one acceptance plan (EE-1 correction

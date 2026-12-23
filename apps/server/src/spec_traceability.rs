@@ -171,6 +171,12 @@ struct EvidenceLookup<'a> {
     /// for the pinned SHA — the server-internal record a forged check-run cannot fake —
     /// with whatever structured verification results were ingested for each.
     trusted_executions: &'a [TrustedExecution],
+    /// The subset bound to the candidate's own repository change (provenance
+    /// attribution). Test-based verification may reuse across changes (EE-1B,
+    /// owner decision 2026-12-22 §2) — same repo, exact SHA, compatible
+    /// configuration, identical checks; specialized evidence still requires
+    /// the change-bound subset.
+    change_bound_executions: &'a [TrustedExecution],
 }
 
 /// EE-1 correction task 1.1: the trusted executions, the test-based predicate and the
@@ -178,6 +184,25 @@ struct EvidenceLookup<'a> {
 /// call the same functions, there is no second mirror of the predicate here.
 #[allow(unused_imports)]
 pub(crate) use metadata::verification_reuse::{execution_supports_test_based_evidence, TrustedExecution, TrustedExecutionManifest};
+
+/// The declared checks of one scenario verification, derived exactly the way
+/// `run_required_acceptance` derives them from the declared workload
+/// (`acceptance_required_checks`' command branch) — one identity derivation,
+/// no second mirror.
+fn required_checks_for_verification(verification: &spec::ScenarioVerification) -> Vec<metadata::verification_planner::RequiredCheck> {
+    let mut checks = Vec::new();
+    if let Some(declared) = verification.command.as_deref().filter(|command| verification_results::is_cargo_test_command(command)) {
+        let execution_config = serde_json::json!({ "command": declared.split_whitespace().collect::<Vec<_>>() });
+        for identity in verification_results::declared_test_filters(declared) {
+            checks.push(metadata::verification_planner::RequiredCheck {
+                identity,
+                execution_config: execution_config.clone(),
+                declared_command: Some(declared.to_owned()),
+            });
+        }
+    }
+    checks
+}
 
 fn build_scenario_evidence(
     requirement: &str,
@@ -199,6 +224,18 @@ fn build_scenario_evidence(
         scenario_identity(requirement, scenario, all_verifications, lookup.allocation);
     let context = format!("acceptance/{scenario_key}/{}", verification.context);
     let check = checks.iter().find(|run| run.context == context);
+    let applicable_executions = if verification.command.as_deref().is_some_and(verification_results::is_cargo_test_command) {
+        // Test-based verification (EE-1B, owner decision 2026-12-22 §2): the
+        // provenance binding of the producing execution stays untouched, but the
+        // evidence applies across changes of the same repository — exact SHA,
+        // compatible configuration, identical checks are enforced by the shared
+        // predicate below and by the shared evaluator fallback.
+        lookup.trusted_executions
+    } else {
+        // Specialized evidence (change-, object-, stand- or operation-bound)
+        // keeps the change-bound subset.
+        lookup.change_bound_executions
+    };
     let valid_runner_evidence = check.is_some_and(|run| {
         // Design D6 (REQ-CAG-005): the runner's own record must name the pinned candidate
         // SHA — never an ancestor "rewritten" as the head — and carry the same scenario
@@ -249,12 +286,12 @@ fn build_scenario_evidence(
                 &context,
                 verification.command.as_deref(),
                 run.sha.as_str(),
-                &lookup.trusted_executions,
+                applicable_executions,
             )
             // A run that executed its own Job is held to the test-based
             // predicate; a reused run's source executions are held to the stricter
             // reuse predicate -- both in `metadata::verification_reuse`, once.
-            && lookup.trusted_executions.iter().any(|trusted| {
+            && applicable_executions.iter().any(|trusted| {
                 if run.details.get("reused").and_then(serde_json::Value::as_bool) == Some(true) {
                     verification.command.as_deref().is_some_and(|command| metadata::verification_reuse::reused_evidence_supported(trusted, command, run.sha.as_str()))
                 } else {
@@ -263,7 +300,7 @@ fn build_scenario_evidence(
                 }
             })
     });
-    let state = if check.is_some_and(|run| run.status != CheckStatus::Completed) {
+    let mut state = if check.is_some_and(|run| run.status != CheckStatus::Completed) {
         "pending"
     } else if check.is_some() && !valid_runner_evidence {
         "failed"
@@ -272,6 +309,25 @@ fn build_scenario_evidence(
     } else {
         scenario_evidence_state(check)
     };
+    // Automatic suite projection (EE-1B, owner decision 2026-12-22 §3): a green
+    // suite with a complete declared invocation satisfies the scenario without a
+    // per-scenario acceptance check run. The same authoritative evaluator as
+    // `run_required_acceptance` — one mechanism, no diverging verdicts.
+    if state != "passed" && !applicable_executions.is_empty() {
+        let checks = required_checks_for_verification(verification);
+        if metadata::verification_planner::scenario_satisfied_from_trusted(
+            &checks,
+            applicable_executions,
+            &canonical_scenario_id,
+            &scenario_fingerprint,
+            lookup.candidate_sha.as_str(),
+            metadata::verification_identity::RetryPolicy { max_attempts: 1 },
+        )
+        .is_some()
+        {
+            state = "passed";
+        }
+    }
     ScenarioEvidence {
         requirement: requirement.to_string(),
         scenario: scenario.name.clone(),
@@ -846,10 +902,15 @@ pub async fn required_scenario_blockers(
         // Evidence (task 2.1 behaviour unchanged): every candidate required scenario needs
         // its acceptance evidence on the pinned head.
         let require_change_binding = !matches!(line_key.as_str(), "main" | "legacy");
+        // EE-1B (owner decision 2026-12-22 §2): test-based verification may apply
+        // results of an execution initiated under a *different* change of the same
+        // repository. An *unbound* (None) execution is not "another change" — the
+        // release-line invariant (unbound same-SHA evidence never authorizes a
+        // release change) is kept fail-closed.
         let change_executions: Vec<_> = trusted_executions
             .iter()
             .filter(|execution| {
-                execution.repository_change_id == Some(repository_change_id)
+                execution.repository_change_id.is_some()
                     || (!require_change_binding && execution.repository_change_id.is_none())
             })
             .cloned()
@@ -881,6 +942,7 @@ pub async fn required_scenario_blockers(
                             candidate_sha: sha,
                             allocation: &allocation,
                             trusted_executions: &change_executions,
+                            change_bound_executions: &change_executions,
                         },
                     );
                     if evidence.state != "passed" {
@@ -1263,7 +1325,7 @@ pub async fn run_and_publish(
         let change_executions: Vec<_> = trusted_executions
             .iter()
             .filter(|execution| {
-                execution.repository_change_id == Some(repository_change_id)
+                execution.repository_change_id.is_some()
                     || (matches!(line_key.as_str(), "main" | "legacy")
                         && execution.repository_change_id.is_none())
             })
@@ -1371,6 +1433,7 @@ pub async fn run_and_publish(
                                 candidate_sha: sha,
                                 allocation: &allocation,
                                 trusted_executions: &change_executions,
+                                change_bound_executions: &change_executions,
                             },
                         ));
                     }
@@ -1751,7 +1814,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &checks, historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
+            &EvidenceLookup { checks: &checks, historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[], change_bound_executions: &[] },
         );
         assert_eq!(evidence.state, "missing");
         assert_eq!(evidence.command.as_deref(), Some("cargo test"));
@@ -1820,7 +1883,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[], change_bound_executions: &[] },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1855,7 +1918,7 @@ mod tests {
             &demo_scenario("Build passes", "scenario"),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[], historical: &[historic], candidate_sha: &old_sha, allocation: &default_allocation(), trusted_executions: &[] },
+            &EvidenceLookup { checks: &[], historical: &[historic], candidate_sha: &old_sha, allocation: &default_allocation(), trusted_executions: &[], change_bound_executions: &[] },
         );
         assert_eq!(evidence.state, "stale");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1894,7 +1957,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted, change_bound_executions: &trusted },
         );
         assert_eq!(evidence.state, "passed");
         assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1926,7 +1989,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[], change_bound_executions: &[] },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -1967,7 +2030,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[] },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &[], change_bound_executions: &[] },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -2003,7 +2066,7 @@ mod tests {
             &scenario,
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: std::slice::from_ref(&rewritten), historical: &[], candidate_sha: &head, allocation: &default_allocation(), trusted_executions: &[] },
+            &EvidenceLookup { checks: std::slice::from_ref(&rewritten), historical: &[], candidate_sha: &head, allocation: &default_allocation(), trusted_executions: &[], change_bound_executions: &[] },
         );
         assert_ne!(evidence.state, "passed", "a rewritten ancestor record is not evidence: {evidence:?}");
         let honest = completed_check(
@@ -2018,7 +2081,7 @@ mod tests {
             &scenario,
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[], historical: &[honest, rewritten], candidate_sha: &head, allocation: &default_allocation(), trusted_executions: &[] },
+            &EvidenceLookup { checks: &[], historical: &[honest, rewritten], candidate_sha: &head, allocation: &default_allocation(), trusted_executions: &[], change_bound_executions: &[] },
         );
         assert_eq!(evidence.state, "stale", "an honest ancestor run is stale for the head, never reused");
     }
@@ -2218,7 +2281,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted, change_bound_executions: &trusted },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -2265,7 +2328,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted, change_bound_executions: &trusted },
         );
         assert_eq!(evidence.state, "failed");
     }
@@ -2310,7 +2373,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: std::slice::from_ref(&trusted) },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: std::slice::from_ref(&trusted), change_bound_executions: std::slice::from_ref(&trusted) },
         );
         assert_eq!(evidence.state, "failed");
     }
@@ -2354,7 +2417,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted, change_bound_executions: &trusted },
         );
         assert_eq!(evidence.state, "failed");
     }
@@ -2389,7 +2452,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted, change_bound_executions: &trusted },
         );
         assert_eq!(evidence.state, "failed");
         assert!(scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -2428,7 +2491,7 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted, change_bound_executions: &trusted },
         );
         assert_eq!(evidence.state, "passed");
         assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
@@ -2477,9 +2540,100 @@ mod tests {
             &demo_scenario(scenario_name, scenario_text),
             &contract,
             std::slice::from_ref(&contract),
-            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted },
+            &EvidenceLookup { checks: &[check], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: &trusted, change_bound_executions: &trusted },
         );
         assert_eq!(evidence.state, "passed");
         assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    /// EE-1B (owner decision 2026-12-22 §2): a test-based scenario obligation is
+    /// satisfied by a trusted suite initiated under a *different* repository
+    /// change — same repo, exact SHA, declared command, complete invocation. The
+    /// producing execution keeps its own provenance attribution; the gate
+    /// consumes the shared evaluator, not the change filter.
+    #[test]
+    fn a_suite_from_another_change_satisfies_a_test_based_scenario() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Build passes";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/build; command=cargo test --locked -p spec expected_test_identity -->";
+        let key = spec::scenario_key(requirement, requirement_text, scenario_name, scenario_text);
+        let run_fixture = "running 1 test\ntest expected_test_identity ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let list_fixture = "expected_test_identity: test\n";
+        let execution_id = Uuid::new_v4();
+        let manifest = verification_results::build_manifest(
+            &execution_id.to_string(),
+            sha_text,
+            "rust-1.98",
+            "",
+            &[],
+            &[],
+            "spec",
+            1,
+            run_fixture,
+            &verification_results::parse_list_output(list_fixture),
+            vec![verification_results::InvocationExpectation {
+                task_id: "fixture".to_string(),
+                seq: 0,
+                command: "cargo test --locked -p spec expected_test_identity".to_string(),
+                list_command: "cargo test --locked -p spec expected_test_identity -- --list".to_string(),
+                expected_identities: vec!["expected_test_identity".to_string()],
+                complete: false,
+            }],
+        );
+        let manifest_json = serde_json::to_value(&manifest).expect("manifest serialization");
+        let manifest_sha256 = verification_results::manifest_digest(&manifest_json);
+        // The producing execution belongs to another repository change; its
+        // ingested manifest declares the invocation the scenario runs.
+        let mut trusted = trusted_execution_with_manifest(execution_id, "ci/other-suite", sha_text, run_fixture, list_fixture, true, true);
+        trusted.repository_change_id = Some(Uuid::new_v4());
+        trusted.commands = vec![vec!["cargo".into(), "test".into(), "--locked".into(), "-p".into(), "spec".into(), "expected_test_identity".into()]];
+        trusted.manifest = Some(TrustedExecutionManifest {
+            manifest_json,
+            manifest_sha256,
+            completeness: true,
+            authenticity: false,
+            provenance: true,
+        });
+        let contract = test_based_contract();
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: std::slice::from_ref(&trusted), change_bound_executions: &[] },
+        );
+        assert_eq!(evidence.state, "passed", "the cross-change suite projection satisfies the scenario");
+        assert!(!scenario_evidence_blocks_merge_gate(&[evidence]));
+    }
+
+    /// EE-1B (owner decision 2026-12-22 §2, boundary): a specialized (non
+    /// test-based) verification keeps the change-bound restriction — a trusted
+    /// suite from another change never stands in for it.
+    #[test]
+    fn a_specialized_verification_still_requires_the_change_bound_evidence() {
+        let repo_id = RepoId::new(Uuid::new_v4());
+        let sha_text = "4444444444444444444444444444444444444444";
+        let sha = Oid::new(sha_text.to_string()).unwrap();
+        let requirement = "REQ-DEMO-001";
+        let requirement_text = "requirement";
+        let scenario_name = "Specialized holds";
+        let scenario_text = "<!-- acceptance: required -->\n<!-- verify: context=ci/special -->";
+        let requirement2 = requirement;
+        let _ = requirement2;
+        let mut trusted = trusted_execution_with_manifest(Uuid::new_v4(), "ci/other-suite", sha_text, "", "", true, true);
+        trusted.repository_change_id = Some(Uuid::new_v4());
+        let contract = spec::ScenarioVerification { context: "ci/special".to_string(), command: None, required: true };
+        let evidence = build_scenario_evidence(
+            requirement, requirement_text,
+            &demo_scenario(scenario_name, scenario_text),
+            &contract,
+            std::slice::from_ref(&contract),
+            &EvidenceLookup { checks: &[], historical: &[], candidate_sha: &sha, allocation: &default_allocation(), trusted_executions: std::slice::from_ref(&trusted), change_bound_executions: &[] },
+        );
+        assert_ne!(evidence.state, "passed", "specialized evidence must not reuse a foreign change's suite");
     }
 }
