@@ -24,8 +24,8 @@ use crate::merge_requests::resolve_branch_tip;
 use common::RepoId;
 use git::GitBackend;
 use metadata::{
-    AiReviewProcess, AiReviewRuleRepository, AiReviewTriggerMode, CheckRunRepository, MergeRequest,
-    MergeRequestRepository, MergeRequestStatus, MetadataRepository, OrganizationRepository,
+    AiReviewRuleRepository, AiReviewTriggerMode, CheckRunRepository, MergeRequest,
+    MergeRequestRepository, MergeRequestStatus,
     PostgresAiReviewRuleRepository, PostgresCheckRunRepository,
 };
 use rdkafka::consumer::{Consumer, StreamConsumer};
@@ -43,8 +43,6 @@ pub(crate) struct AiReviewTriggerDeps<'a> {
     pub check_runs: &'a dyn CheckRunRepository,
     pub merge_requests: &'a dyn MergeRequestRepository,
     pub git_backend: &'a dyn GitBackend,
-    pub metadata: &'a dyn MetadataRepository,
-    pub organizations: &'a dyn OrganizationRepository,
 }
 
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning.
@@ -53,8 +51,6 @@ pub(crate) fn spawn_consumer(
     pool: PgPool,
     git_backend: Arc<dyn GitBackend>,
     merge_requests: Arc<dyn MergeRequestRepository>,
-    metadata: Arc<dyn MetadataRepository>,
-    organizations: Arc<dyn OrganizationRepository>,
 ) -> tokio::task::JoinHandle<()> {
     let consumer: StreamConsumer = rdkafka::ClientConfig::new()
         .set("bootstrap.servers", brokers)
@@ -83,8 +79,6 @@ pub(crate) fn spawn_consumer(
             move |topic, payload, _attempt| {
                 let git_backend = git_backend.clone();
                 let merge_requests = merge_requests.clone();
-                let metadata = metadata.clone();
-                let organizations = organizations.clone();
                 let rules = rules.clone();
                 let check_runs = check_runs.clone();
                 async move {
@@ -93,8 +87,6 @@ pub(crate) fn spawn_consumer(
                         check_runs: check_runs.as_ref(),
                         merge_requests: merge_requests.as_ref(),
                         git_backend: git_backend.as_ref(),
-                        metadata: metadata.as_ref(),
-                        organizations: organizations.as_ref(),
                     };
                     handle(&deps, &topic, &payload).await
                 }
@@ -204,85 +196,6 @@ fn parse_mr_id(topic: &str, payload: &[u8]) -> Result<Uuid, HandlerOutcome> {
     )))
 }
 
-/// Selects the process with the most specific tag, then the nearest org scope,
-/// then the lexically smallest matched tag. Repository overrides replace the
-/// inherited definition for the same pattern.
-pub(crate) async fn select_tagged_process(
-    deps: &AiReviewTriggerDeps<'_>,
-    repo_id: RepoId,
-    tags: &[String],
-) -> Result<Option<(AiReviewProcess, String)>, String> {
-    let repository = deps
-        .metadata
-        .get_repository(repo_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(org_id) = repository.org_id else {
-        return Ok(None);
-    };
-    let mut orgs = deps
-        .organizations
-        .list_ancestors(common::OrgId::new(org_id))
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .map(|org| org.id.as_uuid())
-        .collect::<Vec<_>>();
-    orgs.push(org_id);
-
-    let mut scoped = std::collections::BTreeMap::<String, (AiReviewProcess, usize)>::new();
-    for (index, scope_id) in orgs.iter().enumerate() {
-        let distance = orgs.len() - index;
-        for process in deps
-            .rules
-            .list_processes(Some(*scope_id), None)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            scoped.insert(process.tag.clone(), (process, distance));
-        }
-    }
-    for process in deps
-        .rules
-        .list_processes(None, Some(repo_id))
-        .await
-        .map_err(|error| error.to_string())?
-    {
-        scoped.insert(process.tag.clone(), (process, 0));
-    }
-
-    let mut candidates = Vec::new();
-    for tag in tags {
-        for (pattern, (process, distance)) in &scoped {
-            let Some((exact, specificity)) = tag_specificity(pattern, tag) else {
-                continue;
-            };
-            candidates.push((exact, specificity, *distance, tag.clone(), process.clone()));
-        }
-    }
-    candidates.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.cmp(&left.1))
-            .then_with(|| left.2.cmp(&right.2))
-            .then_with(|| left.3.cmp(&right.3))
-            .then_with(|| left.4.tag.cmp(&right.4.tag))
-    });
-    Ok(candidates
-        .into_iter()
-        .next()
-        .map(|(_, _, _, selected_tag, process)| (process, selected_tag)))
-}
-
-fn tag_specificity(pattern: &str, tag: &str) -> Option<(bool, usize)> {
-    if pattern == tag {
-        return Some((true, pattern.len()));
-    }
-    let prefix = pattern.strip_suffix('*')?;
-    (!prefix.is_empty() && tag.starts_with(prefix)).then_some((false, prefix.len()))
-}
-
 /// Decides what the current state of `mr` deserves. `head_hint` is the pushed
 /// SHA from a source-branch push. The head and merge base are resolved live
 /// for every event, including pushes to the target branch.
@@ -299,15 +212,15 @@ async fn apply(
         return cancel(deps, repo_id, mr.id, None).await;
     }
 
-    let (selected_tag, process) = match select_tagged_process(deps, repo_id, &mr.tags).await {
-            Ok(Some((process, tag))) => (Some(tag), Some(process)),
-            Ok(None) => (None, None),
-            Err(error) => {
-                return HandlerOutcome::Retry(format!(
-                    "failed to select the AI review process for merge request {}: {error}",
-                    mr.id
-                ));
-            }
+    let (selected_tag, process) = match deps.rules.select_process(repo_id, &mr.tags).await {
+        Ok(Some((process, tag))) => (Some(tag), Some(process)),
+        Ok(None) => (None, None),
+        Err(error) => {
+            return HandlerOutcome::Retry(format!(
+                "failed to select the AI review process for merge request {}: {error}",
+                mr.id
+            ));
+        }
     };
     let active = selected_tag.is_some();
     let process_id = process.as_ref().map(|process| process.id);

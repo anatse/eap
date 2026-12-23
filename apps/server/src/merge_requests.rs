@@ -100,7 +100,6 @@
 //! the parent's real status, so the abandonment is visible, not silent.
 
 use crate::ai_review_check;
-use crate::ai_review_trigger::{AiReviewTriggerDeps, select_tagged_process};
 use crate::architecture_conformance_scheduler::mark_dirty;
 use crate::authn;
 use crate::codeowners;
@@ -121,7 +120,7 @@ use common::{Error, Oid, RepoId};
 use git::{GitBackend, MergeStrategy, Signature};
 use metadata::merge_gate;
 use metadata::{
-    AgentRunStatus, CheckStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview,
+    AgentRunStatus, AiReviewRuleRepository, CheckStatus, DiffSide, MergeRequest, MergeRequestStatus, MrReview,
     PostgresAiReviewRuleRepository, ReviewState,
 };
 use serde::{Deserialize, Serialize};
@@ -1158,59 +1157,36 @@ pub(crate) async fn evaluate_merge_gate_for(
     let ai_required = required_check_contexts
         .iter()
         .any(|context| context == ai_review_check::REQUIRED_CONTEXT);
-    let expected = if ai_required {
+    let expected = if ai_required && mr.status == MergeRequestStatus::Open {
         let ai_rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
-        if mr.status == MergeRequestStatus::Open {
-                let target_tip = resolve_branch_tip(
-                    state.git_backend.as_ref(),
-                    mr.target_repo_id,
-                    &mr.target_branch,
-                )
-                .await?;
-                let base = state
-                    .git_backend
-                    .merge_base(
-                        mr.target_repo_id,
-                        target_tip,
-                        source_tip_for_gate.clone(),
-                        None,
-                    )
-                    .await?;
-                let generation: Option<i64> = sqlx::query_scalar(
-                    "SELECT generation FROM ai_review_generation WHERE repo_id = $1 AND mr_id = $2",
-                )
-                .bind(mr.target_repo_id.as_uuid())
-                .bind(mr.id)
-                .fetch_optional(&state.db_pool)
-                .await
-                .map_err(|error| {
-                    Error::Other(format!(
-                        "failed to read current AI review generation: {error}"
-                    ))
-                })?;
-                        let deps = AiReviewTriggerDeps {
-                            rules: &ai_rules,
-                            check_runs: state.check_runs.as_ref(),
-                            merge_requests: state.merge_requests.as_ref(),
-                            git_backend: state.git_backend.as_ref(),
-                            metadata: state.metadata.as_ref(),
-                            organizations: state.organizations.as_ref(),
-                        };
-                        select_tagged_process(&deps, mr.target_repo_id, &mr.tags)
-                            .await
-                            .map_err(Error::Other)?
-                .map(|(process, tag)| ai_review_check::Expected {
-                        head_sha: source_tip_for_gate.to_string(),
-                        base_sha: base.to_string(),
-                    trigger_mode: metadata::AiReviewTriggerMode::Tags,
-                        selected_tag: Some(tag),
-                    process_id: Some(process.id),
-                    process_version: Some(process.version),
-                        generation,
-                })
-        } else {
-            None
-        }
+        let target_tip = resolve_branch_tip(
+            state.git_backend.as_ref(),
+            mr.target_repo_id,
+            &mr.target_branch,
+        )
+        .await?;
+        let base = state
+            .git_backend
+            .merge_base(mr.target_repo_id, target_tip, source_tip_for_gate.clone(), None)
+            .await?;
+        let generation: Option<i64> = sqlx::query_scalar(
+            "SELECT generation FROM ai_review_generation WHERE repo_id = $1 AND mr_id = $2",
+        )
+        .bind(mr.target_repo_id.as_uuid())
+        .bind(mr.id)
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read current AI review generation: {error}")))?;
+        ai_rules.select_process(mr.target_repo_id, &mr.tags).await?
+            .map(|(process, tag)| ai_review_check::Expected {
+                head_sha: source_tip_for_gate.to_string(),
+                base_sha: base.to_string(),
+                trigger_mode: metadata::AiReviewTriggerMode::Tags,
+                selected_tag: Some(tag),
+                process_id: Some(process.id),
+                process_version: Some(process.version),
+                generation,
+            })
     } else {
         None
     };
@@ -3226,10 +3202,14 @@ pub async fn get_mr_comments(
     let ai_finding_ids: Vec<Uuid> = comments.iter().map(|comment| comment.id).collect();
     let ai_finding_status: std::collections::HashMap<Uuid, (bool, bool)> = match sqlx::query_as::<_, (Uuid, bool, bool)>(
         "SELECT finding.comment_id, finding.confirmed_at IS NOT NULL,
-                COALESCE(rule.enabled AND rule.follow_up_tasks AND finding.category = ANY(rule.auto_fix_categories), false)
+                COALESCE((policy.config->>'follow_up_tasks')::boolean
+                    AND (policy.config->'auto_fix_categories') ? finding.category, false)
          FROM ai_review_finding finding
          JOIN ai_review_run review ON review.id = finding.review_run_id
-         LEFT JOIN ai_review_rule rule ON rule.repo_id = review.repo_id
+         JOIN merge_request mr ON mr.id = review.mr_id
+         JOIN LATERAL (SELECT ai_review_current_process_policy(
+                 review.repo_id, mr.tags, review.process_id, review.process_version, review.selected_tag
+             ) AS config) policy ON true
          WHERE finding.comment_id = ANY($1)",
     )
     .bind(&ai_finding_ids)

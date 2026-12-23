@@ -400,6 +400,7 @@ async fn managed_review_waits_for_pinned_preflight_and_selects_specialist() {
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process = rules
         .save_process(metadata::AiReviewProcessConfig {
+            policy: Default::default(),
             preflight: Some(AiReviewPreflight {
                 image: image.into(),
                 tasks: vec!["review-context".into()],
@@ -527,6 +528,7 @@ async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process = rules
         .save_process(metadata::AiReviewProcessConfig {
+            policy: Default::default(),
             preflight: None,
             org_id: None,
             repo_id: Some(f.repo),
@@ -880,6 +882,7 @@ async fn managed_tree_uses_saved_conditions_waits_for_parallel_and_cancels_activ
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process = rules
         .save_process(metadata::AiReviewProcessConfig {
+            policy: Default::default(),
             preflight: None,
             org_id: None,
             repo_id: Some(f.repo),
@@ -1075,6 +1078,7 @@ async fn historical_dry_run_replays_managed_snapshot_without_mr_side_effects() {
     let supervisor = add_process_profile(&f.pool, f.org_id, "historical-supervisor").await;
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process_config = |profiles| metadata::AiReviewProcessConfig {
+        policy: Default::default(),
         preflight: None,
         org_id: None,
         repo_id: Some(f.repo),

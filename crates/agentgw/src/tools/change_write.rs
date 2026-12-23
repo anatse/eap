@@ -45,6 +45,9 @@ impl AgentGateway {
         };
         let git_error = |error: common::Error| McpError::invalid_request(error.to_string(), None);
         let mut tx = metadata::ref_lock::acquire(&self.db_pool, repo.as_uuid()).await.map_err(db_error)?;
+        // Keep process version and selection stable until the guarded ref update commits.
+        sqlx::query("LOCK TABLE ai_review_process IN SHARE MODE")
+            .execute(&mut *tx).await.map_err(db_error)?;
         type FixSnapshot = (String, String, bool, Option<Uuid>, Option<String>, Option<String>);
         let snapshot: Option<FixSnapshot> = sqlx::query_as(
             "SELECT review.head_sha, review.base_sha, finding.confirmed_at IS NOT NULL,
@@ -57,7 +60,9 @@ impl AgentGateway {
              JOIN ai_review_run review ON review.id = finding.review_run_id
              JOIN merge_request mr ON mr.id = review.mr_id
              JOIN ai_review_generation generation ON generation.repo_id = review.repo_id AND generation.mr_id = mr.id
-             JOIN ai_review_rule rule ON rule.repo_id = review.repo_id
+             JOIN LATERAL (SELECT ai_review_current_process_policy(
+                 review.repo_id, mr.tags, review.process_id, review.process_version, review.selected_tag
+             ) AS config) policy ON true
              WHERE worker.id = $1 AND worker.repo_id = $2 AND worker.grant_id = $3
                AND worker.status = 'running' AND grant_token.revoked_at IS NULL
                AND (grant_token.expires_at IS NULL OR grant_token.expires_at > clock_timestamp())
@@ -67,19 +72,14 @@ impl AgentGateway {
                AND comment.category = 'issue' AND comment.review_state = 'open' AND finding.severity = 'critical'
                AND review.state = 'published' AND NOT review.dry_run
                AND generation.marker_present AND generation.generation = review.generation
-               AND rule.enabled AND rule.follow_up_tasks AND finding.category = ANY(rule.auto_fix_categories)
-               AND (
-                   (rule.trigger_mode = 'title' AND review.process_id IS NULL AND mr.title ILIKE '%AI Review%')
-                   OR
-                   (rule.trigger_mode = 'tags' AND review.process_id IS NOT NULL AND review.selected_tag = ANY(mr.tags))
-               )
+               AND (policy.config->>'follow_up_tasks')::boolean AND (policy.config->'auto_fix_categories') ? finding.category
                AND review.id = (
                    SELECT latest.id FROM ai_review_run latest
                    WHERE latest.repo_id = $2 AND latest.mr_id = $4 AND NOT latest.dry_run
                    ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
                )
              FOR UPDATE OF attempt
-             FOR SHARE OF worker, grant_token, finding, comment, review, mr, generation, rule",
+             FOR SHARE OF worker, grant_token, finding, comment, review, mr, generation",
         )
         .bind(run_id).bind(repo.as_uuid()).bind(grant_id).bind(mr.id)
         .bind(&mr.source_branch).bind(&mr.target_branch)

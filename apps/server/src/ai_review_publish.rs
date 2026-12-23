@@ -47,7 +47,7 @@ pub(crate) enum AiReviewPublishOutcome {
 /// Publishes (or, on a retry, returns) the summary of one run. Every refusal leaves a comment-free
 /// merge request and a cancelled run.
 /// `follow_up_allowed` is the separate permission D4 requires for creating tasks; without it the
-/// rule's own `follow_up_tasks` flag does nothing. Comments never need it.
+/// process policy's `follow_up_tasks` flag does nothing. Comments never need it.
 pub(crate) async fn publish_review(
     deps: &AiReviewPublishDeps<'_>,
     run_id: Uuid,
@@ -126,11 +126,18 @@ pub(crate) async fn publish_review(
         return Ok(AiReviewPublishOutcome::Published(existing));
     }
 
-    let rule = deps.runs.get_rule(run.repo_id).await?;
     let follow_ups_enabled = follow_up_allowed
-        && rule
-            .as_ref()
-            .is_some_and(|rule| rule.enabled && rule.follow_up_tasks);
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE((ai_review_current_process_policy($1, $2, $3, $4, $5)->>'follow_up_tasks')::boolean, false)",
+        )
+        .bind(run.repo_id.as_uuid())
+        .bind(&mr.tags)
+        .bind(run.process_id)
+        .bind(run.process_version)
+        .bind(&run.selected_tag)
+        .fetch_one(deps.pool)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read the review process policy: {error}")))?;
     let mut tracked: Vec<(String, String, String, Uuid)> = Vec::new();
     if follow_ups_enabled {
         for finding in findings
@@ -611,7 +618,7 @@ mod tests {
     use crate::ai_review_findings::FindingCategory;
     use common::{Oid, RepoId};
     use metadata::{
-        AiReviewRuleConfig, AiReviewRuleRepository, AiReviewSequenceMode, NewAiReviewReviewer,
+        AiReviewRuleRepository, AiReviewSequenceMode,
         PostgresAiReviewFollowUpRepository, PostgresAiReviewRuleRepository,
         PostgresAiReviewSummaryRepository,
     };
@@ -737,6 +744,7 @@ mod tests {
         let tag = "managed-review";
         let process = PostgresAiReviewRuleRepository::new(pool.clone())
             .save_process(metadata::AiReviewProcessConfig {
+                policy: Default::default(),
                 preflight: None,
                 org_id: None,
                 repo_id: Some(repo),
@@ -913,27 +921,25 @@ mod tests {
             outcome
         }
 
-        async fn enable_follow_up_policy(&self) {
-            PostgresAiReviewRuleRepository::new(self.pool.clone())
-                .save_rule(
-                    self.repo,
-                    AiReviewRuleConfig {
-                        enabled: true,
-                        trigger_mode: metadata::AiReviewTriggerMode::Title,
-                        sequence_mode: AiReviewSequenceMode::Sequential,
-                        synthesizer_model: Some("synth".to_owned()),
-                        token_budget: Some(10_000),
-                        follow_up_tasks: true,
-                        auto_fix_categories: None,
-                        reviewers: vec![NewAiReviewReviewer {
-                            model: "m".to_owned(),
-                            focus: "f".to_owned(),
-                            skills: vec![],
-                        }],
-                    },
-                )
-                .await
-                .expect("test operation succeeds");
+        async fn enable_follow_up_policy(&mut self) {
+            let rules = PostgresAiReviewRuleRepository::new(self.pool.clone());
+            let process = rules.get_process_version(self.process_id, self.process_version).await
+                .expect("read process history").expect("process exists");
+            let saved = rules.save_process(metadata::AiReviewProcessConfig {
+                policy: metadata::ai_review::AiReviewProcessPolicy {
+                    follow_up_tasks: true,
+                    auto_fix_categories: Vec::new(),
+                },
+                preflight: process.preflight,
+                org_id: process.org_id,
+                repo_id: process.repo_id,
+                tag: process.tag,
+                stages: process.stages,
+                tree: Some(process.tree),
+                supervisor_profile_id: process.supervisor_profile_id,
+                updated_by: "test".to_owned(),
+            }).await.expect("save process policy");
+            self.process_version = saved.version;
         }
 
         async fn follow_up_task_count(&self) -> i64 {
@@ -1339,7 +1345,7 @@ mod tests {
     #[tokio::test]
     async fn follow_up_tasks_need_their_own_permission_are_critical_only_and_reuse_the_fingerprint()
     {
-        let fixture = fixture("AI Review").await;
+        let mut fixture = fixture("AI Review").await;
         fixture.enable_follow_up_policy().await;
         let critical = finding(FindingSeverity::Critical, "A critical problem", Some(4));
 

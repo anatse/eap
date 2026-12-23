@@ -2888,6 +2888,16 @@
     }
   },
   "org_ai_review": {
+    "follow_up_tasks": "Создавать задачи по критическим находкам",
+    "auto_fix_categories": "Категории, в которых разрешён автофикс",
+    "category": {
+      "correctness": "Корректность",
+      "security": "Безопасность",
+      "tests": "Тесты",
+      "performance": "Производительность",
+      "style": "Стиль",
+      "other": "Прочее"
+    },
     "changed_path": "Изменённый путь: {{path}}",
     "requirement": "Требование: {{id}}",
     "preflight_tasks": "ID предварительных проверок из .platform/tasks.yaml (через запятую)",

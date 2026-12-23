@@ -2808,6 +2808,16 @@
     }
   },
   "org_ai_review": {
+    "follow_up_tasks": "Create follow-up tasks for critical findings",
+    "auto_fix_categories": "Categories eligible for automated fixes",
+    "category": {
+      "correctness": "Correctness",
+      "security": "Security",
+      "tests": "Tests",
+      "performance": "Performance",
+      "style": "Style",
+      "other": "Other"
+    },
     "changed_path": "Changed path: {{path}}",
     "requirement": "Requirement: {{id}}",
     "preflight_tasks": "Preflight task IDs from .platform/tasks.yaml (comma separated)",
