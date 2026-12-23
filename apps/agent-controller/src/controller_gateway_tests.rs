@@ -63,7 +63,7 @@ async fn a_gateway_run_never_gets_a_provider_key_in_its_secret_or_job() {
         let spec = test_job_spec();
         let create = || kubernetes.create_managed_with_env(ManagedCreateRequest {
             spec: &spec, deployment: &deployment, repo_id: "repo", run_id: "run", task_id: "task", repository_change_id: "change",
-            grant_token: Some("RUN-GRANT"), task_prompt: Some("task"), review_fix_expected: false, resolved_skillsets: None, worker_platform_base_url: "http://platform",
+            grant_token: Some("RUN-GRANT"), task_prompt: Some("task"), review_fix_expected: false, resolved_skillsets: None, review_instructions: None, worker_platform_base_url: "http://platform",
             role: agent_controller_core::ProfileRole::Coding, max_model_rounds: 4, max_tool_calls: 4, process: None,
             advisor: Some(advisor.clone()), platform: &client,
         }, &env);

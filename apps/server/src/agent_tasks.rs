@@ -186,6 +186,9 @@ pub struct AgentTaskResponse {
     /// Immutable stage skillsets pinned to the task's product-process execution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_skillsets: Option<serde_json::Value>,
+    /// Instructions pinned by the `product-process-profile:<slug>@<version>` task tag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_instructions: Option<String>,
     /// Why a `blocked` task waits: `dependencies`, `clarification` or
     /// `decomposition` (REQ-ACI-017). Absent for any other status.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,6 +318,33 @@ async fn attach_process_skillsets(pool: &sqlx::PgPool, mut responses: Vec<AgentT
     for response in &mut responses {
         response.resolved_skillsets = by_id.get(&response.id).cloned();
     }
+
+    for response in &mut responses {
+        let has_review_role = response.skill_tags.iter().any(|tag| matches!(tag.as_str(), "reviewer" | "supervisor"));
+        let Some(pin) = response.skill_tags.iter().find_map(|tag| tag.strip_prefix("product-process-profile:")) else { continue };
+        if !has_review_role { continue; }
+        let Some((slug, version)) = pin.rsplit_once('@') else { continue };
+        let Ok(version) = version.parse::<i32>() else { continue };
+        if slug.is_empty() || version <= 0 { continue; }
+        let profile: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT version.body FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id JOIN repository repo ON repo.org_id = entity.org_id WHERE repo.id = $1 AND entity.kind = 'profile' AND entity.slug = $2 AND version.version = $3",
+        ).bind(response.repo_id).bind(slug).bind(version).fetch_optional(pool).await?;
+        let profile = profile.ok_or(sqlx::Error::RowNotFound)?;
+        response.review_instructions = profile.get("instructions").and_then(serde_json::Value::as_str).map(str::to_owned).filter(|value| !value.trim().is_empty());
+        let pins = profile.get("review_skillsets").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        if !pins.is_empty() {
+            let mut resolved = response.resolved_skillsets.take().and_then(|value| value.as_array().cloned()).unwrap_or_default();
+            for pin in pins {
+                let Some(skillset) = pin.get("skillset").and_then(serde_json::Value::as_str) else { return Err(sqlx::Error::Protocol("invalid pinned review skillset".into())); };
+                let Some(version) = pin.get("version").and_then(serde_json::Value::as_i64).and_then(|value| i32::try_from(value).ok()).filter(|value| *value > 0) else { return Err(sqlx::Error::Protocol("invalid pinned review skillset version".into())); };
+                let content: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT version.body FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id JOIN repository repo ON repo.org_id = entity.org_id WHERE repo.id = $1 AND entity.kind = 'skillset' AND entity.slug = $2 AND version.version = $3",
+                ).bind(response.repo_id).bind(skillset).bind(version).fetch_optional(pool).await?;
+                resolved.push(serde_json::json!({"skillset": skillset, "version": version, "content": content.ok_or(sqlx::Error::RowNotFound)?}));
+            }
+            response.resolved_skillsets = Some(serde_json::Value::Array(resolved));
+        }
+    }
     Ok(responses)
 }
 
@@ -349,6 +379,7 @@ impl From<AgentTask> for AgentTaskResponse {
             blocked_reason: t.blocked_reason.map(|reason| reason.as_str()),
             openspec: None,
             resolved_skillsets: None,
+            review_instructions: None,
             model_limit_wait: None,
             execution_release: if t.execution_release == "held" { "held" } else { "released" },
             change_execution_release: "released",

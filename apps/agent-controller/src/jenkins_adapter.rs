@@ -242,6 +242,12 @@ impl JenkinsAgentExecutionAdapter {
         if let Some(skills) = &worker_config.skills {
             params.insert("AGENT_WORKER_SKILLS".into(), skills.clone());
         }
+        if let Some(skillsets) = &worker_config.stage_skillsets {
+            params.insert("AGENT_WORKER_STAGE_SKILLSETS".into(), skillsets.clone());
+        }
+        if !worker_config.review_instructions.is_empty() {
+            params.insert("AGENT_WORKER_REVIEW_INSTRUCTIONS".into(), worker_config.review_instructions.clone());
+        }
         if let Some(max_chars) = worker_config.history_max_chars {
             params.insert("AGENT_WORKER_HISTORY_MAX_CHARS".into(), max_chars.to_string());
         }
@@ -311,6 +317,7 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             task_prompt,
             review_fix_expected,
             resolved_skillsets,
+            review_instructions,
             worker_platform_base_url,
             role,
             max_model_rounds,
@@ -343,6 +350,9 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
         worker_config.stage_skillsets = resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
+        worker_config.review_instructions = if matches!(role, agent_controller_core::ProfileRole::Reviewer | agent_controller_core::ProfileRole::Supervisor) {
+            review_instructions.unwrap_or_default().to_owned()
+        } else { String::new() };
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.max_model_rounds = max_model_rounds;
         worker_config.max_tool_calls = max_tool_calls;
@@ -569,6 +579,21 @@ mod tests {
             JenkinsAgentExecutionAdapter::credential_id("managed:repo-1:task-1"),
             "agent-run-managed_repo-1_task-1"
         );
+    }
+
+    #[test]
+    fn managed_review_sends_profile_instructions_and_pinned_skillsets_to_jenkins() {
+        let adapter = JenkinsAgentExecutionAdapter::new(
+            reqwest::Client::new(), "http://jenkins".into(), "review".into(), None,
+        ).unwrap();
+        let mut config = crate::tests::test_worker_config();
+        config.review_instructions = "Check authorization boundaries.\nRead the policy.".into();
+        config.stage_skillsets = Some(r#"[{"skillset":"review","version":2}]"#.into());
+        let params = adapter.build_params(
+            &crate::tests::test_job_spec(), "repo", "run", "task", "change", &config, None, "credential",
+        );
+        assert_eq!(params.get("AGENT_WORKER_REVIEW_INSTRUCTIONS"), Some(&config.review_instructions));
+        assert_eq!(params.get("AGENT_WORKER_STAGE_SKILLSETS"), config.stage_skillsets.as_ref());
     }
 
     #[test]
