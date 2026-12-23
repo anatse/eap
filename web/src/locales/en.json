@@ -544,7 +544,20 @@
     "empty_intent": "Describe what should change and why. The agent will ask clarifying questions and prepare a proposal.",
     "suggest_overview": "Briefly describe what this repository does",
     "suggest_modules": "What are the main modules and how do they connect?",
-    "suggest_entry": "Where is the application entry point?"
+    "suggest_entry": "Where is the application entry point?",
+    "form_intent": {
+      "action": "Form the intent",
+      "linked_hint": "Starts a linked intent session: the research context is kept, this session's mode does not change",
+      "hint": "Describe the intent and the specification. The server computes the real SHAs from this text — no fake SHAs, no preliminary commit. Publishing does not approve: approve the exact version as a separate action.",
+      "restored": "Published before — the content was restored after the page reload. A new publication changes the version and invalidates the approval.",
+      "intent_label": "Intent text",
+      "intent_placeholder": "What to do and why",
+      "capability_label": "Capability",
+      "capability_hint": "capability slug for the spec file",
+      "spec_label": "Specification content",
+      "spec_placeholder": "Specification text (markdown)",
+      "publish": "Publish version"
+    }
   },
   "repo_branch_protection_page": {
     "description": "Rules that gate merges into matching branches -- required approvals, required human approvals, required CI checks, and who may push directly. This is the Merge Gate's own real configuration."
