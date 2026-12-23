@@ -1513,3 +1513,26 @@ async fn standard_autonomy_prepares_auth_and_lockfile_as_a_draft_mr_while_strict
     ).bind(run_id).fetch_one(&pool).await.unwrap();
     assert_eq!((verdict.as_str(), risk_class.as_str()), ("allow", "HIGH"), "Standard allows preparation but keeps HIGH risk facts");
 }
+
+/// A legacy repository change (execution_release NULL, before the hold column
+/// existed) is not held; creating an Agent Run for its task must not fail.
+#[tokio::test]
+async fn legacy_change_with_null_execution_release_does_not_block_agent_run() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(org_id, None, "Legacy Org", common::OrgSlug::new(format!("legacy_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+    let repo_id = RepoId::generate();
+    state.git_backend.create_repo(repo_id).await.unwrap();
+    state.metadata.create_repository(repo_id, common::RepoPath::new(format!("legacy-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+    bind_and_invalidate(&state, org_id, "legacy-owner", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    let auth = authenticated_as(&pool, "legacy-owner").await;
+    let change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO repository_change (id, repo_id, kind, status, execution_release) VALUES ($1, $2, 'operations', 'IN_PROGRESS', NULL)")
+        .bind(change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+    let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "legacy task", "task text", metadata::AgentTaskPriority::Normal, "legacy-owner", None, Some(change_id), &[]).await.unwrap();
+    let app = build_app(state);
+    let (status, body) = post_json_as(&app, Some(&auth), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({"harness": "claude", "agent_task_id": task.id})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}

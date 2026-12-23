@@ -654,8 +654,9 @@ async fn validate_links(
                 "Agent Runs cannot start while the task is held for execution release".to_string(),
             ));
         }
+        // Legacy rows predate the hold column; NULL means not held.
         let change_held: Option<bool> = sqlx::query_scalar(
-            "SELECT execution_release = 'held' FROM repository_change WHERE id = $1",
+            "SELECT COALESCE(execution_release = 'held', false) FROM repository_change WHERE id = $1",
         )
         .bind(task.repository_change_id)
         .fetch_optional(&state.db_pool)
