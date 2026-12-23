@@ -2287,6 +2287,7 @@
     "profile_instructions": "Reviewer instructions",
     "profile_instructions_hint": "These are added to the selected reviewer or supervisor Run's system prompt. They do not grant tools or permissions.",
     "profile_review_skillsets": "Pinned review skill sets",
+    "profile_skillset_history_failed": "Could not load older skillset versions.",
     "profile_pinned_skillset": "pinned version",
     "profile_capabilities": "Capabilities (comma-separated)",
     "profile_tools": "Allowed tools (comma-separated; * for every tool the run may have)",

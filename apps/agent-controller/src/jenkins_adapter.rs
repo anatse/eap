@@ -242,6 +242,9 @@ impl JenkinsAgentExecutionAdapter {
         if let Some(skills) = &worker_config.skills {
             params.insert("AGENT_WORKER_SKILLS".into(), skills.clone());
         }
+        if let Some(skillsets) = &worker_config.stage_skillsets {
+            params.insert("AGENT_WORKER_STAGE_SKILLSETS".into(), skillsets.clone());
+        }
         if !worker_config.review_instructions.is_empty() {
             params.insert("AGENT_WORKER_REVIEW_INSTRUCTIONS".into(), worker_config.review_instructions.clone());
         }
@@ -576,6 +579,21 @@ mod tests {
             JenkinsAgentExecutionAdapter::credential_id("managed:repo-1:task-1"),
             "agent-run-managed_repo-1_task-1"
         );
+    }
+
+    #[test]
+    fn managed_review_sends_profile_instructions_and_pinned_skillsets_to_jenkins() {
+        let adapter = JenkinsAgentExecutionAdapter::new(
+            reqwest::Client::new(), "http://jenkins".into(), "review".into(), None,
+        ).unwrap();
+        let mut config = crate::tests::test_worker_config();
+        config.review_instructions = "Check authorization boundaries.\nRead the policy.".into();
+        config.stage_skillsets = Some(r#"[{"skillset":"review","version":2}]"#.into());
+        let params = adapter.build_params(
+            &crate::tests::test_job_spec(), "repo", "run", "task", "change", &config, None, "credential",
+        );
+        assert_eq!(params.get("AGENT_WORKER_REVIEW_INSTRUCTIONS"), Some(&config.review_instructions));
+        assert_eq!(params.get("AGENT_WORKER_STAGE_SKILLSETS"), config.stage_skillsets.as_ref());
     }
 
     #[test]

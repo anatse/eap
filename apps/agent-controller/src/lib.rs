@@ -2377,8 +2377,9 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MAX_MODEL_ROUNDS", "value": worker_config.max_model_rounds.to_string()},
             {"name": "AGENT_WORKER_MAX_TOOL_CALLS", "value": worker_config.max_tool_calls.to_string()},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
-            {"name": "AGENT_WORKER_STAGE_SKILLSETS", "value": worker_config.stage_skillsets},
-            {"name": "AGENT_WORKER_REVIEW_INSTRUCTIONS", "value": worker_config.review_instructions},
+            // Kubernetes expands $(VAR) in env values. Catalog text must arrive literally.
+            {"name": "AGENT_WORKER_STAGE_SKILLSETS", "value": worker_config.stage_skillsets.as_deref().map(|value| value.replace('$', "$$"))},
+            {"name": "AGENT_WORKER_REVIEW_INSTRUCTIONS", "value": worker_config.review_instructions.replace('$', "$$")},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_MASKING", "value": worker_config.masking},
             {"name": "AGENT_WORKER_INPUT_BUDGET", "value": worker_config.input_budget},
@@ -6358,14 +6359,14 @@ mod tests {
         }
     }
 
-    fn test_job_spec() -> agent_controller_core::ManagedJobSpec {
+    pub(super) fn test_job_spec() -> agent_controller_core::ManagedJobSpec {
         agent_controller_core::ManagedJobSpec {
             name: "managed-job".into(), operation_key: "managed:repo:task".into(), image_digest: "registry.example/agent@sha256:abc".into(),
             service_account: "agent-runner".into(), runtime_class: None, cpu_limit: "100m".into(), memory_limit: "256Mi".into(), deadline_seconds: 60, idle_seconds: 900,
         }
     }
 
-    fn test_worker_config() -> ManagedWorkerConfig {
+    pub(super) fn test_worker_config() -> ManagedWorkerConfig {
         ManagedWorkerConfig {
             platform_url: "https://platform.internal:8080".into(), repository_url: "https://platform.internal:8080/repos/repo-1.git".into(),
             base_ref: "master".into(), publish_base_ref: "master".into(), review_fix: None, review_fix_expected: false, model_url: "https://model.internal/v1".into(), model_id: "internal-model".into(),
@@ -6812,9 +6813,9 @@ mod tests {
             skills: None,
             stage_skillsets: Some(serde_json::json!([{
                 "entity_id": "skillset-1", "skillset": "stage-brief", "version": 2,
-                "content_hash": "sha256", "content": {"notes": "pinned notes"}
+                "content_hash": "sha256", "content": {"notes": "pinned notes with $(LITERAL)"}
             }]).to_string()),
-            review_instructions: "Check the named invariants.".into(),
+            review_instructions: "Check $(LITERAL).".into(),
             history_max_chars: None, masking: None, input_budget: None, command_output: None,
             process: None, advisor: None,
             validation_image: None,
@@ -6860,7 +6861,7 @@ mod tests {
             entry["name"] == "AGENT_WORKER_REPOSITORY_CHANGE_ID"
                 && entry["value"] == "change-1"
         }));
-        assert!(env.iter().any(|entry| entry["name"] == "AGENT_WORKER_STAGE_SKILLSETS" && entry["value"].as_str().unwrap().contains("pinned notes")));
+        assert!(env.iter().any(|entry| entry["name"] == "AGENT_WORKER_STAGE_SKILLSETS" && entry["value"].as_str().unwrap().contains("pinned notes with $$(LITERAL)")));
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_PLATFORM_TOKEN"
                 && entry["valueFrom"]["secretKeyRef"]["name"] == "agent-managed-run-1"
@@ -6875,7 +6876,7 @@ mod tests {
         }));
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_REVIEW_INSTRUCTIONS"
-                && entry["value"] == "Check the named invariants."
+                && entry["value"] == "Check $$(LITERAL)."
         }));
         // REQ-MAR-015: the pinned compile check travels to the Job the same way the
         // check command does; the worker refuses the tool with the reason when it is empty.

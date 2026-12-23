@@ -2345,6 +2345,7 @@
     "profile_instructions": "Инструкции ревьювера",
     "profile_instructions_hint": "Добавляются в системный промпт выбранного запуска reviewer или supervisor. Не расширяют список инструментов и права.",
     "profile_review_skillsets": "Закреплённые наборы навыков ревью",
+    "profile_skillset_history_failed": "Не удалось загрузить предыдущие версии наборов навыков.",
     "profile_pinned_skillset": "закреплённая версия",
     "profile_capabilities": "Возможности (через запятую)",
     "profile_tools": "Разрешённые инструменты (через запятую; * — все, что может получить запуск)",

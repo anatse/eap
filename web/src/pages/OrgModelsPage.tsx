@@ -15,6 +15,7 @@ import {
   getOrg,
   getOrgDescendants,
   listCatalog,
+  listCatalogHistory,
   listCatalogSecrets,
   listProviderModels,
   listRepos,
@@ -751,6 +752,25 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   const [profileReviewSkillsets, setProfileReviewSkillsets] = useState<ReviewSkillsetPin[]>(() => Array.isArray(body.review_skillsets)
     ? body.review_skillsets.filter((pin): pin is ReviewSkillsetPin => typeof pin?.skillset === "string" && Number.isInteger(pin?.version) && pin.version > 0)
     : []);
+  const [reviewSkillsetVersions, setReviewSkillsetVersions] = useState<CatalogEntity[]>([]);
+  const [reviewSkillsetVersionsError, setReviewSkillsetVersionsError] = useState(false);
+  useEffect(() => {
+    if (kind !== "profile") return;
+    let cancelled = false;
+    Promise.all(skillSets.map((set) => listCatalogHistory(set.id))).then(
+      (histories) => {
+        if (!cancelled) {
+          setReviewSkillsetVersions(histories.flat().filter((version) => version.body.deleted !== true));
+          setReviewSkillsetVersionsError(false);
+        }
+      },
+      () => {
+        if (!cancelled) setReviewSkillsetVersionsError(true);
+      },
+    );
+    return () => { cancelled = true; };
+  }, [kind, skillSets]);
+  const reviewSkillsetOptions = reviewSkillsetVersions.length ? reviewSkillsetVersions : skillSets;
   const [profileReady, setProfileReady] = useState(flag(body, "ready"));
   const [profileCapabilities, setProfileCapabilities] = useState(list(body, "capabilities").join(","));
   const [profileTools, setProfileTools] = useState(list(body, "allowed_tools").join(","));
@@ -1044,13 +1064,14 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
               <fieldset className="rounded-md border p-3">
                 <legend className="px-1 text-sm font-medium">{t("org_models.profile_review_skillsets")}</legend>
                 <div className="flex flex-col gap-2">
-                  {profileReviewSkillsets.filter((pin) => !skillSets.some((set) => set.slug === pin.skillset && set.version === pin.version)).map((pin) => (
+                  {reviewSkillsetVersionsError && <p role="alert" className="text-sm">{t("org_models.profile_skillset_history_failed")}</p>}
+                  {profileReviewSkillsets.filter((pin) => !reviewSkillsetOptions.some((set) => set.slug === pin.skillset && set.version === pin.version)).map((pin) => (
                     <label key={`${pin.skillset}@${pin.version}`} className="flex items-center gap-2 text-sm">
                       <input type="checkbox" checked onChange={() => setProfileReviewSkillsets((current) => current.filter((item) => item.skillset !== pin.skillset || item.version !== pin.version))} />
                       {pin.skillset}@{pin.version} ({t("org_models.profile_pinned_skillset")})
                     </label>
                   ))}
-                  {skillSets.map((set) => {
+                  {reviewSkillsetOptions.map((set) => {
                     const checked = profileReviewSkillsets.some((pin) => pin.skillset === set.slug && pin.version === set.version);
                     return <label key={`${set.slug}@${set.version}`} className="flex items-center gap-2 text-sm">
                       <input type="checkbox" checked={checked} onChange={() => setProfileReviewSkillsets((current) => checked
