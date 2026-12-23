@@ -684,6 +684,21 @@ pub fn refuse_reserved_shapes_on_plain_append(kind: &str, payload: &Value) -> Re
             "only the platform can pin an inherited conversation source".to_string(),
         ));
     }
+    // intent-to-delivery-short-path (REQ-ITD-001): these provenance events are
+    // the durable record of the platform's own transitions -- the research
+    // source of an intent session and the owner-published version pair. A
+    // plain event with either shape would forge exactly what approval and
+    // proposal context trust, so only the platform writes them.
+    if kind == "provenance"
+        && matches!(
+            payload.get("action").and_then(Value::as_str),
+            Some("session_linked") | Some("version_published")
+        )
+    {
+        return Err(Error::InvalidInput(
+            "only the platform records session links and owner-published versions".to_string(),
+        ));
+    }
     if payload.get("agent_run_id").is_some() {
         return Err(Error::InvalidInput(
             "agent_run_id marks an event written by an Agent Run and is set only by the platform when a run publishes; it cannot be part of a plain event".to_string(),
