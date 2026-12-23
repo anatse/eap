@@ -19,6 +19,7 @@ import {
   getCurrentUser,
   appendConversationMessage,
   createConversationSession,
+  listConversationEvents,
   publishConversationVersion,
   deleteConversationSession,
   listQuestions,
@@ -461,8 +462,9 @@ export function ConversationView({ repoId, sessionId, variant }: { repoId: strin
           repoId={repoId}
           session={session}
           events={events}
-          onPublished={(event) => {
-            setEvents((prev) => mergeEvent(prev ?? [], event));
+          onPublished={() => {
+            // The real server events come back -- no synthetic stand-in.
+            listConversationEvents(repoId, sessionId).then(setEvents).catch(() => undefined);
             getConversationSession(repoId, sessionId).then(setSession).catch(() => undefined);
           }}
         />
@@ -612,29 +614,36 @@ export function ConversationView({ repoId, sessionId, variant }: { repoId: strin
 /// the draft byte-for-byte. Nothing here approves: the person approves the
 /// exact published pair through the usual conversation action, and only
 /// then does the existing proposal-request gate open.
-function IntentFormationSection({ repoId, session, events, onPublished }: { repoId: string; session: ConversationSessionInfo; events: ConversationEventInfo[] | null; onPublished: (event: ConversationEventInfo) => void }) {
+function IntentFormationSection({ repoId, session, events, onPublished }: { repoId: string; session: ConversationSessionInfo; events: ConversationEventInfo[] | null; onPublished: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [intentText, setIntentText] = useState("");
-  const [capability, setCapability] = useState("demo");
-  const [specContent, setSpecContent] = useState("");
   const [restored, setRestored] = useState(false);
   const [pending, setPending] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
   const isIntent = session.mode === "intent";
   const hasPair = !!session.intent_sha && !!session.spec_sha;
 
-  // A reload must give the owner their exact published content back.
+  // A reload must give the owner their exact published content back: the
+  // published texts live in the durable version_published provenance, so the
+  // draft is restored from it even when the pair (and an approval) exist.
+  const published = events ? [...events].reverse().find((e) => e.kind === "provenance" && (e.payload as { action?: string }).action === "version_published") : undefined;
+  const publishedIntent = (published?.payload as { intent_text?: string } | undefined)?.intent_text ?? "";
+  const approvedNow = hasPair && session.version_approval?.approved_kind === "human";
+
   useEffect(() => {
     if (restored || !isIntent || !events) return;
-    const published = [...(events ?? [])].reverse().find((e) => e.kind === "provenance" && (e.payload as { action?: string }).action === "version_published");
-    if (!published) return;
-    const p = published.payload as { intent_text?: string; specs?: { capability: string; content: string }[] };
-    setIntentText(p.intent_text ?? "");
-    setCapability(p.specs?.[0]?.capability ?? "demo");
-    setSpecContent(p.specs?.map((s) => s.content).join("\n\n") ?? "");
+    if (publishedIntent) setIntentText(publishedIntent);
+    else {
+      // A linked session carries the discussion over as a message; the draft
+      // starts from it instead of from an empty box.
+      const linked = [...events].reverse().find((e) => e.kind === "message" && (e.payload as { linked_context?: boolean }).linked_context);
+      const carried = (linked?.payload as { text?: string } | undefined)?.text;
+      if (carried) setIntentText(carried);
+    }
     setRestored(true);
-  }, [events, isIntent, restored]);
+  }, [events, isIntent, restored, publishedIntent]);
 
   async function startLinkedIntent() {
     setPending(true);
@@ -648,16 +657,19 @@ function IntentFormationSection({ repoId, session, events, onPublished }: { repo
     }
   }
 
+  // The intent is all the owner writes: the server computes the real content
+  // hashes and the propose agent prepares the technical specification from
+  // the approved intent plus the carried research context.
   async function publish() {
-    if (!intentText.trim() || !capability.trim() || !specContent.trim()) return;
+    if (!intentText.trim()) return;
     setPending(true);
     setLocalError(null);
     try {
-      const result = await publishConversationVersion(repoId, session.id, crypto.randomUUID(), intentText, [{ capability: capability.trim(), content: specContent }]);
-      onPublished(createPublishedEvent(session.id, result, crypto.randomUUID()));
-      setPending(false);
+      await publishConversationVersion(repoId, session.id, crypto.randomUUID(), intentText, []);
+      onPublished();
     } catch (e) {
       setLocalError(String(e));
+    } finally {
       setPending(false);
     }
   }
@@ -673,39 +685,36 @@ function IntentFormationSection({ repoId, session, events, onPublished }: { repo
       </div>
     );
   }
-  if (hasPair) return null;
+  if (hasPair && !editing) {
+    // Published content stays visible after a reload, approved or not.
+    return (
+      <div className="mb-3 flex flex-col gap-1 rounded-lg border p-3" data-testid="form-intent-published">
+        <p className="text-xs text-muted-foreground">
+          {approvedNow ? t("repo_conversation_page.form_intent.approved") : t("repo_conversation_page.form_intent.awaiting")}
+        </p>
+        <p className="whitespace-pre-wrap text-sm" data-testid="form-intent-published-text">{publishedIntent || intentText}</p>
+        <div>
+          <Button variant="outline" size="sm" className="h-7 gap-1.5 text-xs" onClick={() => setEditing(true)} data-testid="form-intent-revise">
+            {t("repo_conversation_page.form_intent.revise")}
+          </Button>
+          <span className="ml-2 text-xs text-muted-foreground">{t("repo_conversation_page.form_intent.revise_hint")}</span>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="mb-3 flex flex-col gap-2 rounded-lg border p-3" data-testid="form-intent-draft">
-      <p className="text-xs text-muted-foreground">{restored ? t("repo_conversation_page.form_intent.restored") : t("repo_conversation_page.form_intent.hint")}</p>
+      <p className="text-xs text-muted-foreground">{publishedIntent ? t("repo_conversation_page.form_intent.restored") : t("repo_conversation_page.form_intent.hint")}</p>
+      {hasPair && <p className="text-xs text-amber-700 dark:text-amber-500">{t("repo_conversation_page.form_intent.invalidates")}</p>}
       <Textarea value={intentText} onChange={(e) => setIntentText(e.target.value)} placeholder={t("repo_conversation_page.form_intent.intent_placeholder")} rows={3} aria-label={t("repo_conversation_page.form_intent.intent_label")} data-testid="form-intent-text" />
-      <div className="flex items-center gap-2">
-        <Input value={capability} onChange={(e) => setCapability(e.target.value)} className="h-8 max-w-40 font-mono text-xs" aria-label={t("repo_conversation_page.form_intent.capability_label")} />
-        <span className="text-xs text-muted-foreground">{t("repo_conversation_page.form_intent.capability_hint")}</span>
-      </div>
-      <Textarea value={specContent} onChange={(e) => setSpecContent(e.target.value)} placeholder={t("repo_conversation_page.form_intent.spec_placeholder")} rows={5} aria-label={t("repo_conversation_page.form_intent.spec_label")} data-testid="form-intent-spec" />
       {localError && <p className="text-xs text-destructive">{localError}</p>}
       <div>
-        <Button size="sm" className="h-8 gap-1.5" disabled={pending || !intentText.trim() || !specContent.trim()} onClick={() => void publish()} data-testid="form-intent-publish">
+        <Button size="sm" className="h-8 gap-1.5" disabled={pending || !intentText.trim()} onClick={() => void publish()} data-testid="form-intent-publish">
           {t("repo_conversation_page.form_intent.publish")}
         </Button>
       </div>
     </div>
   );
-}
-
-/// A local stand-in for the provenance event the server just wrote: the next
-/// reload and the stream carry the real one with its sequence.
-function createPublishedEvent(sessionId: string, result: { intent_sha: string; spec_sha: string }, clientEventId: string): ConversationEventInfo {
-  return {
-    id: clientEventId,
-    session_id: sessionId,
-    sequence: Number.MAX_SAFE_INTEGER,
-    client_event_id: clientEventId,
-    kind: "provenance",
-    actor_subject: "",
-    payload: { action: "version_published", authored: "owner", intent_sha: result.intent_sha, spec_sha: result.spec_sha },
-    created_at: new Date().toISOString(),
-  };
 }
 
 function ActionBar({ repoId, session, enabled, approvedAt, onSubmitted }: { repoId: string; session: ConversationSessionInfo; enabled: boolean; approvedAt: string | null; onSubmitted: (event: ConversationEventInfo) => void }) {
