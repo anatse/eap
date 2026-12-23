@@ -211,7 +211,8 @@ tasks:
   - id: ai-review-pipeline
     type: test
     contexts: [ci/managed-mr-ai-review-pipeline]
-    command: ["sh", "-lc", "unset OPENSSL_DIR OPENSSL_STATIC BZIP2_LIB_DIR BZIP2_INCLUDE_DIR BZIP2_STATIC; CC=gcc CXX=g++ CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= ORT_LIB_PATH=/opt/onnxruntime ORT_SKIP_DOWNLOAD=1 cargo test --locked -p server ai_review_pipeline:: -- --nocapture"]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_e2e_tests::", "--", "--nocapture", "--test-threads=1"]
   - id: reviewer-role
     type: test
     contexts: [ci/managed-mr-ai-reviewer-role]
