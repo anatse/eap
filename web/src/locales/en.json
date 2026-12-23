@@ -557,7 +557,8 @@
       "invalidates": "Publishing will change the version and invalidate the current approval.",
       "intent_label": "Intent",
       "intent_placeholder": "What to do and why — in your own words",
-      "publish": "Publish version"
+      "publish": "Publish version",
+      "loading": "Loading the published version content…"
     }
   },
   "repo_branch_protection_page": {
