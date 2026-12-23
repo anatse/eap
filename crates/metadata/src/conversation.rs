@@ -1438,21 +1438,14 @@ impl ConversationRepository for PostgresConversationRepository {
         provenance: NewConversationEvent,
     ) -> Result<(ConversationEvent, bool)> {
         let mut tx = self.pool.begin().await.map_err(|e| Error::Other(format!("failed to start owner-version transaction: {e}")))?;
-        let updated = sqlx::query("UPDATE conversation_session SET intent_sha = $2, spec_sha = $3, updated_at = now() WHERE id = $1")
-            .bind(session_id)
-            .bind(intent_sha)
-            .bind(spec_sha)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::Other(format!("failed to record the owner-published conversation version: {e}")))?;
-        if updated.rows_affected() == 0 {
-            return Err(Error::NotFound(format!(
-                "conversation session {session_id} not found"
-            )));
-        }
+        // The event INSERT is decided BEFORE the pair moves: the row lock on
+        // the session serializes concurrent publications with the same
+        // client_event_id, and a conflicting duplicate -- however late --
+        // rolls this transaction back without the pair ever changing.
         let row: Option<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO conversation_event (session_id, sequence, client_event_id, kind, actor_subject, payload) \
-             SELECT id, next_sequence, $2, $3, $4, $5 FROM conversation_session WHERE id = $1 \
+            "WITH locked AS (SELECT id, next_sequence FROM conversation_session WHERE id = $1 FOR UPDATE) \
+             INSERT INTO conversation_event (session_id, sequence, client_event_id, kind, actor_subject, payload) \
+             SELECT id, next_sequence, $2, $3, $4, $5 FROM locked \
              ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {EVENT_COLUMNS}"
         )))
         .bind(session_id)
@@ -1465,8 +1458,6 @@ impl ConversationRepository for PostgresConversationRepository {
         .map_err(|e| Error::Other(format!("failed to append owner-version provenance: {e}")))?;
         let (row, inserted) = match row {
             Some(row) => (row, true),
-            // Same client_event_id again: the publication already happened.
-            // The pair must stay exactly what the first call published.
             None => {
                 let row: EventRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "SELECT {EVENT_COLUMNS} FROM conversation_event WHERE session_id = $1 AND client_event_id = $2"
@@ -1477,15 +1468,29 @@ impl ConversationRepository for PostgresConversationRepository {
                 .await
                 .map_err(|e| Error::Other(format!("failed to read duplicate owner-version provenance: {e}")))?
                 .ok_or_else(|| Error::NotFound(format!("conversation session {session_id} not found")))?;
+                // Same client_event_id, different content: refuse with the
+                // stored pair untouched. The pair has not been written in
+                // this transaction at all.
+                if row.payload.get("intent_sha").and_then(Value::as_str) != Some(intent_sha)
+                    || row.payload.get("spec_sha").and_then(Value::as_str) != Some(spec_sha)
+                {
+                    tx.rollback().await.map_err(|e| Error::Other(format!("failed to roll back a conflicting owner-version publication: {e}")))?;
+                    return Err(Error::Conflict(format!(
+                        "client_event_id {} already recorded a different content",
+                        provenance.client_event_id
+                    )));
+                }
                 (row, false)
             }
         };
         if inserted {
-            sqlx::query("UPDATE conversation_session SET next_sequence = next_sequence + 1 WHERE id = $1")
+            sqlx::query("UPDATE conversation_session SET intent_sha = $2, spec_sha = $3, next_sequence = next_sequence + 1, updated_at = now() WHERE id = $1")
                 .bind(session_id)
+                .bind(intent_sha)
+                .bind(spec_sha)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| Error::Other(format!("failed to advance conversation sequence: {e}")))?;
+                .map_err(|e| Error::Other(format!("failed to record the owner-published conversation version: {e}")))?;
             sqlx::query("UPDATE proposal_adoption_work SET state = CASE WHEN state = 'import_blocked' THEN 'import_pending' ELSE 'pending' END, due_at = now(), lease_until = NULL, attempts = 0, last_error = NULL, updated_at = now() WHERE session_id = $1 AND state IN ('blocked', 'import_blocked')")
                 .bind(session_id)
                 .execute(&mut *tx)
