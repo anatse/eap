@@ -776,7 +776,7 @@ pub trait ConversationRepository: Send + Sync {
         session_id: Uuid,
         intent_sha: &str,
         spec_sha: &str,
-    ) -> Result<()>;
+        ) -> Result<()>;
     /// ITD-R01/D2 (intent-to-delivery-short-path): the owner's first version
     /// publication is one transaction -- the session pair moves and the
     /// provenance event lands together, or neither happens. `inserted` is
