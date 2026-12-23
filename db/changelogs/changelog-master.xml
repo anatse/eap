@@ -316,4 +316,5 @@
     <include file="0281-pslc-demo-work-items.sql" relativeToChangelogFile="true"/>
     <include file="0282-pslc-attempt-run.sql" relativeToChangelogFile="true"/>
     <include file="0283-pslc-attempt-value.sql" relativeToChangelogFile="true"/>
+    <include file="0284-conversation-proposal-request-pair.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

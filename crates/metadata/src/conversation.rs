@@ -253,6 +253,11 @@ pub struct ProposalRequest {
     pub request_mode: String,
     pub target_merge_request_id: Option<Uuid>,
     pub expected_base_sha: Option<String>,
+    /// ITD-R01 (review round 3, P0): the exact approved pair this request was
+    /// made on, recorded at request time. The worker's context is bound to
+    /// THIS pair -- a version published after the request must not rebind it.
+    pub intent_sha: Option<String>,
+    pub spec_sha: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -273,9 +278,11 @@ type ProposalRequestRow = (
     String,
     Option<Uuid>,
     Option<String>,
+    Option<String>,
+    Option<String>,
     DateTime<Utc>,
 );
-const PROPOSAL_REQUEST_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha, created_at";
+const PROPOSAL_REQUEST_COLUMNS: &str = "id, session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha, intent_sha, spec_sha, created_at";
 
 fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
     ProposalRequest {
@@ -288,7 +295,9 @@ fn proposal_request(row: ProposalRequestRow) -> ProposalRequest {
         request_mode: row.6,
         target_merge_request_id: row.7,
         expected_base_sha: row.8,
-        created_at: row.9,
+        intent_sha: row.9,
+        spec_sha: row.10,
+        created_at: row.11,
     }
 }
 
@@ -494,7 +503,8 @@ pub async fn request_proposal(
         ));
     }
     let inserted: Option<ProposalRequestRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+        "INSERT INTO conversation_proposal_request (session_id, agent_task_id, client_event_id, requested_by, instruction, request_mode, target_merge_request_id, expected_base_sha, intent_sha, spec_sha) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, session.intent_sha, session.spec_sha FROM conversation_session session WHERE session.id = $1 \
          ON CONFLICT (session_id, client_event_id) DO NOTHING RETURNING {PROPOSAL_REQUEST_COLUMNS}"
     )))
     .bind(session_id)
