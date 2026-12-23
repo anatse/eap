@@ -40,6 +40,7 @@ const NAV_GROUPS: { labelKey: string; items: { to: string; labelKey: string; ico
       { to: "/", labelKey: "app_header.repositories", icon: FolderGit2, end: true },
       { to: "/orgs", labelKey: "app_header.organizations", icon: Building2 },
       { to: "/stats", labelKey: "app_header.statistics", icon: BarChart3 },
+      { to: "/pslc/work-items", labelKey: "app_header.pslc_work_items", icon: Shield },
       { to: "/cluster", labelKey: "app_header.cluster", icon: Server },
     ],
   },

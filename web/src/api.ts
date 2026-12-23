@@ -5073,3 +5073,43 @@ export async function listMrValidationExecutions(repoId: string, mrId: string): 
   const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/validation-executions`), "GET merge request validation executions");
   return (await res.json()) as ValidationExecutionInfo[];
 }
+
+export interface PslcWorkItemAttempt {
+  id: string;
+  step: string;
+  status: string;
+  request_id: string;
+  execution_project_id: string;
+}
+
+export interface PslcWorkItem {
+  id: string;
+  organization_id: string;
+  source_id: string;
+  source_name: string;
+  external_event_id: string;
+  schema_version: string;
+  event_class: string;
+  occurred_at: string;
+  environment: string;
+  object_id: string;
+  stand_id: string;
+  show_id: string;
+  build_id: string;
+  mode: "live" | "replay";
+  provenance: unknown;
+  source_refs: unknown;
+  origin_ref: string;
+  status: string;
+  exclusion_reason?: string | null;
+  regulation_key?: string | null;
+  regulation_version?: number | null;
+  workflow_instance_id?: string | null;
+  initial_attempt_id?: string | null;
+  attempts: PslcWorkItemAttempt[];
+}
+
+export async function listPslcWorkItems(): Promise<PslcWorkItem[]> {
+  const res = await expectOk(await apiFetch("/pslc/work-items"), "GET PSLC work items");
+  return (await res.json()) as PslcWorkItem[];
+}

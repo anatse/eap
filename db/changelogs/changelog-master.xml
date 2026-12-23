@@ -313,4 +313,5 @@
     <include file="0278-identity-repo-scope.sql" relativeToChangelogFile="true"/>
     <include file="0279-verification-reservation-candidate-scope.sql" relativeToChangelogFile="true"/>
     <include file="0280-pslc-workflow.sql" relativeToChangelogFile="true"/>
+    <include file="0281-pslc-demo-work-items.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

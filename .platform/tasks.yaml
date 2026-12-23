@@ -22,6 +22,11 @@ tasks:
     type: test
     contexts: [ci/psdm/1_2]
     command: ["python3", "-I", "-m", "unittest", "discover", "-s", "demo/lkk-demo", "-p", "target_api_test.py"]
+  - id: psdm-2-1
+    type: test
+    contexts: [ci/psdm/2_1]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "psdm_2_1"]
   - id: merge-target-continuity
     type: test
     services: [postgres-vector]
