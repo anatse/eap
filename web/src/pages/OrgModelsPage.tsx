@@ -730,6 +730,8 @@ function Field({ label, children, hint }: { label: string; children: React.React
   );
 }
 
+type ReviewSkillsetPin = { skillset: string; version: number };
+
 function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: string; state: NonNullable<DialogState>; entities: CatalogEntity[]; onClose: () => void; onSaved: () => void }) {
   const { t } = useTranslation();
   const { kind, entity } = state;
@@ -745,6 +747,10 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
   // provider
   const [displayName, setDisplayName] = useState(text(body, "display_name") || (kind === "profile" ? entity?.slug ?? "" : ""));
   const [profilePurpose, setProfilePurpose] = useState(text(body, "purpose"));
+  const [profileInstructions, setProfileInstructions] = useState(text(body, "instructions"));
+  const [profileReviewSkillsets, setProfileReviewSkillsets] = useState<ReviewSkillsetPin[]>(() => Array.isArray(body.review_skillsets)
+    ? body.review_skillsets.filter((pin): pin is ReviewSkillsetPin => typeof pin?.skillset === "string" && Number.isInteger(pin?.version) && pin.version > 0)
+    : []);
   const [profileReady, setProfileReady] = useState(flag(body, "ready"));
   const [profileCapabilities, setProfileCapabilities] = useState(list(body, "capabilities").join(","));
   const [profileTools, setProfileTools] = useState(list(body, "allowed_tools").join(","));
@@ -942,7 +948,7 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
       } else if (kind === "skillset") {
         next = buildSkillset(displayName, skillNotes, skillTools);
       } else if (kind === "profile") {
-        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), ...(typeof body.review_preset === "string" ? { review_preset: body.review_preset } : {}), ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image: profileImage, ...(profileAgentIdentity.trim() ? { agent_identity_id: profileAgentIdentity.trim() } : {}), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), ...(maxProviderAttempts.trim() === "" ? {} : { max_provider_attempts: Number(maxProviderAttempts) }), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
+        next = { display_name: displayName.trim(), purpose: profilePurpose.trim(), instructions: profileInstructions, review_skillsets: profileReviewSkillsets, ready: profileReady, capabilities: csv(profileCapabilities), allowed_tools: csv(profileTools), isolation: profileIsolation, image: profileImage, ...(profileAgentIdentity.trim() ? { agent_identity_id: profileAgentIdentity.trim() } : {}), service_account: profileServiceAccount.trim(), cpu_limit: profileCpu.trim(), memory_limit: profileMemory.trim(), deadline_seconds: Number(profileDeadline), max_attempts: Number(maxAttempts), ...(maxProviderAttempts.trim() === "" ? {} : { max_provider_attempts: Number(maxProviderAttempts) }), escalation_depth: Number(escalationDepth), advisor_consultations_per_attempt: Number(advisorConsultations), ...(advisorDeployment ? { advisor_deployment: advisorDeployment } : {}), provider_retry_delay_seconds: Number(providerRetryDelay) };
       } else {
         const profile = profiles.find((p) => p.slug === profileId);
         next = { profile_id: profileId, profile_version: profile?.version ?? num(body, "profile_version", 1), role, deployment: deploymentSlug, priority: Number(priority), max_concurrency: Number(concurrency), allowed_networks: csv(networks), enabled };
@@ -1032,6 +1038,29 @@ function EntityDialog({ orgId, state, entities, onClose, onSaved }: { orgId: str
             <>
               <Field label={t("org_models.display_name")}><Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} /></Field>
               <Field label={t("org_models.profile_purpose")}><Textarea rows={3} value={profilePurpose} onChange={(e) => setProfilePurpose(e.target.value)} /></Field>
+              <Field label={t("org_models.profile_instructions")} hint={t("org_models.profile_instructions_hint")}>
+                <Textarea rows={8} maxLength={32000} value={profileInstructions} onChange={(e) => setProfileInstructions(e.target.value)} />
+              </Field>
+              <fieldset className="rounded-md border p-3">
+                <legend className="px-1 text-sm font-medium">{t("org_models.profile_review_skillsets")}</legend>
+                <div className="flex flex-col gap-2">
+                  {profileReviewSkillsets.filter((pin) => !skillSets.some((set) => set.slug === pin.skillset && set.version === pin.version)).map((pin) => (
+                    <label key={`${pin.skillset}@${pin.version}`} className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" checked onChange={() => setProfileReviewSkillsets((current) => current.filter((item) => item.skillset !== pin.skillset || item.version !== pin.version))} />
+                      {pin.skillset}@{pin.version} ({t("org_models.profile_pinned_skillset")})
+                    </label>
+                  ))}
+                  {skillSets.map((set) => {
+                    const checked = profileReviewSkillsets.some((pin) => pin.skillset === set.slug && pin.version === set.version);
+                    return <label key={`${set.slug}@${set.version}`} className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" checked={checked} onChange={() => setProfileReviewSkillsets((current) => checked
+                        ? current.filter((pin) => pin.skillset !== set.slug || pin.version !== set.version)
+                        : [...current, { skillset: set.slug, version: set.version }])} />
+                      {set.slug}@{set.version}
+                    </label>;
+                  })}
+                </div>
+              </fieldset>
               <Field label={t("org_models.profile_capabilities")}><Input value={profileCapabilities} onChange={(e) => setProfileCapabilities(e.target.value)} /></Field>
               <Field label={t("org_models.profile_tools")}><Input value={profileTools} onChange={(e) => setProfileTools(e.target.value)} /></Field>
               <Field label={t("org_models.profile_agent_identity")} hint={t("org_models.profile_agent_identity_hint")}>

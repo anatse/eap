@@ -586,7 +586,7 @@ async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
     let process_tasks = PostgresAiReviewProcessTaskRepository::new(f.pool.clone());
     let stage = process_tasks.list_stage(run_id, 0).await.unwrap();
     assert_eq!(stage.len(), 2);
-    for binding in stage {
+    for binding in &stage {
         sqlx::query("UPDATE agent_task SET skill_tags = ARRAY['reviewer', $2] WHERE id = $1")
             .bind(binding.agent_task_id)
             .bind(format!("product-process-profile:{}@1", binding.profile_id))
@@ -594,12 +594,58 @@ async fn a_legacy_managed_process_drains_in_order_through_its_supervisors() {
             .await
             .unwrap();
     }
+    sqlx::query("INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) VALUES ($1, 'skillset', 'security-review', 1, 'test')")
+        .bind(f.org_id.as_uuid())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let skillset_id: Uuid = sqlx::query_scalar("SELECT id FROM catalog_entity WHERE org_id = $1 AND kind = 'skillset' AND slug = 'security-review'")
+        .bind(f.org_id.as_uuid())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, '{\"notes\":\"inspect authorization boundaries\",\"tools\":[\"mcp__get_diff\"]}'::jsonb, 'test')")
+        .bind(skillset_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let pinned_profile = profile_ids[0];
+    sqlx::query("UPDATE catalog_entity_version SET body = $2 WHERE entity_id = $1 AND version = 1")
+        .bind(pinned_profile)
+        .bind(serde_json::json!({
+            "ready": true,
+            "instructions": "Check authorization boundaries.",
+            "review_skillsets": [{"skillset": "security-review", "version": 1}]
+        }))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let pinned_task = stage.iter().find(|binding| binding.profile_id == pinned_profile).unwrap();
     sqlx::raw_sql(include_str!(
         "../../../../db/changelogs/0265-ai-review-controller-profile-pin.sql"
     ))
     .execute(&f.pool)
     .await
     .unwrap();
+    let rest_auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!(
+            "git:{}",
+            caller.strip_prefix("Bearer ").unwrap()
+        ))
+    );
+    let (status, task_details) = get_json_as(
+        &app,
+        Some(&rest_auth),
+        &format!("/repos/{}/tasks/{}", f.repo.as_uuid(), pinned_task.agent_task_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "profile-pinned task details: {task_details}");
+    assert_eq!(task_details["review_instructions"], "Check authorization boundaries.");
+    assert_eq!(task_details["resolved_skillsets"][0]["skillset"], "security-review");
+    assert_eq!(task_details["resolved_skillsets"][0]["version"], 1);
+    assert_eq!(task_details["resolved_skillsets"][0]["content"]["notes"], "inspect authorization boundaries");
+    assert!(!task_details["description"].as_str().unwrap().contains("Check authorization boundaries."));
     publish_process_stage(
         &f,
         &app,

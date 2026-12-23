@@ -242,6 +242,9 @@ impl JenkinsAgentExecutionAdapter {
         if let Some(skills) = &worker_config.skills {
             params.insert("AGENT_WORKER_SKILLS".into(), skills.clone());
         }
+        if !worker_config.review_instructions.is_empty() {
+            params.insert("AGENT_WORKER_REVIEW_INSTRUCTIONS".into(), worker_config.review_instructions.clone());
+        }
         if let Some(max_chars) = worker_config.history_max_chars {
             params.insert("AGENT_WORKER_HISTORY_MAX_CHARS".into(), max_chars.to_string());
         }
@@ -311,6 +314,7 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
             task_prompt,
             review_fix_expected,
             resolved_skillsets,
+            review_instructions,
             worker_platform_base_url,
             role,
             max_model_rounds,
@@ -343,6 +347,9 @@ impl AgentExecutionAdapter for JenkinsAgentExecutionAdapter {
         worker_config.stage_skillsets = resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
+        worker_config.review_instructions = if matches!(role, agent_controller_core::ProfileRole::Reviewer | agent_controller_core::ProfileRole::Supervisor) {
+            review_instructions.unwrap_or_default().to_owned()
+        } else { String::new() };
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.max_model_rounds = max_model_rounds;
         worker_config.max_tool_calls = max_tool_calls;

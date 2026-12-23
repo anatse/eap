@@ -503,6 +503,12 @@ struct ProfileBody {
     display_name: String,
     #[serde(default)]
     purpose: String,
+    /// Instructions for managed reviewer/supervisor runs; kept apart from task text.
+    #[serde(default)]
+    instructions: Option<String>,
+    /// Skillset catalog versions pinned by this profile version.
+    #[serde(default)]
+    review_skillsets: Vec<ReviewSkillsetReference>,
     #[serde(default)]
     review_preset: Option<String>,
     ready: bool,
@@ -559,6 +565,13 @@ struct ProfileBody {
     /// provider's failure spends a try. Absent: 48 hours.
     #[serde(default = "default_profile_max_model_limit_wait_seconds")]
     max_model_limit_wait_seconds: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSkillsetReference {
+    skillset: String,
+    version: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1119,6 +1132,15 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
             if body.max_attempts == 0 {
                 return Err(invalid("max_attempts must be greater than 0"));
             }
+            if body.instructions.as_deref().is_some_and(|text| text.chars().count() > 32_000) {
+                return Err(invalid("profile.instructions must not exceed 32000 characters"));
+            }
+            let mut review_skillsets = std::collections::HashSet::new();
+            for pin in &body.review_skillsets {
+                if !valid_slug(&pin.skillset) || pin.version == 0 || !review_skillsets.insert((&pin.skillset, pin.version)) {
+                    return Err(invalid("profile.review_skillsets must contain unique skillset slugs and positive versions"));
+                }
+            }
             // managed-agent-operability 6.11 (REQ-MAR-014): a profile without an explicit budget is refused
             // naming the field, not silently saved onto the worker's default -- the live incident's Run
             // 3949c86e spent 1.4M input tokens on a budget nobody chose (profile v70 had no such field).
@@ -1203,6 +1225,7 @@ fn validate_body(kind: CatalogKind, body: &Value) -> Result<Vec<(CatalogKind, St
                     .into_iter()
                     .map(|binding| (CatalogKind::McpConnection, binding.connection)),
             );
+            references.extend(body.review_skillsets.into_iter().map(|pin| (CatalogKind::Skillset, pin.skillset)));
             Ok(references)
         }
         CatalogKind::Image => {
@@ -1663,6 +1686,35 @@ pub async fn rehash_standing_checks(pool: &PgPool) -> Result<u64> {
 }
 
 impl PostgresModelCatalogRepository {
+    async fn require_review_skillset_versions(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: Uuid,
+        kind: CatalogKind,
+        body: &Value,
+    ) -> Result<()> {
+        if kind != CatalogKind::Profile {
+            return Ok(());
+        }
+        let profile: ProfileBody = serde_json::from_value(body.clone())
+            .map_err(|error| invalid(format!("invalid profile: {error}")))?;
+        for pin in profile.review_skillsets {
+            let found: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM catalog_entity entity JOIN catalog_entity_version version ON version.entity_id = entity.id WHERE entity.org_id = $1 AND entity.kind = 'skillset' AND entity.slug = $2 AND version.version = $3 AND NOT COALESCE((version.body->>'deleted')::boolean, false))",
+            )
+            .bind(org_id)
+            .bind(&pin.skillset)
+            .bind(i32::try_from(pin.version).map_err(|_| invalid("profile.review_skillsets version is too large"))?)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_error)?;
+            if !found {
+                return Err(invalid(format!("skillset {}@{} does not exist in this organization", pin.skillset, pin.version)));
+            }
+        }
+        Ok(())
+    }
+
     async fn require_references(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1891,6 +1943,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         let references = validate_body(kind, body)?;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         self.require_references(&mut tx, org_id, references).await?;
+        self.require_review_skillset_versions(&mut tx, org_id, kind, body).await?;
         self.require_stack_tags(&mut tx, org_id, kind, body).await?;
         self.require_image_registry(&mut tx, org_id, kind, body, None)
             .await?;
@@ -1949,6 +2002,7 @@ impl ModelCatalogRepository for PostgresModelCatalogRepository {
         }
         let references = validate_body(kind, body)?;
         self.require_references(&mut tx, org_id, references).await?;
+        self.require_review_skillset_versions(&mut tx, org_id, kind, body).await?;
         self.require_stack_tags(&mut tx, org_id, kind, body).await?;
         let (previous,): (Value,) = sqlx::query_as(
             "SELECT body FROM catalog_entity_version WHERE entity_id = $1 AND version = $2",
@@ -3895,6 +3949,20 @@ mod role_tests {
     }
 
     #[test]
+    fn review_profile_accepts_independent_instructions_and_versioned_skillsets() {
+        let mut profile = json!({"display_name":"Security reviewer","purpose":"Review security boundaries","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_attempts":3,"escalation_depth":1,"advisor_consultations_per_attempt":1,"max_model_rounds":32,"max_tool_calls":256,"instructions":"Check authorization boundaries.","review_skillsets":[{"skillset":"security-review","version":3}]});
+        assert!(validate_body(CatalogKind::Profile, &profile).is_ok());
+
+        profile["review_skillsets"] = json!([
+            {"skillset":"security-review","version":3},
+            {"skillset":"security-review","version":3}
+        ]);
+        assert!(validate_body(CatalogKind::Profile, &profile).is_err(), "duplicate pins must not duplicate model context");
+        profile["review_skillsets"] = json!([{"skillset":"security-review","version":0}]);
+        assert!(validate_body(CatalogKind::Profile, &profile).is_err(), "a skillset version must be positive");
+    }
+
+    #[test]
     fn optional_provider_attempt_limit_is_bounded_and_legacy_profiles_remain_valid() {
         let mut profile = json!({"display_name":"Worker","purpose":"Coding","ready":false,"capabilities":[],"isolation":"standard","image":"worker-image","service_account":"worker","cpu_limit":"1","memory_limit":"1Gi","deadline_seconds":60,"max_model_rounds":32,"max_tool_calls":256});
         assert!(validate_body(CatalogKind::Profile, &profile).is_ok());
@@ -4105,6 +4173,28 @@ mod image_tests {
 
     fn pinned() -> String {
         format!("harbor.corp/agents/rust@{DIGEST}")
+    }
+
+    #[tokio::test]
+    async fn review_profile_keeps_instructions_and_the_exact_skillset_version() -> Result<()> {
+        let _turn = SERIAL.lock().await;
+        let pool = test_support::ephemeral_db_pool().await;
+        reset(&pool).await;
+        let org = org(&pool).await;
+        let repo = PostgresModelCatalogRepository::new(pool);
+        repo.create(org, CatalogKind::Registry, "corp-harbor", &registry("https://harbor.corp"), "alice").await?;
+        repo.create(org, CatalogKind::Image, "review-worker", &json!({"display_name":"Reviewer", "registry":"corp-harbor", "reference":pinned(), "roles":["reviewer"]}), "alice").await?;
+        let skillset = repo.create(org, CatalogKind::Skillset, "security-review", &json!({"display_name":"Security review", "notes":"v1 boundary checks"}), "alice").await?;
+        repo.new_version(skillset.id, 1, &json!({"display_name":"Security review", "notes":"v2 boundary checks"}), "alice").await?;
+        let profile = json!({"display_name":"Security reviewer", "purpose":"Check authorization", "instructions":"Look for privilege escalation.", "review_skillsets":[{"skillset":"security-review","version":1}], "ready":false, "capabilities":[], "allowed_tools":[], "isolation":"standard", "image":"review-worker", "service_account":"worker", "cpu_limit":"1", "memory_limit":"1Gi", "deadline_seconds":60, "max_model_rounds":32, "max_tool_calls":256});
+        let created = repo.create(org, CatalogKind::Profile, "security-reviewer", &profile, "alice").await?;
+        assert_eq!(created.body["instructions"], "Look for privilege escalation.");
+        assert_eq!(created.body["review_skillsets"][0]["version"], 1);
+        let mut missing = profile;
+        missing["review_skillsets"] = json!([{"skillset":"security-review","version":3}]);
+        let error = repo.create(org, CatalogKind::Profile, "missing-skillset-version", &missing, "alice").await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)) && error.to_string().contains("security-review@3"), "{error:?}");
+        Ok(())
     }
 
     /// REQ-ARI-001: the reference must pin a digest, and "pin" is a format, not a substring.

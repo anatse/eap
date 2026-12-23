@@ -327,6 +327,8 @@ pub struct ClaimedTask {
     pub skill_tags: Vec<String>,
     #[serde(default)]
     pub resolved_skillsets: Option<serde_json::Value>,
+    #[serde(default)]
+    pub review_instructions: Option<String>,
     /// SDEL L1: task-specific hold. An older platform omits the field; that default keeps its behavior.
     #[serde(default = "execution_release_released")]
     pub execution_release: String,
@@ -375,6 +377,8 @@ struct ManagedWorkerConfig {
     skills: Option<String>,
     /// Immutable catalog content selected by the active product-process stage.
     stage_skillsets: Option<String>,
+    /// Profile instructions are a separate system-prompt input for reviewer runs.
+    review_instructions: String,
     /// Character budget for conversation history, from the deployment's
     /// `history` profile. None: the worker receives no history variable.
     history_max_chars: Option<usize>,
@@ -460,6 +464,7 @@ struct ManagedCreateRequest<'a> {
     task_prompt: Option<&'a str>,
     review_fix_expected: bool,
     resolved_skillsets: Option<&'a serde_json::Value>,
+    review_instructions: Option<&'a str>,
     worker_platform_base_url: &'a str,
     role: agent_controller_core::ProfileRole,
     max_model_rounds: u32,
@@ -679,6 +684,7 @@ impl ManagedWorkerConfig {
             worker_mode: "coding".into(),
             skills: None,
             stage_skillsets: None,
+            review_instructions: String::new(),
             history_max_chars: None, masking: None, input_budget: None, command_output: None,
             validation_image: env("APP_WORKER_VALIDATION_IMAGE").filter(|image| !image.trim().is_empty()),
             evidence_test_command: env("APP_WORKER_EVIDENCE_TEST_COMMAND").filter(|command| !command.trim().is_empty()),
@@ -1199,6 +1205,7 @@ impl KubernetesJobClient {
             task_prompt,
             review_fix_expected,
             resolved_skillsets,
+            review_instructions,
             worker_platform_base_url,
             role,
             max_model_rounds,
@@ -1225,6 +1232,9 @@ impl KubernetesJobClient {
         worker_config.stage_skillsets = resolved_skillsets
             .filter(|pins| pins.as_array().is_some_and(|items| !items.is_empty()))
             .map(serde_json::Value::to_string);
+        worker_config.review_instructions = if matches!(role, agent_controller_core::ProfileRole::Reviewer | agent_controller_core::ProfileRole::Supervisor) {
+            review_instructions.unwrap_or_default().to_owned()
+        } else { String::new() };
         apply_run_limits(&mut worker_config, spec);
         worker_config.worker_mode = worker_mode_for(role).into();
         worker_config.review_fix_expected = review_fix_expected;
@@ -2368,6 +2378,7 @@ fn job_manifest_for_run(
             {"name": "AGENT_WORKER_MAX_TOOL_CALLS", "value": worker_config.max_tool_calls.to_string()},
             {"name": "AGENT_WORKER_SKILLS", "value": worker_config.skills},
             {"name": "AGENT_WORKER_STAGE_SKILLSETS", "value": worker_config.stage_skillsets},
+            {"name": "AGENT_WORKER_REVIEW_INSTRUCTIONS", "value": worker_config.review_instructions},
             {"name": "AGENT_WORKER_HISTORY_MAX_CHARS", "value": worker_config.history_max_chars.map(|n| n.to_string())},
             {"name": "AGENT_WORKER_MASKING", "value": worker_config.masking},
             {"name": "AGENT_WORKER_INPUT_BUDGET", "value": worker_config.input_budget},
@@ -4095,7 +4106,7 @@ async fn reconcile_managed_intents(
             }
         }
 
-        let (run_id, grant_token, task_id, repository_change_id, task_prompt, resolved_skillsets, review_fix_expected) =
+        let (run_id, grant_token, task_id, repository_change_id, task_prompt, resolved_skillsets, review_instructions, review_fix_expected) =
             if let Some(run_id) = intent.run_id.clone() {
             match end_intent_whose_run_cannot_start(client, &intent, &run_id, None).await {
                 Ok(true) => {
@@ -4133,6 +4144,7 @@ async fn reconcile_managed_intents(
                 task.repository_change_id,
                 Some(task.description),
                 task.resolved_skillsets,
+                task.review_instructions,
                 task.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
             )
         } else {
@@ -4203,6 +4215,7 @@ async fn reconcile_managed_intents(
                 task.repository_change_id,
                 Some(task.description),
                 task.resolved_skillsets,
+                task.review_instructions,
                 task.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
             )
         };
@@ -4251,6 +4264,7 @@ async fn reconcile_managed_intents(
                     task_prompt: task_prompt.as_deref(),
                     review_fix_expected,
                     resolved_skillsets: resolved_skillsets.as_ref(),
+                    review_instructions: review_instructions.as_deref(),
                     worker_platform_base_url,
                     role: selection.runtime.role,
                     max_model_rounds: selection.profile.max_model_rounds,
@@ -4622,6 +4636,7 @@ async fn reconcile_managed_retries(
                 task_prompt: Some(&task.description),
                 review_fix_expected: task.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
                 resolved_skillsets: task.resolved_skillsets.as_ref(),
+                review_instructions: task.review_instructions.as_deref(),
                 worker_platform_base_url,
                 role: selection.runtime.role,
                 max_model_rounds: selection.profile.max_model_rounds,
@@ -4886,6 +4901,7 @@ async fn dispatch_managed_plan(
             repository_change_id,
             task_prompt,
             resolved_skillsets,
+            review_instructions,
         ) = if let Some(run_id) = intent.run_id.clone() {
             let task = match client.task_details(&plan.repo_id, &plan.task_id).await {
                 Ok(task) => task,
@@ -4906,6 +4922,7 @@ async fn dispatch_managed_plan(
                 task.repository_change_id,
                 Some(task.description),
                 task.resolved_skillsets,
+                task.review_instructions,
             )
         } else {
             let (run, task) = match client
@@ -4956,6 +4973,7 @@ async fn dispatch_managed_plan(
                 task.repository_change_id,
                 Some(task.description),
                 task.resolved_skillsets,
+                task.review_instructions,
             )
         };
         let target = DiagnosticTarget::intent(&intent).with_run(&run_id);
@@ -5017,6 +5035,7 @@ async fn dispatch_managed_plan(
                         task_prompt: task_prompt.as_deref(),
                         review_fix_expected: plan.skill_tags.iter().any(|tag| tag == "ai-review-fix"),
                         resolved_skillsets: resolved_skillsets.as_ref(),
+                        review_instructions: review_instructions.as_deref(),
                         worker_platform_base_url: &worker_url,
                         role,
                         max_model_rounds: selection.profile.max_model_rounds,
@@ -6297,7 +6316,7 @@ mod tests {
             model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256,
             worker_mode: "coding".into(),
             skills: None,
-            stage_skillsets: None,
+            stage_skillsets: None, review_instructions: String::new(),
             history_max_chars: None, masking: None, input_budget: None, command_output: None,
             process: None, advisor: None,
             validation_image: None,
@@ -6354,7 +6373,7 @@ mod tests {
             check_command: "cargo test".into(), allowed_commands: "cargo,git".into(), command_timeout_seconds: "300".into(), command_hard_cap_seconds: None,
             compile_check_command: String::new(),
             tls_insecure: "false".into(), model_tool_call_mode: "standard".into(), model_request_timeout_seconds: 180, max_model_rounds: 32, max_tool_calls: 256, worker_mode: "coding".into(), skills: None,
-            stage_skillsets: None,
+            stage_skillsets: None, review_instructions: String::new(),
             history_max_chars: None, masking: None, input_budget: None, command_output: None, process: None, advisor: None, validation_image: None, evidence_test_command: None, deployment_trace: None, gateway_url: None, gateway_mode: None,
         }
     }
@@ -6795,6 +6814,7 @@ mod tests {
                 "entity_id": "skillset-1", "skillset": "stage-brief", "version": 2,
                 "content_hash": "sha256", "content": {"notes": "pinned notes"}
             }]).to_string()),
+            review_instructions: "Check the named invariants.".into(),
             history_max_chars: None, masking: None, input_budget: None, command_output: None,
             process: None, advisor: None,
             validation_image: None,
@@ -6853,6 +6873,10 @@ mod tests {
         assert!(env.iter().any(|entry| {
             entry["name"] == "AGENT_WORKER_TASK_PROMPT" && entry["value"] == "Implement the task"
         }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "AGENT_WORKER_REVIEW_INSTRUCTIONS"
+                && entry["value"] == "Check the named invariants."
+        }));
         // REQ-MAR-015: the pinned compile check travels to the Job the same way the
         // check command does; the worker refuses the tool with the reason when it is empty.
         assert!(env.iter().any(|entry| {
@@ -6901,6 +6925,7 @@ mod tests {
             worker_mode: "explore".into(),
             skills: Some(r#"{"max_chars":4000,"form":"json-call","tools":["mcp__get_diff"]}"#.into()),
             stage_skillsets: None,
+            review_instructions: String::new(),
             history_max_chars: None, masking: None, input_budget: None, command_output: None,
             process: None, advisor: None,
             validation_image: Some("registry.internal/validation:1".into()),
