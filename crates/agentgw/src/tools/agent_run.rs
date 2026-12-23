@@ -359,6 +359,16 @@ impl AgentGateway {
         })?;
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
         if let Some(task_id) = params.agent_task_id {
+            // REQ-SDEL-005: the hold is checked on the MCP path too -- the
+            // REST path has always refused held tasks and held repository
+            // changes; this path used to accept them, which is exactly the
+            // one-path check the requirement's own trap names.
+            metadata::agent_task::ensure_execution_released(&self.db_pool, task_id)
+                .await
+                .map_err(|error| match error {
+                    common::Error::Conflict(reason) => McpError::invalid_request(reason, None),
+                    other => McpError::internal_error(other.to_string(), None),
+                })?;
             let pslc: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pslc_workflow_attempt WHERE id = $1)")
                 .bind(task_id)
                 .fetch_one(&self.db_pool)

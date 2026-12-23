@@ -654,19 +654,14 @@ async fn validate_links(
                 "Agent Runs cannot start while the task is held for execution release".to_string(),
             ));
         }
-        // Legacy rows predate the hold column; NULL means not held.
-        let change_held: Option<bool> = sqlx::query_scalar(
-            "SELECT COALESCE(execution_release = 'held', false) FROM repository_change WHERE id = $1",
-        )
-        .bind(task.repository_change_id)
-        .fetch_optional(&state.db_pool)
-        .await
-        .map_err(|e| Error::Other(e.to_string()))?;
-        if change_held == Some(true) {
-            return Err(Error::Conflict(
-                "Agent Runs cannot start while the repository change is held for execution release".to_string(),
-            ));
-        }
+        // REQ-SDEL-005: one shared check for task and change holds, so the MCP
+        // run-creation path refuses them exactly like this one does.
+        metadata::agent_task::ensure_execution_released(&state.db_pool, task_id)
+            .await
+            .map_err(|error| match error {
+                Error::Conflict(message) => Error::Conflict(message),
+                other => Error::Other(other.to_string()),
+            })?;
         let execution_status: Option<String> = sqlx::query_scalar(
             "SELECT execution.status
                FROM agent_task task

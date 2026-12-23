@@ -456,6 +456,42 @@ struct CancelledRun {
 /// list never sees a half-cancelled chain. Shared by [`AgentTaskRepository::cancel`] and the product-process
 /// cancellation acknowledgement in the `spec` crate, which cancels its tasks without going through `cancel`.
 /// A run past `created` has a Job or a worker behind it and is left alone.
+/// REQ-SDEL-005 (intent-to-delivery-short-path follow-up): the execution hold
+/// is checked in EVERY run-creation path, REST and MCP alike -- the trap the
+/// requirement names outright is a hold that only one path checks. Refuses
+/// with the same human-readable reasons the REST path has always given.
+pub async fn ensure_execution_released(pool: &sqlx::PgPool, task_id: Uuid) -> Result<()> {
+    let row: Option<(Option<String>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT execution_release, repository_change_id FROM agent_task WHERE id = $1",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    let Some((task_release, change_id)) = row else {
+        return Err(Error::NotFound(format!("agent task {task_id} not found")));
+    };
+    if task_release.as_deref() == Some("held") {
+        return Err(Error::Conflict(
+            "Agent Runs cannot start while the task is held for execution release".to_string(),
+        ));
+    }
+    // Legacy rows predate the hold column; NULL means not held.
+    let change_held: Option<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(execution_release = 'held', false) FROM repository_change WHERE id = $1",
+    )
+    .bind(change_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| Error::Other(e.to_string()))?;
+    if change_held == Some(true) {
+        return Err(Error::Conflict(
+            "Agent Runs cannot start while the repository change is held for execution release".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn cancel_pending_retries(conn: &mut sqlx::PgConnection, task_ids: &[Uuid]) -> Result<()> {
     // The intent of a task that has not started -- waiting for its time, for a slot or for a token budget -- ends with the task
     // (REQ-STS-005): no run, claim or Job is made for it afterwards, and its place in the profile's queue is free.

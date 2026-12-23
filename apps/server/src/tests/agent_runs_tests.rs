@@ -1536,3 +1536,49 @@ async fn legacy_change_with_null_execution_release_does_not_block_agent_run() {
     let (status, body) = post_json_as(&app, Some(&auth), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({"harness": "claude", "agent_task_id": task.id})).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
+
+/// REQ-SDEL-005 (intent-to-delivery-short-path follow-up): the hold is
+/// refused in EVERY run-creation path. The MCP `create_agent_run` tool used
+/// to accept what REST refused -- run 6e46d308 started on a held change that
+/// way -- so the shared check is proven on both surfaces.
+#[tokio::test]
+async fn a_held_task_and_a_held_change_refuse_runs_on_rest_and_on_mcp() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(org_id, None, "Hold Org", common::OrgSlug::new(format!("hold_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+    let repo_id = RepoId::generate();
+    state.git_backend.create_repo(repo_id).await.unwrap();
+    state.metadata.create_repository(repo_id, common::RepoPath::new(format!("hold-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+    bind_and_invalidate(&state, org_id, "hold-owner", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    let auth = authenticated_as(&pool, "hold-owner").await;
+    let change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO repository_change (id, repo_id, kind, status, execution_release) VALUES ($1, $2, 'operations', 'IN_PROGRESS', 'released')")
+        .bind(change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+    // Task-level hold: the change is released, the task itself is not.
+    let held_task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "held task", "task text", metadata::AgentTaskPriority::Normal, "hold-owner", None, Some(change_id), &[]).await.unwrap();
+    sqlx::query("UPDATE agent_task SET execution_release = 'held' WHERE id = $1").bind(held_task.id).execute(&pool).await.unwrap();
+    // A released task on the same change, for the change-level case below.
+    let released_task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "released task", "task text", metadata::AgentTaskPriority::Normal, "hold-owner", None, Some(change_id), &[]).await.unwrap();
+    let app = build_app(state);
+
+    let (status, body) = post_json_as(&app, Some(&auth), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({"harness": "claude", "agent_task_id": held_task.id})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let agent_token = auth::pat::create_agent(&pool, "hold-owner", "hold test agent", None).await.unwrap();
+    let agent = format!("Bearer {}", agent_token.token);
+    let sid = mcp_initialize(&app).await;
+    let answer = mcp_call_tool(&app, &sid, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "claude", "agent_task_id": held_task.id, "repository_change_id": change_id })).await;
+    assert!(answer["error"].is_object(), "the MCP path refuses a held task too: {answer}");
+    assert!(answer.to_string().contains("held"), "{answer}");
+
+    // Change-level hold with the task itself released: still refused on both
+    // paths -- a task release never overrides a change hold.
+    sqlx::query("UPDATE repository_change SET execution_release = 'held' WHERE id = $1").bind(change_id).execute(&pool).await.unwrap();
+    let (status, body) = post_json_as(&app, Some(&auth), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({"harness": "claude", "agent_task_id": released_task.id})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let sid = mcp_initialize(&app).await;
+    let answer = mcp_call_tool(&app, &sid, Some(&agent), "create_agent_run", serde_json::json!({ "repo_id": repo_id.as_uuid(), "harness": "claude", "agent_task_id": released_task.id, "repository_change_id": change_id })).await;
+    assert!(answer["error"].is_object(), "the MCP path refuses a held change too: {answer}");
+    assert!(answer.to_string().contains("held"), "{answer}");
+}
