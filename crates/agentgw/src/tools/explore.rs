@@ -14,7 +14,7 @@ impl AgentGateway {
             return Err(McpError::invalid_request("run is not in this repository", None));
         }
         let Some(task_id) = run.agent_task_id else {
-            return Ok(Json(GetExploreContextOutput { task_id: None, resume_checkpoint: None, published_result: None }));
+            return Ok(Json(GetExploreContextOutput { task_id: None, pslc_preparation: false, resume_checkpoint: None, published_result: None }));
         };
         let checkpoint_id: Option<Uuid> = sqlx::query_scalar(
             "WITH RECURSIVE lineage AS (
@@ -43,9 +43,18 @@ impl AgentGateway {
             None
         };
 
+        if claims.agent_scope.tool_allowlist.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "pslc-prepare")) {
+            let proposed_value: Option<i64> = sqlx::query_scalar("SELECT proposed_value FROM pslc_workflow_attempt WHERE id = $1 AND agent_run_id = $2")
+                .bind(task_id).bind(run.id).fetch_one(&self.db_pool).await
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            return Ok(Json(GetExploreContextOutput {
+                task_id: Some(task_id), pslc_preparation: true, resume_checkpoint,
+                published_result: proposed_value.map(|value| serde_json::json!({"value":value})),
+            }));
+        }
         let Some(request) = metadata::PostgresConversationRepository::new(self.db_pool.clone())
             .explore_request_for_task(task_id).await.map_err(Self::map_conversation_error)? else {
-                return Ok(Json(GetExploreContextOutput { task_id: Some(task_id), resume_checkpoint, published_result: None }));
+                return Ok(Json(GetExploreContextOutput { task_id: Some(task_id), pslc_preparation: false, resume_checkpoint, published_result: None }));
             };
         let session = self.owned_conversation(repo_id, request.session_id).await?;
         let lineage: Vec<Uuid> = sqlx::query_scalar(
@@ -76,7 +85,7 @@ impl AgentGateway {
             "run_id": source_run_id,
             "sources": sources.unwrap_or_else(|| serde_json::json!([])),
         }));
-        Ok(Json(GetExploreContextOutput { task_id: Some(task_id), resume_checkpoint, published_result }))
+        Ok(Json(GetExploreContextOutput { task_id: Some(task_id), pslc_preparation: false, resume_checkpoint, published_result }))
     }
 
     pub(crate) async fn publish_explore_result_impl(&self, params: PublishExploreResultParams, parts: http::request::Parts) -> Result<Json<PublishExploreResultOutput>, McpError> {
@@ -94,6 +103,38 @@ impl AgentGateway {
 
         let run = self.agent_runs.get(params.agent_run_id).await.map_err(|e| McpError::invalid_request(format!("agent_run_id is not readable: {e}"), None))?;
         let task_id = run.agent_task_id.ok_or_else(|| McpError::invalid_request("this run is not answering a conversation question", None))?;
+        if claims.agent_scope.tool_allowlist.as_ref().is_some_and(|tools| tools.iter().any(|tool| tool == "pslc-prepare")) {
+            Self::validate_bound_run(claims.agent_scope.agent_run_id, run.id)?;
+            let value = params.answer.trim().strip_prefix("value=")
+                .and_then(|value| value.parse::<i64>().ok()).filter(|value| *value > 0);
+            let Some(value) = value.filter(|_| params.grounded) else {
+                return Err(McpError::invalid_request("a PSLC answer must contain one grounded positive value=<integer>", None));
+            };
+            let saved = sqlx::query(
+                "UPDATE pslc_workflow_attempt attempt SET proposed_value = $3
+                   FROM pslc_workflow_instance instance, pslc_work_item item, pslc_demo_stand stand,
+                        pslc_environment_access access, agent_run run
+                  WHERE attempt.id = $1 AND attempt.agent_run_id = $2 AND run.id = $2
+                    AND run.status IN ('created', 'running')
+                    AND instance.id = attempt.instance_id AND instance.state = 'running'
+                    AND instance.context_expires_at > now() AND instance.environment = item.environment
+                    AND item.id = attempt.request_id AND item.status = 'bound'
+                    AND stand.stand_id = item.stand_id AND stand.object_id = item.object_id
+                    AND stand.environment = item.environment AND stand.current_show_id = item.show_id
+                    AND access.environment = item.environment AND access.allowed AND access.valid_until > now()
+                    AND (attempt.proposed_value IS NULL OR attempt.proposed_value = $3)",
+            )
+            .bind(task_id)
+            .bind(run.id)
+            .bind(value)
+            .execute(&self.db_pool)
+            .await
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            if saved.rows_affected() != 1 {
+                return Err(McpError::invalid_request("PSLC attempt is ineligible or already has a different value", None));
+            }
+            return Ok(Json(PublishExploreResultOutput { session_id: None, sequences: Vec::new() }));
+        }
         let conversations = metadata::PostgresConversationRepository::new(self.db_pool.clone());
         let link = conversations
             .explore_request_for_task(task_id)
@@ -166,7 +207,7 @@ impl AgentGateway {
             ..Default::default()
         };
         self.record_provenance(repo_id, &claims.subject, kind, "publish_explore_result", &link.session_id.to_string(), None, &meta).await;
-        Ok(Json(PublishExploreResultOutput { session_id: link.session_id, sequences }))
+        Ok(Json(PublishExploreResultOutput { session_id: Some(link.session_id), sequences }))
     }
 
     /// A Git Discovery Explore task uses the same publication path as every

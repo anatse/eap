@@ -488,6 +488,13 @@ pub async fn resume_checkpoint(
     let claims = match authorize(&state, &headers, repo_id, Action::Write).await { Ok(claims) => claims, Err(response) => return response };
     let organization_id = match repository_organization(&state, repo_id).await { Ok(organization_id) => organization_id, Err(error) => return error_response(error) };
     let old_run = match owned_run(&state, repo_id, old_run_id, None).await { Ok(run) => run, Err(error) => return error_response(error) };
+    match sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM pslc_workflow_attempt WHERE agent_run_id = $1)")
+        .bind(old_run_id).fetch_one(&state.db_pool).await
+    {
+        Ok(false) => {}
+        Ok(true) => return error_response(Error::Conflict("PSLC continuations require a reserved workflow attempt".into())),
+        Err(error) => return error_response(Error::Other(error.to_string())),
+    }
     let Some(repository_change_id) = old_run.repository_change_id else {
         return error_response(Error::Conflict("checkpoint run has no repository_change_id for a traceable continuation".to_string()));
     };

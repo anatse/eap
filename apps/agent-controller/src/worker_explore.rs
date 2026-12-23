@@ -487,7 +487,7 @@ impl Worker {
     /// A failure is reported, not fatal. A manual run answers no conversation
     /// question and has nowhere to publish; the answer is in the events
     /// either way.
-    async fn publish_explore(&mut self, answer: &str, grounded: bool, sources: &[ExploreSource], trace: &[ExploreTrace], unverified_model_text: Option<&str>) {
+    async fn publish_explore(&mut self, answer: &str, grounded: bool, sources: &[ExploreSource], trace: &[ExploreTrace], unverified_model_text: Option<&str>) -> bool {
         let published = self
             .mcp
             .call(
@@ -505,7 +505,9 @@ impl Worker {
             .await;
         if let Err(error) = published {
             self.emit(HarnessEvent::ExplorePublishFailed { error: truncate_chars(&error.to_string(), 500) });
+            return false;
         }
+        true
     }
 
     /// A read-only investigation: search and read through the platform's own
@@ -798,7 +800,12 @@ impl Worker {
                     rounds: round,
                     unverified_model_text: unverified.clone(),
                 });
-                self.publish_explore(&text, grounded, &sources, &trace, unverified.as_deref()).await;
+                let pslc = context["pslc_preparation"] == true;
+                let answer = if pslc { text.lines().next().unwrap_or_default() } else { &text };
+                let published = self.publish_explore(answer, grounded, &sources, &trace, unverified.as_deref()).await;
+                if pslc && !published {
+                    bail!("PSLC did not persist a proposed value");
+                }
                 let outcome = if grounded { "explore_answered" } else { "explore_ungrounded" };
                 self.report_terminal(
                     "completed",

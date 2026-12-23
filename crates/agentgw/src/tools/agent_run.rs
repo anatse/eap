@@ -358,6 +358,16 @@ impl AgentGateway {
             ManagedIdentityError::Internal(error) => McpError::internal_error(error, None),
         })?;
         self.validate_artifact_trace(repo_id, params.repository_change_id, params.agent_task_id).await?;
+        if let Some(task_id) = params.agent_task_id {
+            let pslc: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pslc_workflow_attempt WHERE id = $1)")
+                .bind(task_id)
+                .fetch_one(&self.db_pool)
+                .await
+                .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            if pslc {
+                return Err(McpError::invalid_request("PSLC runs are created by the managed controller", None));
+            }
+        }
         if let Some(reference) = params.reference_merge_request_id {
             crate::context_reference::check_reference_merge_request(&self.db_pool, params.repo_id, reference).await
                 .map_err(|reason| McpError::invalid_request(reason, None))?;

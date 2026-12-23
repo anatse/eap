@@ -12,6 +12,7 @@ pub struct GetExploreContextParams {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct GetExploreContextOutput {
     pub task_id: Option<Uuid>,
+    pub pslc_preparation: bool,
     /// The newest explore loop snapshot in this run's ancestor chain.
     pub resume_checkpoint: Option<serde_json::Value>,
     /// A result already published by this run or one of its ancestors.
@@ -64,7 +65,8 @@ pub struct PublishExploreResultParams {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct PublishExploreResultOutput {
-    pub session_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
     /// Sequences of the events this call is responsible for (a retry returns
     /// the same ones).
     pub sequences: Vec<i64>,

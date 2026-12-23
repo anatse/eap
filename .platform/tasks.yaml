@@ -14,6 +14,11 @@ tasks:
     contexts: [ci/pslc/1_2]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_2"]
+  - id: pslc-2-1
+    type: test
+    contexts: [ci/pslc/2_1]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server --test pslc_2_1 && cargo test --locked -p server --bin server pslc_dispatch_links_one_run_and_denies_adapter_write && cargo test --locked -p model-core --features admission --lib pslc_admission_keeps_unknown_usage_and_reserves_the_request_budget"]
   - id: psdm-1-1
     type: test
     contexts: [ci/psdm/1_1]

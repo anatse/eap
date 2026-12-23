@@ -13,12 +13,12 @@
 До выдачи новой попытки AEP MUST атомарно резервировать место в бюджете поручения. Модельный вызов MUST проходить через шлюз с проверкой остатка бюджета поручения и привязкой к заявке через run. Неизвестный расход MUST сохраняться как неизвестный. Исполнитель MUST передавать только предлагаемое значение разрешённого поля. Исходное состояние и идентичность объекта MUST определяться сервером по разрешённому источнику.
 
 #### Scenario: Попытка записи
-<!-- verify: context=ci/pslc/2_1; command=cargo test --locked -p server --test pslc_2_1 -->
+<!-- verify: context=ci/pslc/2_1; command=sh -lc 'cargo test --locked -p server --test pslc_2_1 && cargo test --locked -p server --bin server pslc_dispatch_links_one_run_and_denies_adapter_write && cargo test --locked -p model-core --features admission --lib pslc_admission_keeps_unknown_usage_and_reserves_the_request_budget' -->
 - **WHEN** агент с методикой изменения лимита запрашивает применение
 - **THEN** запрос отклонён до вызова адаптера и отражён в журнале
 
 #### Scenario: Последний слот бюджета
-<!-- verify: context=ci/pslc/2_1; command=cargo test --locked -p server --test pslc_2_1 -->
+<!-- verify: context=ci/pslc/2_1; command=sh -lc 'cargo test --locked -p server --test pslc_2_1 && cargo test --locked -p server --bin server pslc_dispatch_links_one_run_and_denies_adapter_write && cargo test --locked -p model-core --features admission --lib pslc_admission_keeps_unknown_usage_and_reserves_the_request_budget' -->
 - **WHEN** две выдачи пытаются использовать последний слот одной заявки
 - **THEN** только одна получает допуск, расход привязан к этой заявке
 
