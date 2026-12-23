@@ -415,6 +415,39 @@ pub async fn create_session(
             })
             .await
             .map_err(error_response)?;
+        // ITD-R01: the discussion comes WITH the new session -- the owner
+        // continues from what was already said instead of retyping it. The
+        // carried context is a plain visible message (flagged), so it shows
+        // in the log, reaches the proposal context, and prefills the draft.
+        let source_events = state
+            .conversations
+            .list_events(source_session_id, 0, 500)
+            .await
+            .map_err(error_response)?;
+        let carried: Vec<String> = source_events
+            .iter()
+            .filter(|event| event.kind == "message")
+            .filter_map(|event| event.payload.get("text").and_then(Value::as_str).map(str::to_owned))
+            .rev()
+            .take(10)
+            .map(|text| format!("- {}", text.chars().take(4000).collect::<String>()))
+            .collect();
+        if !carried.is_empty() {
+            state
+                .conversations
+                .append_event(NewConversationEvent {
+                    session_id: session.id,
+                    client_event_id: format!("session-linked-context:v1:{}", source_session_id),
+                    kind: "message".to_string(),
+                    actor_subject: claims.subject.clone(),
+                    payload: serde_json::json!({
+                        "text": format!("Перенесённый контекст обсуждения из этой сессии:\n{}", carried.join("\n")),
+                        "linked_context": true,
+                    }),
+                })
+                .await
+                .map_err(error_response)?;
+        }
     }
     Ok(Json(session.into()))
 }
@@ -805,6 +838,67 @@ pub struct PublishVersionResponse {
     /// False when the same `client_event_id` already recorded this exact
     /// publication; the pair is then the stored one, unchanged.
     pub inserted: bool,
+}
+
+/// ITD-R01 (review round 4): the authoritative published content of the
+/// session's current pair. The UI must never show locally kept text as the
+/// content of the current version, and the event may live far beyond the
+/// first page of the log -- so the server, which can see every event,
+/// answers from the durable record.
+#[derive(Debug, Deserialize)]
+pub struct VersionContentQuery {
+    pub intent_sha: String,
+    pub spec_sha: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VersionContentResponse {
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub intent_text: String,
+    pub specs: Value,
+}
+
+/// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn get_version_content(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<VersionContentQuery>,
+) -> Result<Json<VersionContentResponse>, Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Read).await?;
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
+    if session.subject != claims.subject {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "conversation session belongs to another subject",
+        )
+            .into_response());
+    }
+    let payload: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM conversation_event
+          WHERE session_id = $1 AND kind = 'provenance'
+            AND payload->>'action' = 'version_published'
+            AND payload->>'intent_sha' = $2
+            AND payload->>'spec_sha' = $3
+          ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(&query.intent_sha)
+    .bind(&query.spec_sha)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|e| error_response(Error::Other(format!("failed to read the published version content: {e}"))))?;
+    let Some(payload) = payload else {
+        return Err((StatusCode::NOT_FOUND, "no published version for this pair").into_response());
+    };
+    Ok(Json(VersionContentResponse {
+        intent_sha: query.intent_sha,
+        spec_sha: query.spec_sha,
+        intent_text: payload.get("intent_text").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        specs: payload.get("specs").cloned().unwrap_or_else(|| Value::Array(vec![])),
+    }))
 }
 
 /// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
