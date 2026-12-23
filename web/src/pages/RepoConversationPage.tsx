@@ -628,7 +628,17 @@ function IntentFormationSection({ repoId, session, events, onPublished }: { repo
   // A reload must give the owner their exact published content back: the
   // published texts live in the durable version_published provenance, so the
   // draft is restored from it even when the pair (and an approval) exist.
-  const published = events ? [...events].reverse().find((e) => e.kind === "provenance" && (e.payload as { action?: string }).action === "version_published") : undefined;
+  // The published content shown is the one whose pair IS the session's
+  // current pair: an initial intent and an agent-prepared spec revision are
+  // different versions, and only the exact pair on screen is what approval
+  // and the worker see.
+  const published = events
+    ? [...events].reverse().find((e) => {
+        if (e.kind !== "provenance") return false;
+        const p = e.payload as { action?: string; intent_sha?: string; spec_sha?: string };
+        return p.action === "version_published" && p.intent_sha === session.intent_sha && p.spec_sha === session.spec_sha;
+      })
+    : undefined;
   const publishedIntent = (published?.payload as { intent_text?: string } | undefined)?.intent_text ?? "";
   const approvedNow = hasPair && session.version_approval?.approved_kind === "human";
 
@@ -666,6 +676,7 @@ function IntentFormationSection({ repoId, session, events, onPublished }: { repo
     setLocalError(null);
     try {
       await publishConversationVersion(repoId, session.id, crypto.randomUUID(), intentText, []);
+      setEditing(false);
       onPublished();
     } catch (e) {
       setLocalError(String(e));
