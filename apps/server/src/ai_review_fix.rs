@@ -252,6 +252,10 @@ pub(crate) async fn enqueue(
     let mut tx = metadata::ref_lock::acquire(&state.db_pool, repo.as_uuid())
         .await
         .map_err(db_error)?;
+    sqlx::query("LOCK TABLE ai_review_process IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
     let candidates = sqlx::query_as::<_, FixCandidate>(CURRENT_FINDINGS)
         .bind(repo.as_uuid())
         .bind(mr_id)
@@ -323,6 +327,10 @@ pub(crate) async fn bind_attempt(
     let db_error =
         |error: sqlx::Error| Error::Other(format!("failed to bind the AI review fix: {error}"));
     let mut tx = metadata::ref_lock::acquire(&state.db_pool, repo.as_uuid())
+        .await
+        .map_err(db_error)?;
+    sqlx::query("LOCK TABLE ai_review_process IN SHARE MODE")
+        .execute(&mut *tx)
         .await
         .map_err(db_error)?;
     let (mr_id, attempt_generation): (Uuid, i64) = sqlx::query_as(
