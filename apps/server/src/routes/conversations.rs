@@ -18,6 +18,7 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/repos/{id}/conversations/{session_id}/actions", post(conversations::submit_action))
         .route("/repos/{id}/conversations/{session_id}/explore", post(conversations::ask_explorer))
         .route("/repos/{id}/conversations/{session_id}/proposal-request", post(conversations::request_proposal))
+        .route("/repos/{id}/conversations/{session_id}/publish-version", post(conversations::publish_version))
         .route("/repos/{id}/conversations/{session_id}/questions", get(conversations::list_questions))
         .route("/repos/{id}/conversations/{session_id}/proposal", post(conversations::create_proposal))
 }

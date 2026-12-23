@@ -32,6 +32,12 @@ pub struct CreateSessionRequest {
     pub spec_sha: Option<String>,
     /// Pinned Git source when a person starts from an inherited catalog entry.
     pub inherited_source: Option<InheritedSourceRequest>,
+    /// ITD-R01 (intent-to-delivery-short-path): the Explore session a person
+    /// is leaving when the action starts a linked Intent session. The source
+    /// keeps its mode; the new session only records where it came from, so
+    /// the research context stays reachable and the provenance is durable.
+    #[serde(default)]
+    pub linked_source_session_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,6 +316,29 @@ pub async fn create_session(
     } else {
         None
     };
+    // ITD-R01: the Explore source is checked before anything is saved -- a
+    // bad link never leaves an Intent session behind.
+    let linked_source = match request.linked_source_session_id {
+        Some(source_session_id) => {
+            if mode != metadata::ConversationMode::Intent {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "linked_source_session_id requires an intent session",
+                )
+                    .into_response());
+            }
+            let source = visible_session(&state, RepoId::new(repo_id), source_session_id, &claims.subject).await?;
+            if source.mode != metadata::ConversationMode::Explore {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "only an exploration can be linked as the research source of an intent session",
+                )
+                    .into_response());
+            }
+            Some((source_session_id, source))
+        }
+        None => None,
+    };
     let input = NewConversationSession {
         repo_id: RepoId::new(repo_id),
         subject: claims.subject.clone(),
@@ -359,8 +388,30 @@ pub async fn create_session(
                 session_id: session.id,
                 client_event_id: "inherited-source-context:v1".to_string(),
                 kind: "message".to_string(),
-                actor_subject: claims.subject,
+                actor_subject: claims.subject.clone(),
                 payload: serde_json::json!({ "text": source_context }),
+            })
+            .await
+            .map_err(error_response)?;
+    }
+    // ITD-R01: a linked Intent session records where it came from. The source
+    // session keeps its Explore mode untouched; the link is the durable
+    // provenance the propose agent and the UI read the research context
+    // through.
+    if let Some((source_session_id, source)) = linked_source {
+        state
+            .conversations
+            .append_event(NewConversationEvent {
+                session_id: session.id,
+                client_event_id: format!("session-linked:v1:{}", source_session_id),
+                kind: "provenance".to_string(),
+                actor_subject: claims.subject.clone(),
+                payload: serde_json::json!({
+                    "action": "session_linked",
+                    "source_session_id": source_session_id,
+                    "source_mode": source.mode.as_str(),
+                    "source_subject": source.subject,
+                }),
             })
             .await
             .map_err(error_response)?;
@@ -718,6 +769,164 @@ pub struct ProposalRequestResponse {
 pub struct ExploreRequestResponse {
     pub event: EventResponse,
     pub task_id: Uuid,
+}
+
+/// ITD-R01/D2 (intent-to-delivery-short-path): the owner publishes the FIRST
+/// intent/spec version of an intent session from the Conversation UI itself.
+/// The server computes the content hashes exactly like the existing propose
+/// path, records the provenance, and names the pair as the current version
+/// WITHOUT approving it: a person still approves the exact pair through the
+/// usual conversation action before anything downstream (proposal-request)
+/// accepts it. Client-supplied SHAs are not accepted anywhere in this call,
+/// and an agent token is refused: publishing what the owner intends is a
+/// human-only act.
+#[derive(Debug, Deserialize)]
+pub struct PublishVersionRequest {
+    pub client_event_id: String,
+    pub intent_text: String,
+    /// Spec files as capability/content pairs; hashed in the same sorted
+    /// order the propose path uses, so approval and adoption agree on one
+    /// spec hash.
+    #[serde(default)]
+    pub specs: Vec<PublishSpecFile>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublishSpecFile {
+    pub capability: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublishVersionResponse {
+    pub intent_sha: String,
+    pub spec_sha: String,
+    pub event: EventResponse,
+    /// False when the same `client_event_id` already recorded this exact
+    /// publication; the pair is then the stored one, unchanged.
+    pub inserted: bool,
+}
+
+/// Axum handlers propagate ready HTTP error responses, matching the existing auth boundary.
+#[allow(clippy::result_large_err)]
+pub async fn publish_version(
+    State(state): State<AppState>,
+    Path((repo_id, session_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(request): Json<PublishVersionRequest>,
+) -> Result<Json<PublishVersionResponse>, Response> {
+    let claims = authorize(&state, &headers, RepoId::new(repo_id), Action::Write).await?;
+    // Publishing what the owner intends is a human-only act: an agent token,
+    // however scoped, never names the version a person must approve.
+    if claims.token_kind != auth::pat::TokenKind::Human {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "publishing the owner's intent/spec version is a human-only operation",
+        )
+            .into_response());
+    }
+    let session = visible_session(&state, RepoId::new(repo_id), session_id, &claims.subject).await?;
+    if session.subject != claims.subject {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "conversation session belongs to another subject",
+        )
+            .into_response());
+    }
+    if session.mode != metadata::ConversationMode::Intent {
+        return Err((
+            StatusCode::CONFLICT,
+            "only an intent session carries an intent/spec version",
+        )
+            .into_response());
+    }
+    if request.client_event_id.trim().is_empty() || request.intent_text.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "client_event_id and intent_text must not be empty",
+        )
+            .into_response());
+    }
+    for file in &request.specs {
+        if file.capability.trim().is_empty() || !file.capability.chars().all(|c| c.is_ascii_lowercase() || c == '-' || c == '_') {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "each spec file needs a capability slug",
+            )
+                .into_response());
+        }
+    }
+    // Hash exactly like the propose path (agentgw proposal.rs): the intent by
+    // its own bytes; the spec by the sorted capability/content pairs. The
+    // client never names a SHA, so a fabricated one cannot enter the pair.
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    use sha2::Digest as _;
+    let intent_sha = hex(&sha2::Sha256::digest(request.intent_text.as_bytes()));
+    let mut specs: Vec<&PublishSpecFile> = request.specs.iter().collect();
+    specs.sort_by(|a, b| a.capability.cmp(&b.capability));
+    let mut hasher = sha2::Sha256::new();
+    for file in &specs {
+        hasher.update(file.capability.as_bytes());
+        hasher.update([0]);
+        hasher.update(file.content.as_bytes());
+        hasher.update([0]);
+    }
+    let spec_sha = hex(&hasher.finalize());
+    // Content the page reloads must come back byte-exact, so the provenance
+    // event carries the published texts themselves, not only their hashes.
+    let payload = serde_json::json!({
+        "action": "version_published",
+        "authored": "owner",
+        "intent_sha": intent_sha,
+        "spec_sha": spec_sha,
+        "intent_text": request.intent_text,
+        "specs": request.specs.iter().map(|f| serde_json::json!({"capability": f.capability, "content": f.content})).collect::<Vec<_>>(),
+    });
+    // The pair moves and the provenance event lands in one transaction: a
+    // half-published version is unobservable. A repeated client_event_id with
+    // the same content returns the stored pair and never touches the current
+    // version; with different content it is refused outright.
+    let existing = state
+        .conversations
+        .list_events(session_id, 0, 500)
+        .await
+        .map_err(error_response)?
+        .into_iter()
+        .find(|event| event.client_event_id == request.client_event_id);
+    if let Some(existing) = existing {
+        let same = existing.payload.get("intent_sha").and_then(Value::as_str) == Some(intent_sha.as_str())
+            && existing.payload.get("spec_sha").and_then(Value::as_str) == Some(spec_sha.as_str());
+        if !same {
+            return Err((
+                StatusCode::CONFLICT,
+                "client_event_id already recorded a different content; use a new client_event_id",
+            )
+                .into_response());
+        }
+        return Ok(Json(PublishVersionResponse {
+            intent_sha,
+            spec_sha,
+            event: existing.into(),
+            inserted: false,
+        }));
+    }
+    let (event, inserted) = state
+        .conversations
+        .publish_owner_version(session_id, &intent_sha, &spec_sha, NewConversationEvent {
+            session_id,
+            client_event_id: request.client_event_id,
+            kind: "provenance".to_string(),
+            actor_subject: claims.subject.clone(),
+            payload,
+        })
+        .await
+        .map_err(error_response)?;
+    Ok(Json(PublishVersionResponse {
+        intent_sha,
+        spec_sha,
+        event: event.into(),
+        inserted,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
