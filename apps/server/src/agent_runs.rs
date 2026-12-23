@@ -560,6 +560,15 @@ pub(crate) async fn authorize(
     Ok(claims)
 }
 
+#[allow(clippy::result_large_err)]
+pub(crate) async fn authorize_run_lifecycle(
+    state: &AppState, headers: &HeaderMap, repo_id: RepoId, run_id: Uuid, action: Action,
+) -> Result<auth::Claims, Response> {
+    let claims = authn::authenticate_for_run(state, headers, Some(run_id)).await?;
+    state.authorizer.enforce(&claims, Resource::Repository(repo_id), action).await.map_err(authn::forbidden)?;
+    Ok(claims)
+}
+
 pub(crate) async fn get_owned(state: &AppState, repo_id: RepoId, run_id: Uuid) -> Result<AgentRun, Error> {
     let run = state.agent_runs.get(run_id).await?;
     if run.repo_id != repo_id {
@@ -645,8 +654,9 @@ async fn validate_links(
                 "Agent Runs cannot start while the task is held for execution release".to_string(),
             ));
         }
+        // Legacy rows predate the hold column; NULL means not held.
         let change_held: Option<bool> = sqlx::query_scalar(
-            "SELECT execution_release = 'held' FROM repository_change WHERE id = $1",
+            "SELECT COALESCE(execution_release = 'held', false) FROM repository_change WHERE id = $1",
         )
         .bind(task.repository_change_id)
         .fetch_optional(&state.db_pool)
@@ -791,13 +801,46 @@ pub async fn create_agent_run(
         },
         None => None,
     };
-    let grant_scope = agentgw::run_scope_for_chain(
+    let pslc_pins: Option<(Option<String>, Option<String>)> = if let Some(task_id) = request.agent_task_id {
+        match sqlx::query_as(
+            "SELECT instance.limits->>'profile_pin', instance.limits->>'deployment_pin'
+               FROM pslc_workflow_attempt attempt JOIN pslc_workflow_instance instance ON instance.id = attempt.instance_id
+              WHERE attempt.id = $1 AND attempt.execution_project_id = $2",
+        ).bind(task_id).bind(id).fetch_optional(&state.db_pool).await {
+            Ok(pins) => pins,
+            Err(error) => return error_response(Error::Other(error.to_string())),
+        }
+    } else {
+        None
+    };
+    if let Some((profile, deployment)) = &pslc_pins {
+        let selected_profile = request.profile_id.as_ref().zip(request.profile_version)
+            .map(|(id, version)| format!("{id}@{version}"));
+        let selected_deployment = request.deployment_id.as_ref().zip(request.deployment_version)
+            .map(|(id, version)| format!("{id}@{version}"));
+        if agent_identity_id.is_none() || request.harness != "managed" || claims.agent_scope.agent_run_id.is_some()
+            || profile.is_none() || deployment.is_none() || profile != &selected_profile || deployment != &selected_deployment
+        {
+            return error_response(Error::Forbidden("PSLC requires its pinned deployment and a verified managed controller".into()));
+        }
+    }
+    let mut grant_scope = agentgw::run_scope_for_chain(
         repo_id,
         &claims.agent_scope,
         &task_tags,
         profile_allowed_tools.as_deref(),
         process_tools.as_deref(),
     );
+    if pslc_pins.is_some() {
+        if let Some(tools) = &mut grant_scope.tool_allowlist {
+            tools.retain(|tool| agentgw::EXPLORE_WORKER_OWN_TOOLS.contains(&tool.as_str())
+                || matches!(tool.as_str(), "get_repo_tree" | "get_file_content" | "search_code" | "find_code_references"));
+            if !tools.is_empty() {
+                tools.push("pslc-prepare".into());
+            }
+        }
+        grant_scope.mcp_connections = Some(Vec::new());
+    }
     let fix_task = request.agent_task_id.filter(|_| task_tags.iter().any(|tag| tag == "ai-review-fix"));
     if fix_task.is_some()
         && (request.harness != "managed"
@@ -928,7 +971,12 @@ pub async fn create_agent_run(
         model_secret_name: credential_binding.as_ref().map(|binding| binding.4.clone()),
         model_secret_version: credential_binding.and_then(|binding| binding.5),
     };
-        match state.agent_runs.create(run).await {
+        let created = if let Some(attempt_id) = run.agent_task_id.filter(|_| pslc_pins.is_some()) {
+            metadata::PostgresAgentRunRepository::new(state.db_pool.clone()).create_for_pslc_attempt(attempt_id, run).await
+        } else {
+            state.agent_runs.create(run).await
+        };
+        match created {
             Ok(run) => run,
             Err(error) => return error_response(error),
         }
@@ -1077,7 +1125,7 @@ pub async fn get_agent_run(
     Path((id, run_id)): Path<(Uuid, Uuid)>,
 ) -> Response {
     let repo_id = RepoId::new(id);
-    if let Err(response) = authorize(&state, &headers, repo_id, Action::Read).await {
+    if let Err(response) = authorize_run_lifecycle(&state, &headers, repo_id, run_id, Action::Read).await {
         return response;
     }
     match get_owned(&state, repo_id, run_id).await {
@@ -2057,7 +2105,7 @@ pub async fn record_run_event(
     Json(request): Json<RunEventRequest>,
 ) -> Response {
     let repo_id = RepoId::new(id);
-    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+    let claims = match authorize_run_lifecycle(&state, &headers, repo_id, run_id, Action::Write).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };

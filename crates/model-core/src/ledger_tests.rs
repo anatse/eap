@@ -198,15 +198,23 @@ use uuid::Uuid;
                 .bind(deployment).bind(org_id).bind(format!("dep-{}", deployment.simple())).execute(&pool).await.unwrap();
             let fixture = Self { repository: PostgresAgentRunRepository::new(pool.clone()), ledger: PostgresModelLedger::new(pool.clone()), pool, repo_id, deployment, run_id: Uuid::new_v4() };
             fixture.set_version(1, breaker).await;
-            fixture.repository.create(NewAgentRun {
-                id: fixture.run_id, repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
+            fixture.create_run(fixture.run_id).await;
+            fixture
+        }
+
+        async fn create_run(&self, id: Uuid) {
+            self.repository.create(self.new_run(id)).await.unwrap();
+        }
+
+        fn new_run(&self, id: Uuid) -> NewAgentRun {
+            NewAgentRun {
+                id, repo_id: self.repo_id, system_id: None, spec_change_id: None, agent_task_id: None,
                 repository_change_id: None, parent_run_id: None, subject: "agent-a".into(),
                 token_kind: "agent".into(), harness: "test".into(), provider: None, model_id: None,
                 profile_id: None, profile_version: None, deployment_id: Some("dep-test".into()),
-                deployment_catalog_entity_id: Some(deployment), deployment_version: Some(1),
+                deployment_catalog_entity_id: Some(self.deployment), deployment_version: Some(1),
                 model_secret_store: Some("platform".into()), model_secret_name: Some("key".into()), model_secret_version: Some(1),
-            }).await.unwrap();
-            fixture
+            }
         }
 
         /// Writes `version` of the deployment (the current one) with the given breaker setting.
@@ -250,6 +258,60 @@ use uuid::Uuid;
             sqlx::query_as("SELECT EXTRACT(EPOCH FROM (paused_until - now()))::float8, limit_source FROM model_deployment_pause WHERE deployment_catalog_entity_id = $1")
                 .bind(self.deployment).fetch_optional(&self.pool).await.unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn pslc_admission_keeps_unknown_usage_and_reserves_the_request_budget() {
+        let fixture = BreakerFixture::new(None).await;
+        let id = Uuid::new_v4();
+        let other_attempt = Uuid::new_v4();
+        let run_id = Uuid::new_v4();
+        let other_run = Uuid::new_v4();
+        sqlx::query("UPDATE catalog_entity_version SET body = body || '{\"gateway_mode\":\"enforce\"}' WHERE entity_id = $1")
+            .bind(fixture.deployment).execute(&fixture.pool).await.unwrap();
+        sqlx::query(
+            "WITH regulation AS (
+                INSERT INTO pslc_regulation (id, regulation_key, version, service, owner, environment, context_snapshot, success_criteria, limits, steps)
+                VALUES ($1, $1::uuid::text, 1, 'lkk', 'owner', $1::uuid::text, 'snapshot', '{}', '{\"model_tokens\":10}', '[]')
+                RETURNING *
+            ), instance AS (
+                INSERT INTO pslc_workflow_instance (id, request_id, regulation_key, regulation_version_id, regulation_version, service, owner, environment, context_snapshot, context_expires_at, success_criteria, limits, steps, execution_project_id, current_step)
+                SELECT id, id, regulation_key, id, version, service, owner, environment, context_snapshot, now() + interval '1 minute', success_criteria, limits, steps, $2, 'prepare'
+                FROM regulation RETURNING *
+            )
+            INSERT INTO pslc_workflow_attempt (id, instance_id, request_id, execution_project_id, step)
+            SELECT attempt.id, instance.id, request_id, execution_project_id, current_step
+              FROM instance CROSS JOIN (VALUES ($1::uuid), ($3::uuid)) attempt(id)",
+        )
+        .bind(id).bind(fixture.repo_id.as_uuid()).bind(other_attempt)
+        .execute(&fixture.pool).await.unwrap();
+        sqlx::query("INSERT INTO pslc_environment_access (environment, allowed, valid_until) VALUES ($1, true, now() + interval '1 minute')")
+            .bind(id.to_string()).execute(&fixture.pool).await.unwrap();
+        let managed_run = |id| NewAgentRun { harness: "managed".into(), ..fixture.new_run(id) };
+        fixture.repository.create_for_pslc_attempt(id, managed_run(run_id)).await.unwrap();
+        fixture.repository.create_for_pslc_attempt(other_attempt, managed_run(other_run)).await.unwrap();
+        assert!(matches!(
+            fixture.repository.create_for_pslc_attempt(id, managed_run(Uuid::new_v4())).await,
+            Err(Error::Conflict(_))
+        ));
+        let admit = |key: &str, run_id| fixture.ledger.admit_deployment_usage_request(NewDeploymentTokenUsageAdmission {
+            deployment_catalog_entity_id: fixture.deployment, repo_id: fixture.repo_id, agent_run_id: run_id,
+            subject: "agent-a".into(), request_key: key.into(), origin: "coding".into(),
+            estimated_input_tokens: 3, max_output_tokens: Some(3),
+        }, None, None);
+        let (first, second) = tokio::join!(admit("pslc-first", run_id), admit("pslc-second", other_run));
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(usize::from(first.is_some()) + usize::from(second.is_some()), 1);
+        let admitted = first.or(second).unwrap().0;
+        assert_eq!(admitted.reserved_tokens, 6);
+        let (receipt, _) = fixture.ledger.record_deployment_usage(NewDeploymentTokenUsageEvent {
+            deployment_catalog_entity_id: fixture.deployment, repo_id: fixture.repo_id, agent_run_id: admitted.agent_run_id,
+            subject: "agent-a".into(), request_key: admitted.request_key, origin: "coding".into(),
+            input_tokens: Some(3), output_tokens: None, provider_usage: None, request_outcome: "success".into(),
+        }).await.unwrap();
+        assert!(receipt.is_unknown);
+        assert!(admit("pslc-after-unknown", other_run).await.unwrap().is_none());
     }
 
     /// plw 4.48 (REQ-PLW-017): transient failures in a row open the breaker of the deployment at its threshold and pause the

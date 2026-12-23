@@ -10,6 +10,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 mod intake;
+mod work_item;
+mod workflow;
 
 #[derive(Clone)]
 struct App(PgPool);
@@ -38,6 +40,8 @@ pub struct Receipt {
 pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
     sqlx::query("CREATE TABLE IF NOT EXISTS pslc_reference_objects (id uuid PRIMARY KEY, version bigint NOT NULL, value text NOT NULL)").execute(&pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS pslc_reference_receipts (key text PRIMARY KEY, body_hash bytea NOT NULL, receipt jsonb NOT NULL)").execute(&pool).await?;
+    workflow::init_workflow_schema(&pool).await?;
+    work_item::init_work_item_schema(&pool).await?;
     Ok(Router::new()
         .route("/objects", post(create))
         .route("/objects/{id}/commands", post(apply))
@@ -47,6 +51,15 @@ pub async fn router(pool: PgPool) -> Result<Router, sqlx::Error> {
 }
 
 pub use intake::{IntakeRequest, intake_routes, register_source};
+pub use work_item::{
+    bind_intake_item, get_work_item, init_work_item_schema, list_work_items, set_demo_route,
+    set_demo_stand, validate_demo_body, DemoEvent, WorkItemAttempt, WorkItemCard, WorkItemError,
+};
+pub use workflow::{
+    advance_step, get_instance, init_workflow_schema, publish_regulation, resume_instance,
+    set_environment_access, start_instance, NewRegulation, RegulationVersion, ResumeOutcome,
+    StartInstance, Started, WorkflowError, WorkflowInstance, WorkflowStep,
+};
 
 async fn create(
     State(App(pool)): State<App>,

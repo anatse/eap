@@ -379,9 +379,48 @@ fn row_to_run(row: Row) -> Result<AgentRun> {
     })
 }
 
-#[async_trait]
-impl AgentRunRepository for PostgresAgentRunRepository {
-    async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
+impl PostgresAgentRunRepository {
+    /// Creates and links the run before its credential can be issued.
+    pub async fn create_for_pslc_attempt(&self, attempt_id: Uuid, run: NewAgentRun) -> Result<AgentRun> {
+        let mut tx = self.pool.begin().await.map_err(|error| Error::Other(error.to_string()))?;
+        let (existing, eligible): (Option<Uuid>, bool) = sqlx::query_as(
+            "SELECT attempt.agent_run_id,
+                    instance.state = 'running' AND instance.context_expires_at > now()
+                    AND EXISTS (SELECT 1 FROM pslc_environment_access access
+                                 WHERE access.environment = instance.environment
+                                   AND access.allowed AND access.valid_until > now())
+               FROM pslc_workflow_attempt attempt
+               JOIN pslc_workflow_instance instance ON instance.id = attempt.instance_id
+              WHERE attempt.id = $1 AND attempt.execution_project_id = $2
+              FOR UPDATE OF attempt",
+        )
+        .bind(attempt_id)
+        .bind(run.repo_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(error.to_string()))?
+        .ok_or_else(|| Error::NotFound(format!("PSLC attempt {attempt_id}")))?;
+        if !eligible || run.harness != "managed" || run.parent_run_id.is_some() {
+            return Err(Error::Forbidden("PSLC requires an eligible attempt and a managed root run".into()));
+        }
+        if existing.is_some() {
+            return Err(Error::Conflict("PSLC attempt already has a run".into()));
+        }
+        let created = Self::insert_run(&mut *tx, run).await?;
+        if created.gateway_mode != "enforce" {
+            return Err(Error::Forbidden("PSLC requires Model Gateway enforcement".into()));
+        }
+        sqlx::query("UPDATE pslc_workflow_attempt SET agent_run_id = $2 WHERE id = $1")
+            .bind(attempt_id)
+            .bind(created.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| Error::Other(error.to_string()))?;
+        tx.commit().await.map_err(|error| Error::Other(error.to_string()))?;
+        Ok(created)
+    }
+
+    async fn insert_run<'e>(executor: impl sqlx::PgExecutor<'e>, run: NewAgentRun) -> Result<AgentRun> {
         let query = format!(
             "WITH binding AS ( \
                  SELECT COALESCE($3, parent.system_id, change.system_id) AS system_id, \
@@ -424,7 +463,7 @@ impl AgentRunRepository for PostgresAgentRunRepository {
             .bind(run.model_secret_store)
             .bind(run.model_secret_name)
             .bind(run.model_secret_version)
-            .fetch_one(&self.pool)
+            .fetch_one(executor)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(database) if database.is_unique_violation() && database.constraint() == Some("agent_run_one_managed_child_per_parent") =>
@@ -432,6 +471,13 @@ impl AgentRunRepository for PostgresAgentRunRepository {
                 _ => Error::Other(format!("failed to create agent run: {e}")),
             })?;
         row_to_run(row)
+    }
+}
+
+#[async_trait]
+impl AgentRunRepository for PostgresAgentRunRepository {
+    async fn create(&self, run: NewAgentRun) -> Result<AgentRun> {
+        Self::insert_run(&self.pool, run).await
     }
 
     async fn set_grant_id(&self, id: Uuid, subject: &str, grant_id: Uuid) -> Result<AgentRun> {

@@ -1,5 +1,116 @@
 use super::*;
 
+#[tokio::test]
+async fn pslc_dispatch_links_one_run_and_denies_adapter_write() {
+    let root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(root.path(), "http://127.0.0.1:0".into()).await;
+    let pool = state.db_pool.clone();
+    let org = common::OrgId::generate();
+    let key = format!("pslc_{}", Uuid::new_v4().simple());
+    state.organizations.create_organization(org, None, "PSLC", common::OrgSlug::new(key.clone()).unwrap()).await.unwrap();
+    let repo = create_repo_in_org(&state, org, &key).await;
+    bind_and_invalidate(&state, org, &key, metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    let authorization = authenticated_as(&pool, &key).await;
+    let deployment = Uuid::new_v4();
+    let identity = Uuid::new_v4();
+    for (id, kind, slug, body) in [
+        (Uuid::new_v4(), "provider", "pslc-provider", serde_json::json!({"enabled":true,"secret_ref":{"store":"kubernetes","name":"pslc-key"}})),
+        (deployment, "deployment", "pslc-deployment", serde_json::json!({"enabled":true,"gateway_mode":"enforce","provider":"pslc-provider","model_id":"pslc-model","max_output_tokens":10})),
+        (Uuid::new_v4(), "profile", "pslc-profile", serde_json::json!({"ready":true,"allowed_tools":["find_code_references","propose_file_change"],"agent_identity_id":identity})),
+        (Uuid::new_v4(), "runtime", "pslc-runtime", serde_json::json!({"enabled":true,"profile_id":"pslc-profile","deployment":"pslc-deployment"})),
+    ] {
+        sqlx::query("INSERT INTO catalog_entity (id, org_id, kind, slug, current_version, created_by) VALUES ($1, $2, $3, $4, 1, 'test')")
+            .bind(id).bind(org.as_uuid()).bind(kind).bind(slug).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) VALUES ($1, 1, $2, 'test')")
+            .bind(id).bind(body).execute(&pool).await.unwrap();
+    }
+    let source = Uuid::new_v4();
+    pslc_reference::register_source(&pool, source, org.as_uuid(), "pager", "test-token", true).await.unwrap();
+    let item = Uuid::new_v4();
+    sqlx::query("INSERT INTO pslc_intake_item (id, organization_id, source_id, external_event_id, body_hash, body) VALUES ($1, $2, $3, 'event', decode(repeat('01', 32), 'hex'), '{}')")
+        .bind(item).bind(org.as_uuid()).bind(source).execute(&pool).await.unwrap();
+    pslc_reference::set_environment_access(&pool, &key, true, 3600).await.unwrap();
+    pslc_reference::set_demo_stand(&pool, &key, &key, "lkk", "show", "build", true).await.unwrap();
+    pslc_reference::publish_regulation(&pool, pslc_reference::NewRegulation {
+        regulation_key: key.clone(), service: "lkk".into(), owner: key.clone(), environment: key.clone(),
+        context_snapshot: "snapshot".into(), success_criteria: serde_json::json!({}),
+        limits: serde_json::json!({"attempts":2,"model_tokens":100,"profile_pin":"pslc-profile@1","deployment_pin":format!("{deployment}@1")}),
+        steps: vec![pslc_reference::WorkflowStep { name: "prepare".into(), depends_on: vec![] }],
+    }).await.unwrap();
+    let started = pslc_reference::start_instance(&pool, pslc_reference::StartInstance {
+        request_id: item, regulation_key: key.clone(), execution_project_id: repo.as_uuid(), context_ttl_seconds: 3600,
+    }).await.unwrap();
+    sqlx::query(
+        "INSERT INTO pslc_work_item (id, organization_id, source_id, source_name, external_event_id, schema_version, event_class,
+          occurred_at, environment, object_id, stand_id, show_id, build_id, mode, provenance, source_refs, origin_ref, status, workflow_instance_id)
+         VALUES ($1, $2, $3, 'pager', 'event', 'pslc.event.v1', 'configuration_failure', '2026-12-23', $4, 'lkk', $4,
+                 'show', 'build', 'live', '{}', '[]', 'source', 'bound', $5)",
+    ).bind(item).bind(org.as_uuid()).bind(source).bind(&key).bind(started.instance.id).execute(&pool).await.unwrap();
+    let app = build_app(state.clone());
+    let attempt = started.attempt_id;
+    for poll in 0..2 {
+        let response = app.clone().oneshot(Request::builder().uri("/managed-job-intents/undispatched-tasks")
+            .header("authorization", &authorization).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        if poll == 0 {
+            sqlx::query("UPDATE agent_task SET updated_at = now() - interval '1 hour' WHERE id=$1")
+                .bind(attempt).execute(&pool).await.unwrap();
+        } else {
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let offered: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+            assert!(offered.iter().any(|row| row["task_id"] == serde_json::json!(attempt)));
+        }
+    }
+    let task = state.agent_tasks.get(attempt).await.unwrap();
+    assert_eq!(task.repo_id, repo);
+    let run_route = format!("/repos/{repo}/agent-runs");
+    let payload = serde_json::json!({
+        "harness":"managed","agent_task_id":attempt,"repository_change_id":task.repository_change_id,
+        "profile_id":"pslc-profile","profile_version":1,"deployment_id":deployment,"deployment_version":1,
+        "model_secret_store":"kubernetes","model_secret_name":"pslc-key"
+    });
+    let credential = "controller-proof-for-pslc-test-credential";
+    let previous = std::env::var_os("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL");
+    unsafe { std::env::set_var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL", credential); }
+    let response = app.clone().oneshot(Request::builder().method("POST").uri(&run_route)
+        .header("authorization", &authorization).header("content-type", "application/json")
+        .header("x-managed-agent-controller-credential", credential).body(Body::from(payload.to_string())).unwrap()).await.unwrap();
+    unsafe {
+        if let Some(previous) = previous { std::env::set_var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL", previous); }
+        else { std::env::remove_var("APP_MANAGED_AGENT_CONTROLLER_CREDENTIAL"); }
+    }
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&bytes));
+    let run: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let run_id: Uuid = serde_json::from_value(run["id"].clone()).unwrap();
+    let linked: Uuid = sqlx::query_scalar("SELECT agent_run_id FROM pslc_workflow_attempt WHERE id=$1")
+        .bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(linked, run_id);
+    let token = run["grant_token"].as_str().unwrap();
+    let grant = format!("Bearer {token}");
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{token}")));
+    let plan = Uuid::new_v4();
+    let (status, _) = post_json_as(&app, Some(&basic), &format!("/repos/{repo}/execution-plans/{plan}/dev-verifications"),
+        serde_json::json!({"environment":key,"parameters":{"code_sha":"demo"},"run_id":run_id})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_provenance WHERE agent_run_id=$1 AND action='pslc_rest_access' AND outcome LIKE 'error: %'")
+        .bind(run_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(denied, 1);
+    let dispatched: i64 = sqlx::query_scalar("SELECT count(*) FROM dev_verification_pending_start WHERE repo_id=$1")
+        .bind(repo.as_uuid()).fetch_one(&pool).await.unwrap();
+    assert_eq!(dispatched, 0);
+    let session = mcp_initialize(&app).await;
+    let answer = |text: &str| serde_json::json!({"repo_id":repo.as_uuid(),"agent_run_id":run_id,"answer":text,"grounded":true});
+    let rejected = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", answer("apply=4")).await;
+    assert!(rejected.get("error").is_some() || rejected["result"]["isError"] == true, "{rejected}");
+    let prepared = mcp_call_tool(&app, &session, Some(&grant), "publish_explore_result", answer("value=4")).await;
+    assert!(prepared.get("error").is_none() && prepared["result"]["isError"] != true, "{prepared}");
+    let value: i64 = sqlx::query_scalar("SELECT proposed_value FROM pslc_workflow_attempt WHERE id=$1")
+        .bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(value, 4);
+}
+
     /// A separate controller credential authenticates the profile-to-identity binding on REST and MCP.
     #[tokio::test]
     async fn managed_profiles_require_controller_proof_and_keep_identity_across_runs() {
@@ -1401,4 +1512,27 @@ async fn standard_autonomy_prepares_auth_and_lockfile_as_a_draft_mr_while_strict
         "SELECT verdict, risk_class FROM agent_run_policy_evaluation WHERE agent_run_id = $1 AND action = 'propose_file_change' ORDER BY created_at DESC LIMIT 1",
     ).bind(run_id).fetch_one(&pool).await.unwrap();
     assert_eq!((verdict.as_str(), risk_class.as_str()), ("allow", "HIGH"), "Standard allows preparation but keeps HIGH risk facts");
+}
+
+/// A legacy repository change (execution_release NULL, before the hold column
+/// existed) is not held; creating an Agent Run for its task must not fail.
+#[tokio::test]
+async fn legacy_change_with_null_execution_release_does_not_block_agent_run() {
+    let repo_root = tempfile::tempdir().unwrap();
+    let state = authz_test_state(repo_root.path(), "http://127.0.0.1:0".to_string()).await;
+    let pool = state.db_pool.clone();
+    let org_id = common::OrgId::generate();
+    state.organizations.create_organization(org_id, None, "Legacy Org", common::OrgSlug::new(format!("legacy_{}", Uuid::new_v4().simple())).unwrap()).await.unwrap();
+    let repo_id = RepoId::generate();
+    state.git_backend.create_repo(repo_id).await.unwrap();
+    state.metadata.create_repository(repo_id, common::RepoPath::new(format!("legacy-{}", Uuid::new_v4().simple())).unwrap(), Some(org_id.as_uuid()), "/tmp/unused").await.unwrap();
+    bind_and_invalidate(&state, org_id, "legacy-owner", metadata::Role::Maintainer, metadata::Effect::Allow).await;
+    let auth = authenticated_as(&pool, "legacy-owner").await;
+    let change_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO repository_change (id, repo_id, kind, status, execution_release) VALUES ($1, $2, 'operations', 'IN_PROGRESS', NULL)")
+        .bind(change_id).bind(repo_id.as_uuid()).execute(&pool).await.unwrap();
+    let task = state.agent_tasks.create(Uuid::new_v4(), repo_id, "legacy task", "task text", metadata::AgentTaskPriority::Normal, "legacy-owner", None, Some(change_id), &[]).await.unwrap();
+    let app = build_app(state);
+    let (status, body) = post_json_as(&app, Some(&auth), &format!("/repos/{repo_id}/agent-runs"), serde_json::json!({"harness": "claude", "agent_task_id": task.id})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

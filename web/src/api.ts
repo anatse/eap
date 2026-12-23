@@ -2083,33 +2083,9 @@ export interface AiReviewRule {
   reviewers: AiReviewRuleReviewer[];
 }
 
-export interface AiReviewRuleReviewerInput {
-  model: string;
-  focus: string;
-  skills: string[];
-}
-
-export interface AiReviewRuleInput {
-  enabled: boolean;
-  trigger_mode: "title" | "tags";
-  sequence_mode: "sequential" | "parallel";
-  synthesizer_model: string | null;
-  token_budget: number | null;
-  follow_up_tasks: boolean;
-  reviewers: AiReviewRuleReviewerInput[];
-}
-
-/// `GET /repos/{id}/ai-review-rule` -- requires `read` on the repo. A
-/// repository with no rule answers the disabled default.
+/// Read-only export for historical repository-level review configuration.
 export async function getAiReviewRule(repoId: string): Promise<AiReviewRule> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-rule`), "GET AI review rule");
-  return (await res.json()) as AiReviewRule;
-}
-
-/// `PUT /repos/{id}/ai-review-rule` -- requires `admin` on the repo.
-export async function saveAiReviewRule(repoId: string, rule: AiReviewRuleInput): Promise<AiReviewRule> {
-  const res = await apiMutate(`/repos/${repoId}/ai-review-rule`, "PUT", rule);
-  await expectOk(res, "PUT AI review rule");
   return (await res.json()) as AiReviewRule;
 }
 
@@ -2197,20 +2173,6 @@ export async function saveOrgAiReviewDataPolicy(orgId: string, policy: Pick<AiRe
   const res = await apiMutate(`/orgs/${orgId}/ai-review-data-policy`, "PUT", policy);
   await expectOk(res, "PUT organization AI review data policy");
   return (await res.json()) as AiReviewDataPolicy;
-}
-
-export interface AiReviewPresetProfile {
-  id: string;
-  slug: string;
-  display_name: string;
-  role: "reviewer" | "supervisor";
-  origin: "predefined";
-}
-
-export async function installOrgAiReviewProfilePresets(orgId: string): Promise<AiReviewPresetProfile[]> {
-  const res = await apiMutate(`/orgs/${orgId}/ai-review-processes/predefined-profiles`, "POST", {});
-  await expectOk(res, "POST organization AI review profile presets");
-  return (await res.json()) as AiReviewPresetProfile[];
 }
 
 export async function listRepoAiReviewProcesses(repoId: string): Promise<AiReviewProcess[]> {
@@ -5072,4 +5034,44 @@ export async function listOrgValidationExecutions(orgId: string, limit = 200): P
 export async function listMrValidationExecutions(repoId: string, mrId: string): Promise<ValidationExecutionInfo[]> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/merge-requests/${mrId}/validation-executions`), "GET merge request validation executions");
   return (await res.json()) as ValidationExecutionInfo[];
+}
+
+export interface PslcWorkItemAttempt {
+  id: string;
+  step: string;
+  status: string;
+  request_id: string;
+  execution_project_id: string;
+}
+
+export interface PslcWorkItem {
+  id: string;
+  organization_id: string;
+  source_id: string;
+  source_name: string;
+  external_event_id: string;
+  schema_version: string;
+  event_class: string;
+  occurred_at: string;
+  environment: string;
+  object_id: string;
+  stand_id: string;
+  show_id: string;
+  build_id: string;
+  mode: "live" | "replay";
+  provenance: unknown;
+  source_refs: unknown;
+  origin_ref: string;
+  status: string;
+  exclusion_reason?: string | null;
+  regulation_key?: string | null;
+  regulation_version?: number | null;
+  workflow_instance_id?: string | null;
+  initial_attempt_id?: string | null;
+  attempts: PslcWorkItemAttempt[];
+}
+
+export async function listPslcWorkItems(): Promise<PslcWorkItem[]> {
+  const res = await expectOk(await apiFetch("/pslc/work-items"), "GET PSLC work items");
+  return (await res.json()) as PslcWorkItem[];
 }

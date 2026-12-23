@@ -312,4 +312,8 @@
     <include file="0277-validation-execution-log-blob.sql" relativeToChangelogFile="true"/>
     <include file="0278-identity-repo-scope.sql" relativeToChangelogFile="true"/>
     <include file="0279-verification-reservation-candidate-scope.sql" relativeToChangelogFile="true"/>
+    <include file="0280-pslc-workflow.sql" relativeToChangelogFile="true"/>
+    <include file="0281-pslc-demo-work-items.sql" relativeToChangelogFile="true"/>
+    <include file="0282-pslc-attempt-run.sql" relativeToChangelogFile="true"/>
+    <include file="0283-pslc-attempt-value.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

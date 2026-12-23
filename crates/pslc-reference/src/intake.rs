@@ -75,6 +75,9 @@ async fn accept(
         return error(StatusCode::FORBIDDEN, "source is not allowed on this stand");
     }
 
+    if let Err(reason) = crate::work_item::validate_demo_body(&request.body) {
+        return error(StatusCode::BAD_REQUEST, reason);
+    }
     let body = match serde_json::to_vec(&request.body) {
         Ok(body) => body,
         Err(_) => return error(StatusCode::BAD_REQUEST, "body is not serializable"),
@@ -106,6 +109,12 @@ async fn accept(
     if tx.commit().await.is_err() {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "database failure");
     }
+    if let Err(bind_error) = crate::work_item::bind_intake_item(&pool, id).await {
+        match bind_error {
+            crate::work_item::WorkItemError::InvalidEvent(reason) => return error(StatusCode::BAD_REQUEST, reason),
+            crate::work_item::WorkItemError::Database(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "database failure"),
+        }
+    }
     (
         status,
         Json(
@@ -130,12 +139,23 @@ async fn show(
     if !source.get::<bool, _>("allowed_stand") {
         return error(StatusCode::FORBIDDEN, "source is not allowed on this stand");
     }
-    match sqlx::query("SELECT id, status FROM pslc_intake_item WHERE id=$1 AND source_id=$2 AND organization_id=$3")
+    let intake_row = match sqlx::query("SELECT id, status FROM pslc_intake_item WHERE id=$1 AND source_id=$2 AND organization_id=$3")
         .bind(id).bind(source_id).bind(source.get::<Uuid, _>("organization_id")).fetch_optional(&pool).await {
-        Ok(Some(row)) => (StatusCode::OK, Json(serde_json::json!({"id":row.get::<Uuid,_>("id"),"source":source.get::<String,_>("name"),"organization_id":source.get::<Uuid,_>("organization_id"),"status":row.get::<String,_>("status")}))),
-        Ok(None) => error(StatusCode::NOT_FOUND, "work item was not found"),
-        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "database failure"),
+        Ok(Some(row)) => row,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "work item was not found"),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "database failure"),
+    };
+    if let Ok(Some(card)) = crate::work_item::get_work_item(&pool, id).await {
+        let mut value = serde_json::to_value(card).unwrap_or_else(|_| serde_json::json!({}));
+        if let serde_json::Value::Object(map) = &mut value {
+            map.insert("source".to_owned(), serde_json::json!(source.get::<String, _>("name")));
+        }
+        return (StatusCode::OK, Json(value));
     }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"id":intake_row.get::<Uuid,_>("id"),"source":source.get::<String,_>("name"),"organization_id":source.get::<Uuid,_>("organization_id"),"status":intake_row.get::<String,_>("status")})),
+    )
 }
 
 async fn authenticated_source(

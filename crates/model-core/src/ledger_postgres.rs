@@ -1,6 +1,6 @@
 //! The Postgres implementation of [`ModelLedger`]: the SQL of the ledger and of the circuit breaker of a deployment. It reads the `agent_run`
 //! row of a request's run (to check that the run, its owner and its deployment belong together) and writes the pause the breaker holds in
-//! `model_deployment_pause`; it knows no other table of the platform.
+//! `model_deployment_pause`. PSLC runs also enforce the shared budget pinned on the originating workflow.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -352,6 +352,54 @@ impl ModelLedger for PostgresModelLedger {
                 request_state: row.10, request_outcome: row.14, reserved_tokens: row.11, estimated_input_tokens: row.12, server_recorded_at: row.15,
             }, false)));
         }
+        let pslc_budget: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(
+            "SELECT attempt.request_id, instance.limits->>'model_tokens',
+                    instance.state = 'running' AND instance.context_expires_at > now()
+                    AND EXISTS (SELECT 1 FROM pslc_environment_access access
+                                 WHERE access.environment = instance.environment
+                                   AND access.allowed AND access.valid_until > now())
+               FROM pslc_workflow_attempt attempt
+               JOIN pslc_workflow_instance instance ON instance.id = attempt.instance_id
+              WHERE attempt.agent_run_id = $1",
+        )
+        .bind(request.agent_run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Error::Other(format!("failed to read PSLC model budget: {error}")))?;
+        let has_pslc_budget = pslc_budget.is_some();
+        if let Some((request_id, limit, eligible)) = pslc_budget {
+            if !eligible {
+                return Err(Error::Forbidden("PSLC attempt context or environment access has expired".into()));
+            }
+            let limit = limit.and_then(|value| value.parse::<i64>().ok()).filter(|value| *value > 0)
+                .ok_or_else(|| Error::InvalidInput("PSLC requires a positive model_tokens budget".into()))?;
+            if request.max_output_tokens.is_none() {
+                return Err(Error::InvalidInput("PSLC requires a model output token limit".into()));
+            }
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("pslc-attempt-budget:{request_id}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| Error::Other(error.to_string()))?;
+            let within_budget: bool = sqlx::query_scalar(
+                "SELECT count(*) FILTER (WHERE usage.request_state = 'unknown') = 0
+                   AND COALESCE(sum(CASE usage.request_state
+                       WHEN 'known' THEN usage.input_tokens::numeric + usage.output_tokens
+                       WHEN 'reserved' THEN usage.reserved_tokens END), 0) + $2::bigint <= $3::bigint
+                 FROM pslc_workflow_attempt attempt
+                 JOIN deployment_token_usage_event usage ON usage.agent_run_id = attempt.agent_run_id
+                 WHERE attempt.request_id = $1",
+            )
+            .bind(request_id)
+            .bind(reserved_tokens)
+            .bind(limit)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| Error::Other(format!("failed to calculate PSLC model capacity: {error}")))?;
+            if !within_budget {
+                return Ok(None);
+            }
+        }
         if let (Some(limit), Some(window)) = (token_limit, window_seconds) {
             let lower = chrono::Utc::now() - chrono::Duration::seconds(window);
             let output_cap = output_cap_or_zero(request.max_output_tokens);
@@ -369,7 +417,7 @@ impl ModelLedger for PostgresModelLedger {
                 return Ok(None);
             }
         }
-        let reservation = if token_limit.is_some() { reserved_tokens } else { 0 };
+        let reservation = if token_limit.is_some() || has_pslc_budget { reserved_tokens } else { 0 };
         let row: UsageRow = sqlx::query_as(
             "INSERT INTO deployment_token_usage_event (deployment_catalog_entity_id, repo_id, agent_run_id, request_key, origin, is_unknown, request_state, reserved_tokens, estimated_input_tokens, max_output_tokens, deployment_version, breaker_generation) \
              VALUES ($1, $2, $3, $4, $5, TRUE, 'reserved', $6, $7, $8, \

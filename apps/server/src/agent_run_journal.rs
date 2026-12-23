@@ -3,7 +3,7 @@
 //! The worker sends one entry at a time under the run's own grant. The server -- never the worker -- masks it, bounds it, puts
 //! the body in the BlobStore and records the index row. A retry of the same entry changes nothing.
 
-use crate::agent_runs::{authorize, get_owned};
+use crate::agent_runs::{authorize, authorize_run_lifecycle, get_owned};
 use crate::state::AppState;
 use auth::authz::Action;
 use axum::{
@@ -238,7 +238,7 @@ pub async fn put_entry(
     Json(request): Json<agent_controller_core::journal::JournalEntry>,
 ) -> Response {
     let repo_id = RepoId::new(id);
-    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+    let claims = match authorize_run_lifecycle(&state, &headers, repo_id, run_id, Action::Write).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };
@@ -369,7 +369,7 @@ pub async fn put_gap(
     Json(request): Json<agent_controller_core::journal::JournalGap>,
 ) -> Response {
     let repo_id = RepoId::new(id);
-    let claims = match authorize(&state, &headers, repo_id, Action::Write).await {
+    let claims = match authorize_run_lifecycle(&state, &headers, repo_id, run_id, Action::Write).await {
         Ok(claims) => claims,
         Err(response) => return response,
     };

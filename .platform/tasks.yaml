@@ -9,6 +9,29 @@ tasks:
     contexts: [ci/pslc/1_1]
     services: [postgres-vector]
     command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_1"]
+  - id: pslc-1-2
+    type: test
+    contexts: [ci/pslc/1_2]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "pslc_1_2"]
+  - id: pslc-2-1
+    type: test
+    contexts: [ci/pslc/2_1]
+    services: [postgres-vector]
+    command: ["sh", "-lc", "cargo test --locked -p server --test pslc_2_1 && cargo test --locked -p server --bin server pslc_dispatch_links_one_run_and_denies_adapter_write && cargo test --locked -p model-core --features admission --lib pslc_admission_keeps_unknown_usage_and_reserves_the_request_budget"]
+  - id: psdm-1-1
+    type: test
+    contexts: [ci/psdm/1_1]
+    command: ["python3", "-I", "-m", "unittest", "discover", "-s", "demo/lkk-demo", "-p", "test_*.py"]
+  - id: psdm-1-2
+    type: test
+    contexts: [ci/psdm/1_2]
+    command: ["python3", "-I", "-m", "unittest", "discover", "-s", "demo/lkk-demo", "-p", "target_api_test.py"]
+  - id: psdm-2-1
+    type: test
+    contexts: [ci/psdm/2_1]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "--test", "psdm_2_1"]
   - id: merge-target-continuity
     type: test
     services: [postgres-vector]
@@ -193,7 +216,8 @@ tasks:
   - id: ai-review-pipeline
     type: test
     contexts: [ci/managed-mr-ai-review-pipeline]
-    command: ["sh", "-lc", "unset OPENSSL_DIR OPENSSL_STATIC BZIP2_LIB_DIR BZIP2_INCLUDE_DIR BZIP2_STATIC; CC=gcc CXX=g++ CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS= ORT_LIB_PATH=/opt/onnxruntime ORT_SKIP_DOWNLOAD=1 cargo test --locked -p server ai_review_pipeline:: -- --nocapture"]
+    services: [postgres-vector]
+    command: ["cargo", "test", "--locked", "-p", "server", "ai_review_e2e_tests::", "--", "--nocapture", "--test-threads=1"]
   - id: reviewer-role
     type: test
     contexts: [ci/managed-mr-ai-reviewer-role]

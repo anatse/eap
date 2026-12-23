@@ -45,10 +45,6 @@ pub(super) fn routes() -> Router<AppState> {
             get(ai_review_admin::get_org_ai_review_data_policy)
                 .put(ai_review_admin::put_org_ai_review_data_policy),
         )
-        .route(
-            "/orgs/{id}/ai-review-processes/predefined-profiles",
-            post(ai_review_admin::install_ai_review_profile_presets),
-        )
         .route("/orgs/{id}/descendants", get(orgs::list_descendants))
         .route("/orgs/{id}/ancestors", get(orgs::list_ancestors))
         .route("/orgs/{id}/move", post(orgs::move_org))

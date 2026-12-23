@@ -836,6 +836,9 @@ pub async fn list_undispatched(State(state): State<AppState>, headers: HeaderMap
         Ok(claims) => claims,
         Err(response) => return response,
     };
+    if let Err(error) = crate::pslc_work_items::enqueue_attempts(&state, &claims).await {
+        return error_response(error);
+    }
     match offered_tasks(&state, &claims, UNDISPATCHED_GRACE_SECONDS).await {
         Ok(rows) => Json(rows).into_response(),
         Err(error) => error_response(Error::Other(error.to_string())),

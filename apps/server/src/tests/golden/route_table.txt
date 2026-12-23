@@ -81,6 +81,8 @@ GET /pat-identities -> 200 [application/json] [
 GET /pats -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /pats/agent-run-retention -> 401 [text/plain; charset=utf-8] missing Bearer token
 GET /product-process-executions/cancelling-work -> 200 [application/json] [
+GET /pslc/work-items -> 200 [application/json] [
+GET /pslc/work-items/{id} -> 404 [text/plain; charset=utf-8] work item not found
 GET /repos -> 200 [application/json] [
 GET /repos/{id} -> 404 [text/plain; charset=utf-8] repository <uuid>
 GET /repos/{id}/agent-activity -> 404 [text/plain; charset=utf-8] repository <uuid>
@@ -329,7 +331,7 @@ PUT /repos/{id}/agent-run-path-policy -> 422 [text/plain; charset=utf-8] Failed 
 PUT /repos/{id}/agent-runs/{run_id}/journal-state -> 404 [text/plain; charset=utf-8] repository <uuid>
 PUT /repos/{id}/agent-runs/{run_id}/journal/{seq} -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 PUT /repos/{id}/ai-review-processes -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
-PUT /repos/{id}/ai-review-rule -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
+PUT /repos/{id}/ai-review-rule -> 404 [text/plain; charset=utf-8] repository <uuid>
 PUT /repos/{id}/rework-limit -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 PUT /repos/{id}/validation-autostart -> 422 [text/plain; charset=utf-8] Failed to deserialize the JSON body into the target type: missing fiel
 PUT /repos/{id}/working-agreement/declaration -> 404 [text/plain; charset=utf-8] repository <uuid>
