@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
 pub struct AiReviewProcessResponse {
+    pub policy: metadata::ai_review::AiReviewProcessPolicy,
     pub preflight: Option<metadata::ai_review::AiReviewPreflight>,
     pub id: Uuid,
     pub tag: String,
@@ -105,6 +106,7 @@ fn process_json(
     inherited: bool,
 ) -> AiReviewProcessResponse {
     AiReviewProcessResponse {
+        policy: process.policy,
         preflight: process.preflight,
         id: process.id,
         tag: process.tag,
@@ -207,6 +209,7 @@ pub async fn put_ai_review_process(
         .clone()
         .unwrap_or_else(|| legacy_process_tree(&body.stages, body.supervisor_profile_id));
     let config = metadata::ai_review::AiReviewProcessConfig {
+        policy: body.policy,
         preflight: body.preflight,
         org_id: None,
         repo_id: Some(repo),
@@ -227,6 +230,8 @@ pub async fn put_ai_review_process(
 
 #[derive(Debug, Deserialize)]
 pub struct AiReviewProcessRequest {
+    #[serde(default)]
+    pub policy: metadata::ai_review::AiReviewProcessPolicy,
     #[serde(default)]
     pub preflight: Option<metadata::ai_review::AiReviewPreflight>,
     pub tag: String,
@@ -278,6 +283,7 @@ pub async fn put_org_ai_review_process(
         .clone()
         .unwrap_or_else(|| legacy_process_tree(&body.stages, body.supervisor_profile_id));
     let config = metadata::ai_review::AiReviewProcessConfig {
+        policy: body.policy,
         preflight: body.preflight,
         org_id: Some(id),
         repo_id: None,
@@ -1030,23 +1036,12 @@ async fn start_ai_review_run(
         ));
     }
     let rules = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
-            let deps = crate::ai_review_trigger::AiReviewTriggerDeps {
-                rules: &rules,
-                merge_requests: state.merge_requests.as_ref(),
-                git_backend: state.git_backend.as_ref(),
-                metadata: state.metadata.as_ref(),
-                organizations: state.organizations.as_ref(),
-                check_runs: state.check_runs.as_ref(),
-            };
-    let (selected_tag, process) =
-            match crate::ai_review_trigger::select_tagged_process(&deps, repo_id, &mr.tags).await {
-            Ok(Some((process, tag))) => (tag, process),
-                Ok(None) => {
-                    return error_response(Error::Conflict(
-                        "no configured AI review process matches the merge request tags".to_owned(),
-                    ));
-                }
-                Err(error) => return error_response(Error::Other(error)),
+    let (selected_tag, process) = match rules.select_process(repo_id, &mr.tags).await {
+        Ok(Some((process, tag))) => (tag, process),
+        Ok(None) => return error_response(Error::Conflict(
+            "no configured AI review process matches the merge request tags".to_owned(),
+        )),
+        Err(error) => return error_response(error),
     };
     let head = match resolve_branch_tip(
         state.git_backend.as_ref(),

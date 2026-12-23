@@ -70,7 +70,9 @@ const CURRENT_FINDINGS: &str = "
        AND finding.category = follow_up.category AND finding.normalized_title = follow_up.normalized_title
        AND comment.file_path = follow_up.file
     JOIN ai_review_generation generation ON generation.repo_id = review.repo_id AND generation.mr_id = mr.id
-    JOIN ai_review_rule rule ON rule.repo_id = review.repo_id
+    JOIN LATERAL (SELECT ai_review_current_process_policy(
+                 review.repo_id, mr.tags, review.process_id, review.process_version, review.selected_tag
+             ) AS config) policy ON true
     WHERE review.repo_id = $1 AND mr.id = $2
     AND follow_up.fix_task_id IS NOT DISTINCT FROM $4::uuid
     AND ($3::uuid IS NULL OR finding.comment_id = $3)
@@ -79,12 +81,7 @@ const CURRENT_FINDINGS: &str = "
     AND comment.category = 'issue' AND comment.review_state = 'open' AND finding.severity = 'critical'
     AND review.state = 'published' AND NOT review.dry_run
     AND generation.marker_present AND generation.generation = review.generation
-    AND rule.enabled AND rule.follow_up_tasks AND finding.category = ANY(rule.auto_fix_categories)
-    AND (
-        (rule.trigger_mode = 'title' AND review.process_id IS NULL AND mr.title ILIKE '%AI Review%')
-        OR
-        (rule.trigger_mode = 'tags' AND review.process_id IS NOT NULL AND review.selected_tag = ANY(mr.tags))
-    )
+    AND (policy.config->>'follow_up_tasks')::boolean AND (policy.config->'auto_fix_categories') ? finding.category
     AND review.id = (
         SELECT latest.id FROM ai_review_run latest
         WHERE latest.repo_id = $1 AND latest.mr_id = mr.id AND NOT latest.dry_run
@@ -92,7 +89,7 @@ const CURRENT_FINDINGS: &str = "
     )
     ORDER BY follow_up.created_at, comment.created_at, finding.comment_id
     FOR UPDATE OF follow_up
-    FOR SHARE OF mr, review, finding, comment, generation, rule";
+    FOR SHARE OF mr, review, finding, comment, generation";
 
 async fn admission_evidence(
     state: &AppState,
@@ -191,14 +188,16 @@ pub(crate) async fn reconcile(
         "SELECT DISTINCT review.mr_id, review.repo_id
          FROM ai_review_run review
          JOIN merge_request mr ON mr.id = review.mr_id
-         JOIN ai_review_rule rule ON rule.repo_id = review.repo_id
+         JOIN LATERAL (SELECT ai_review_current_process_policy(
+                 review.repo_id, mr.tags, review.process_id, review.process_version, review.selected_tag
+             ) AS config) policy ON true
          JOIN ai_review_finding finding ON finding.review_run_id = review.id
          JOIN commit_comment comment ON comment.id = finding.comment_id
          JOIN ai_review_follow_up follow_up ON follow_up.repo_id = review.repo_id AND follow_up.mr_id = mr.id
             AND follow_up.category = finding.category AND follow_up.normalized_title = finding.normalized_title
             AND follow_up.file = comment.file_path
          WHERE ($1::uuid IS NULL OR mr.id > $1) AND mr.status = 'open' AND NOT mr.is_draft
-           AND rule.enabled AND rule.follow_up_tasks AND finding.category = ANY(rule.auto_fix_categories)
+           AND (policy.config->>'follow_up_tasks')::boolean AND (policy.config->'auto_fix_categories') ? finding.category
            AND review.state = 'published' AND NOT review.dry_run AND follow_up.fix_task_id IS NULL
            AND comment.review_state = 'open'
            AND review.id = (

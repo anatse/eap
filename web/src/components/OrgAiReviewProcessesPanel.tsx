@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { getOrgAncestors, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, type AiReviewBlock, type AiReviewCondition, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
+import { getOrgAncestors, listCatalog, listOrgAiReviewProcesses, listRepoAiReviewProcesses, saveOrgAiReviewProcess, saveRepoAiReviewProcess, type AiReviewBlock, type AiReviewCategory, type AiReviewProcessPolicy, type AiReviewCondition, type AiReviewProcess, type AiReviewProcessStage, type CatalogEntity } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+
+const categories: AiReviewCategory[] = ["correctness", "security", "tests", "performance", "style", "other"];
+const emptyPolicy: AiReviewProcessPolicy = { follow_up_tasks: false, auto_fix_categories: [] };
 
 const emptyStage = (): AiReviewProcessStage => ({ profiles: [], mode: "parallel" });
 
@@ -12,6 +15,7 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   const [profiles, setProfiles] = useState<CatalogEntity[]>([]);
   const [supervisorProfiles, setSupervisorProfiles] = useState<CatalogEntity[]>([]);
   const [supervisorIds, setSupervisorIds] = useState<Set<string>>(new Set());
+  const [policy, setPolicy] = useState(emptyPolicy);
   const [tag, setTag] = useState("");
   const [preflightImage, setPreflightImage] = useState("");
   const [preflightTasks, setPreflightTasks] = useState("");
@@ -49,6 +53,7 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
   function edit(process?: AiReviewProcess) {
     setEditorOpen(true);
     setTag(process?.tag ?? "");
+    setPolicy(process?.policy ?? emptyPolicy);
     setPreflightImage(process?.preflight?.image ?? "");
     setPreflightTasks(process?.preflight?.tasks.join(", ") ?? "");
     setStages(process?.stages.map((stage) => ({ profiles: [...stage.profiles], mode: stage.mode })) ?? [emptyStage()]);
@@ -72,7 +77,7 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
       }
       const tasks = preflightTasks.split(",").map((id) => id.trim()).filter(Boolean);
       const preflight = tasks.length ? { image: preflightImage.trim(), tasks: [...new Set(tasks)] } : null;
-      const input = { tag: tag.trim(), stages: treeEditorOpen ? [] : stages, supervisor_profile_id: supervisor, tree, preflight };
+      const input = { policy, tag: tag.trim(), stages: treeEditorOpen ? [] : stages, supervisor_profile_id: supervisor, tree, preflight };
       const saved = repoId ? await saveRepoAiReviewProcess(repoId, input) : await saveOrgAiReviewProcess(orgId, input);
       setProcesses((current) => [...(current ?? []).filter((process) => process.tag !== saved.tag), saved].sort((left, right) => left.tag.localeCompare(right.tag)));
       setEditorOpen(false);
@@ -150,6 +155,10 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
         <article key={process.id} className="rounded-md border p-3" data-testid={`ai-review-process-${process.id}`}>
           <div className="flex items-center gap-3">
           <h3 className="font-mono text-sm font-semibold">{process.tag}</h3>
+          {process.policy?.follow_up_tasks && <p className="text-xs text-muted-foreground">
+            {t("org_ai_review.follow_up_tasks")}
+            {process.policy.auto_fix_categories.length > 0 && ` · ${process.policy.auto_fix_categories.map((category) => t(`org_ai_review.category.${category}`)).join(", ")}`}
+          </p>}
             <span className="text-xs text-muted-foreground">v{process.version} · {process.updated_by}</span>
             {process.inherited && <span className="text-xs text-muted-foreground">{t("org_ai_review.inherited_from", { orgId: process.org_id ?? "" })}</span>}
             <span className="text-xs text-muted-foreground">{t("org_ai_review.stage_count", { count: process.stages.length })}</span>
@@ -162,6 +171,24 @@ export function OrgAiReviewProcessesPanel({ orgId, repoId }: { orgId: string; re
       {editorOpen ? (
         <div className="flex flex-col gap-3 rounded-md border p-4" data-testid="ai-review-process-editor">
           <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.tag")}<Input value={tag} onChange={(event) => setTag(event.target.value)} /></label>
+          <label className="flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={policy.follow_up_tasks} onChange={(event) => setPolicy({ ...policy, follow_up_tasks: event.target.checked })} />
+            {t("org_ai_review.follow_up_tasks")}
+          </label>
+          <fieldset disabled={!policy.follow_up_tasks} className="flex flex-wrap gap-3 text-sm">
+            <legend>{t("org_ai_review.auto_fix_categories")}</legend>
+            {categories.map((category) => (
+              <label key={category} className="flex items-center gap-2">
+                <input type="checkbox" checked={policy.auto_fix_categories.includes(category)} onChange={(event) => setPolicy({
+                  ...policy,
+                  auto_fix_categories: event.target.checked
+                    ? [...policy.auto_fix_categories, category]
+                    : policy.auto_fix_categories.filter((value) => value !== category),
+                })} />
+                {t(`org_ai_review.category.${category}`)}
+              </label>
+            ))}
+          </fieldset>
           <label className="flex flex-col gap-1 text-xs font-medium">{t("org_ai_review.preflight_tasks")}
             <Input value={preflightTasks} onChange={(event) => setPreflightTasks(event.target.value)} />
           </label>
