@@ -20,6 +20,7 @@ import {
   appendConversationMessage,
   createConversationSession,
   listConversationEvents,
+  getConversationVersionContent,
   publishConversationVersion,
   deleteConversationSession,
   listQuestions,
@@ -625,35 +626,44 @@ function IntentFormationSection({ repoId, session, events, onPublished }: { repo
   const isIntent = session.mode === "intent";
   const hasPair = !!session.intent_sha && !!session.spec_sha;
 
-  // A reload must give the owner their exact published content back: the
-  // published texts live in the durable version_published provenance, so the
-  // draft is restored from it even when the pair (and an approval) exist.
-  // The published content shown is the one whose pair IS the session's
-  // current pair: an initial intent and an agent-prepared spec revision are
-  // different versions, and only the exact pair on screen is what approval
-  // and the worker see.
-  const published = events
-    ? [...events].reverse().find((e) => {
-        if (e.kind !== "provenance") return false;
-        const p = e.payload as { action?: string; intent_sha?: string; spec_sha?: string };
-        return p.action === "version_published" && p.intent_sha === session.intent_sha && p.spec_sha === session.spec_sha;
-      })
-    : undefined;
-  const publishedIntent = (published?.payload as { intent_text?: string } | undefined)?.intent_text ?? "";
+  // A reload must give the owner their exact published content back. The
+  // authoritative source is the server (it sees the whole event history --
+  // the publication may live far beyond the first events page), keyed by the
+  // CURRENT pair: locally kept text is never presented as the current
+  // version's content, and an agent-prepared version is a different version.
+  const [publishedContent, setPublishedContent] = useState<{ intent_text: string; specs: { capability: string; content: string }[] } | null>(null);
+  // While the pair is switching, the PREVIOUS pair's content is not shown:
+  // the view states it is loading instead of posing an old version as the
+  // current one. The editable text is kept across event arrivals -- only the
+  // server's authoritative content for a NEW pair replaces it.
+  const [publishedLoading, setPublishedLoading] = useState(false);
   const approvedNow = hasPair && session.version_approval?.approved_kind === "human";
-
   useEffect(() => {
-    if (restored || !isIntent || !events) return;
-    if (publishedIntent) setIntentText(publishedIntent);
-    else {
-      // A linked session carries the discussion over as a message; the draft
-      // starts from it instead of from an empty box.
-      const linked = [...events].reverse().find((e) => e.kind === "message" && (e.payload as { linked_context?: boolean }).linked_context);
-      const carried = (linked?.payload as { text?: string } | undefined)?.text;
-      if (carried) setIntentText(carried);
-    }
-    setRestored(true);
-  }, [events, isIntent, restored, publishedIntent]);
+    if (!isIntent || !hasPair) { setPublishedContent(null); setPublishedLoading(false); return; }
+    let stale = false;
+    setPublishedLoading(true);
+    getConversationVersionContent(repoId, session.id, session.intent_sha!, session.spec_sha!)
+      .then((content) => {
+        if (stale) return;
+        setPublishedContent(content);
+        // A genuinely new pair (not the same content re-read) becomes the
+        // draft; the editable text typed for the previous pair is not kept.
+        setIntentText(content?.intent_text ?? "");
+        setRestored(true);
+        setPublishedLoading(false);
+      })
+      .catch(() => { if (!stale) { setPublishedContent(null); setPublishedLoading(false); } });
+    return () => { stale = true; };
+  }, [repoId, isIntent, hasPair, session.intent_sha, session.spec_sha, session.id]);
+
+  // The carried discussion seeds the draft ONCE, before any publication --
+  // event arrivals never overwrite what the owner is typing.
+  useEffect(() => {
+    if (restored || !isIntent || !events || publishedContent) return;
+    const linked = [...events].reverse().find((e) => e.kind === "message" && (e.payload as { linked_context?: boolean }).linked_context);
+    const carried = (linked?.payload as { text?: string } | undefined)?.text;
+    if (carried) { setIntentText(carried); setRestored(true); }
+  }, [events, isIntent, restored, publishedContent]);
 
   async function startLinkedIntent() {
     setPending(true);
@@ -701,9 +711,9 @@ function IntentFormationSection({ repoId, session, events, onPublished }: { repo
     return (
       <div className="mb-3 flex flex-col gap-1 rounded-lg border p-3" data-testid="form-intent-published">
         <p className="text-xs text-muted-foreground">
-          {approvedNow ? t("repo_conversation_page.form_intent.approved") : t("repo_conversation_page.form_intent.awaiting")}
+          {publishedLoading ? t("repo_conversation_page.form_intent.loading") : approvedNow ? t("repo_conversation_page.form_intent.approved") : t("repo_conversation_page.form_intent.awaiting")}
         </p>
-        <p className="whitespace-pre-wrap text-sm" data-testid="form-intent-published-text">{publishedIntent || intentText}</p>
+        {!publishedLoading && <p className="whitespace-pre-wrap text-sm" data-testid="form-intent-published-text">{publishedContent?.intent_text ?? ""}</p>}
         <div>
           <Button variant="outline" size="sm" className="h-7 gap-1.5 text-xs" onClick={() => setEditing(true)} data-testid="form-intent-revise">
             {t("repo_conversation_page.form_intent.revise")}
@@ -715,7 +725,7 @@ function IntentFormationSection({ repoId, session, events, onPublished }: { repo
   }
   return (
     <div className="mb-3 flex flex-col gap-2 rounded-lg border p-3" data-testid="form-intent-draft">
-      <p className="text-xs text-muted-foreground">{publishedIntent ? t("repo_conversation_page.form_intent.restored") : t("repo_conversation_page.form_intent.hint")}</p>
+      <p className="text-xs text-muted-foreground">{publishedContent ? t("repo_conversation_page.form_intent.restored") : t("repo_conversation_page.form_intent.hint")}</p>
       {hasPair && <p className="text-xs text-amber-700 dark:text-amber-500">{t("repo_conversation_page.form_intent.invalidates")}</p>}
       <Textarea value={intentText} onChange={(e) => setIntentText(e.target.value)} placeholder={t("repo_conversation_page.form_intent.intent_placeholder")} rows={3} aria-label={t("repo_conversation_page.form_intent.intent_label")} data-testid="form-intent-text" />
       {localError && <p className="text-xs text-destructive">{localError}</p>}
