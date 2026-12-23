@@ -4241,6 +4241,16 @@ export async function publishConversationVersion(repoId: string, sessionId: stri
   await expectOk(res, "POST conversation version");
   return (await res.json()) as PublishVersionResult;
 }
+/// ITD-R01 (review round 4): the authoritative published content of the
+/// session's current pair, read by the server from the whole event history.
+/// The UI must never present locally kept text as the current version's
+/// content, and the publication may live far beyond the first events page.
+export async function getConversationVersionContent(repoId: string, sessionId: string, intentSha: string, specSha: string): Promise<{ intent_text: string; specs: { capability: string; content: string }[] } | null> {
+  const res = await apiFetch(`/repos/${repoId}/conversations/${sessionId}/version-content?intent_sha=${encodeURIComponent(intentSha)}&spec_sha=${encodeURIComponent(specSha)}`);
+  if (res.status === 404) return null;
+  await expectOk(res, "GET conversation version content");
+  return (await res.json()) as { intent_text: string; specs: { capability: string; content: string }[] };
+}
 
 /// `afterSequence`: the last sequence the caller already has -- omit (or
 /// 0) to read from the start. Used both for the initial load and for
