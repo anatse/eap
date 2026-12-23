@@ -6,7 +6,7 @@
 //! (a new head SHA). The work itself is a row in `ai_review_run`: the enqueue is
 //! idempotent on `(repo_id, mr_id, head_sha, generation)`, so a re-delivered
 //! event, a restart, or a concurrent delivery cannot create a second run, and
-//! the marker generation moves only on an absent→present title transition.
+//! generation moves only when the selected managed process changes.
 //!
 //! Nothing here publishes a review. It only decides whether the current state
 //! is worth reviewing and, when an older state stops being current (marker
@@ -33,10 +33,6 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// The marker a merge request title carries to opt into AI review. Matched
-/// case-insensitively; v1 has exactly one tag and no labels/commands (D1).
-pub(crate) const AI_REVIEW_TITLE_TAG: &str = "AI Review";
-
 const MAX_RETRIES: u32 = 5;
 const AI_REVIEW_TRIGGER_DLQ_TOPIC: &str = "ai-review-trigger.dlq";
 
@@ -49,12 +45,6 @@ pub(crate) struct AiReviewTriggerDeps<'a> {
     pub git_backend: &'a dyn GitBackend,
     pub metadata: &'a dyn MetadataRepository,
     pub organizations: &'a dyn OrganizationRepository,
-}
-
-pub(crate) fn title_carries_marker(title: &str) -> bool {
-    title
-        .to_ascii_lowercase()
-        .contains(&AI_REVIEW_TITLE_TAG.to_ascii_lowercase())
 }
 
 #[allow(clippy::panic, clippy::unwrap_used)] // Deliberate: unrecoverable consumer bootstrap failure -- see main.rs's own startup-panic sites for the same reasoning.
@@ -302,15 +292,6 @@ async fn apply(
     head_hint: Option<&str>,
 ) -> HandlerOutcome {
     let repo_id = mr.target_repo_id;
-    let rule = match deps.rules.get_rule(repo_id).await {
-        Ok(Some(rule)) if rule.enabled => rule,
-        Ok(_) => return cancel(deps, repo_id, mr.id, None).await,
-        Err(error) => {
-            return HandlerOutcome::Retry(format!(
-                "failed to read the AI review rule of repo {repo_id}: {error}"
-            ));
-        }
-    };
     if mr.source_repo_id != mr.target_repo_id {
         return HandlerOutcome::Handled;
     }
@@ -318,12 +299,7 @@ async fn apply(
         return cancel(deps, repo_id, mr.id, None).await;
     }
 
-    let (selected_tag, process) = match rule.trigger_mode {
-        AiReviewTriggerMode::Title => {
-            let active = title_carries_marker(&mr.title);
-            (active.then_some(AI_REVIEW_TITLE_TAG.to_owned()), None)
-        }
-        AiReviewTriggerMode::Tags => match select_tagged_process(deps, repo_id, &mr.tags).await {
+    let (selected_tag, process) = match select_tagged_process(deps, repo_id, &mr.tags).await {
             Ok(Some((process, tag))) => (Some(tag), Some(process)),
             Ok(None) => (None, None),
             Err(error) => {
@@ -332,7 +308,6 @@ async fn apply(
                     mr.id
                 ));
             }
-        },
     };
     let active = selected_tag.is_some();
     let process_id = process.as_ref().map(|process| process.id);
@@ -342,7 +317,7 @@ async fn apply(
         .observe_selection(metadata::AiReviewSelection {
             repo_id,
             mr_id: mr.id,
-            trigger_mode: rule.trigger_mode,
+            trigger_mode: AiReviewTriggerMode::Tags,
             selected_tag: selected_tag.as_deref(),
             process_id,
             process_version,
@@ -433,7 +408,7 @@ async fn apply(
         ));
     }
     if let Err(error) =
-        ai_review_check::queue(deps.check_runs, identity, mr, rule.trigger_mode).await
+        ai_review_check::queue(deps.check_runs, identity, mr, AiReviewTriggerMode::Tags).await
     {
         return HandlerOutcome::Retry(format!(
             "failed to publish the queued AI review check of merge request {}: {error}",

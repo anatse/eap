@@ -1,11 +1,6 @@
 //! `managed-mr-ai-review` task 2.3: the drain that turns a queued `ai_review_run` into a published
 //! summary.
 //!
-//! v1 executes a reviewer through the model gateway, not through a controller Job: the rule's
-//! model, focus and skills go into the prompt and the gateway accounts the call. This was chosen
-//! explicitly (D6 keeps the managed-role path for a later adapter); the executor boundary is
-//! [`AiReviewExecutor`], so that adapter replaces this one without touching the pipeline.
-//!
 //! The drain claims one run (`queued`, or a crashed `running`), re-reads the live merge request
 //! before spending any model call, runs the pipeline under its 10-minute/token-budget limits,
 //! validates the findings against the real diff and publishes through the 2.1 gate. A refusal
@@ -14,11 +9,8 @@
 
 use crate::ai_review_check::{Completion, Identity, complete as complete_check};
 use crate::ai_review_findings::validate_and_reject;
-use crate::ai_review_pipeline::{AiReviewExecutionError, AiReviewExecutor, AiReviewLimits, AiReviewSubject, run_review};
 use crate::ai_review_publish::{AiReviewPublishDeps, AiReviewPublishOutcome, publish_review};
-use crate::ai_review_trigger::title_carries_marker;
 use crate::merge_requests::resolve_branch_tip;
-use async_trait::async_trait;
 use common::{Error, RepoId};
 use git::{DiffLineKind, GitBackend, TreeDiff};
 use metadata::{
@@ -42,198 +34,6 @@ const DRAIN_IDLE: Duration = Duration::from_secs(10);
 /// call, this only keeps the render itself bounded.
 const DIFF_MAX_CHARS: usize = 200_000;
 
-/// The model gateway as an [`AiReviewExecutor`]: one non-streaming OpenAI-compatible request, the
-/// service token, and the gateway's own admission/accounting in front of the provider.
-pub(crate) struct GatewayAiReviewExecutor {
-    client: reqwest::Client,
-    base_url: String,
-    service_token: String,
-    pool: PgPool,
-}
-
-impl GatewayAiReviewExecutor {
-    pub(crate) fn new(
-        base_url: impl Into<String>,
-        service_token: impl Into<String>,
-        pool: PgPool,
-    ) -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            service_token: service_token.into(),
-            pool,
-        }
-    }
-}
-
-/// Resolves the deployment within the MR repository's organization and fails closed unless its
-/// provider and declared data region are allowed by that organization's current policy.
-pub(crate) async fn resolve_deployment(
-    pool: &PgPool,
-    repo_id: RepoId,
-    model: &str,
-) -> Result<(uuid::Uuid, uuid::Uuid, String), String> {
-    let org_id: Option<uuid::Uuid> =
-        sqlx::query_scalar("SELECT org_id FROM repository WHERE id = $1")
-            .bind(repo_id.as_uuid())
-            .fetch_optional(pool)
-            .await
-            .map_err(|error| format!("the review organization could not be read: {error}"))?
-            .flatten();
-    let org_id = org_id
-        .ok_or_else(|| "managed review requires an organization-owned repository".to_owned())?;
-    let deployment_id = uuid::Uuid::parse_str(model.trim()).ok();
-    let deployment: Option<(uuid::Uuid, serde_json::Value)> =
-        if let Some(deployment_id) = deployment_id {
-            sqlx::query_as(
-                "SELECT e.id, v.body FROM catalog_entity e \
-             JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
-             WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.id = $2",
-            )
-            .bind(org_id)
-            .bind(deployment_id)
-            .fetch_optional(pool)
-            .await
-        } else {
-            sqlx::query_as(
-                "SELECT e.id, v.body FROM catalog_entity e \
-             JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
-             WHERE e.org_id = $1 AND e.kind = 'deployment' AND e.slug = $2",
-            )
-            .bind(org_id)
-            .bind(model.trim())
-            .fetch_optional(pool)
-            .await
-        }
-        .map_err(|error| format!("the organization model catalog could not be read: {error}"))?;
-    let (deployment_id, deployment_body) = deployment.ok_or_else(|| {
-        "the selected review deployment does not belong to the repository organization".to_owned()
-    })?;
-    if deployment_body
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
-        return Err("the selected review deployment is disabled".to_owned());
-    }
-    let provider_slug = deployment_body
-        .get("provider")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "the review deployment has no provider".to_owned())?;
-    let provider: Option<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
-        "SELECT e.id, v.body FROM catalog_entity e \
-         JOIN catalog_entity_version v ON v.entity_id = e.id AND v.version = e.current_version \
-         WHERE e.org_id = $1 AND e.kind = 'provider' AND e.slug = $2",
-    )
-    .bind(org_id)
-    .bind(provider_slug)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| format!("the organization provider catalog could not be read: {error}"))?;
-    let (provider_id, provider_body) =
-        provider.ok_or_else(|| "the review provider is missing".to_owned())?;
-    if provider_body
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
-        return Err("the review provider is disabled".to_owned());
-    }
-    let region = provider_body
-        .get("data_residency")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "the review provider has no declared data residency".to_owned())?;
-    let policy: Option<(Vec<String>,)> =
-        sqlx::query_as("SELECT allowed_regions FROM ai_review_data_policy WHERE org_id = $1")
-            .bind(org_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|error| {
-                format!("the organization review policy could not be read: {error}")
-            })?;
-    let Some((allowed_regions,)) = policy else {
-        return Err("the organization has no AI review data policy".to_owned());
-    };
-    if !allowed_regions.iter().any(|allowed| allowed == region) {
-        return Err("the review provider data residency is not allowed".to_owned());
-    }
-    let provider_allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM ai_review_allowed_provider WHERE org_id = $1 AND provider_id = $2)",
-    )
-    .bind(org_id)
-    .bind(provider_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|error| format!("the organization review provider allowlist could not be read: {error}"))?;
-    if !provider_allowed {
-        return Err("the review provider is not allowed by the organization".to_owned());
-    }
-    Ok((deployment_id, provider_id, region.to_owned()))
-}
-
-#[async_trait]
-impl AiReviewExecutor for GatewayAiReviewExecutor {
-    async fn authorize(&self, repo_id: RepoId, model: &str) -> Result<(), String> {
-        resolve_deployment(&self.pool, repo_id, model)
-            .await
-            .map(|_| ())
-    }
-
-    async fn execute(
-        &self,
-        run_id: uuid::Uuid,
-        repo_id: RepoId,
-        request: &Value,
-        redacted_values: usize,
-    ) -> Result<String, AiReviewExecutionError> {
-        let model = request["model"].as_str().unwrap_or_default();
-        let (deployment_id, provider_id, data_residency) =
-            resolve_deployment(&self.pool, repo_id, model).await.map_err(|error| AiReviewExecutionError::temporary(error, None))?;
-        let audit_payload = serde_json::json!({
-            "run_id": run_id,
-            "repo_id": repo_id.as_uuid(),
-            "deployment_id": deployment_id,
-            "provider_id": provider_id,
-            "data_residency": data_residency,
-            "redacted_values": redacted_values,
-        });
-        sqlx::query("INSERT INTO audit_event (event_type, payload) VALUES ('managed-review-model-call', $1)")
-            .bind(audit_payload)
-            .execute(&self.pool)
-            .await
-            .map_err(|_| AiReviewExecutionError::permanent("the model-call audit could not be recorded; refusing the provider request"))?;
-        let origin = "ai_review";
-        let operation_id = uuid::Uuid::new_v4();
-        let response = self
-            .client
-            .post(format!("{}/v1/deployments/{deployment_id}/diagnostics/{operation_id}/{origin}/chat/completions", self.base_url))
-            .bearer_auth(&self.service_token)
-            .json(request)
-            .send()
-            .await
-            .map_err(|error| AiReviewExecutionError::temporary(format!("the model gateway could not be reached: {error}"), None))?;
-        let status = response.status();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| AiReviewExecutionError::temporary(format!("the model gateway answer is not JSON: {error}"), None))?;
-        if !status.is_success() {
-            return Err(AiReviewExecutionError::permanent(format!(
-                "the model gateway answered {status}: {}",
-                body.get("error").cloned().unwrap_or(Value::Null)
-            )));
-        }
-        body.get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("message"))
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| AiReviewExecutionError::permanent("the model gateway answer has no message content"))
-    }
-}
-
 pub(crate) struct AiReviewWorkerDeps<'a> {
     /// `None` drains every repository (production); a test names its own repository so parallel
     /// tests never steal each other's runs from the one shared database.
@@ -249,7 +49,6 @@ pub(crate) struct AiReviewWorkerDeps<'a> {
     pub follow_ups: &'a dyn AiReviewFollowUpRepository,
     pub check_runs: &'a dyn metadata::CheckRunRepository,
     pub branch_protection: &'a dyn metadata::BranchProtectionRepository,
-    pub executor: &'a dyn AiReviewExecutor,
     pub validation: Option<&'a agentgw::AgentGateway>,
     /// The separate permission D4 requires for follow-up tasks (the admin gate of the rule's own
     /// settings is that permission, so the drain passes `true`).
@@ -295,37 +94,41 @@ pub(crate) async fn drain_one(
     if dry_run {
         let mr = deps.merge_requests.get(run.mr_id).await?;
         if mr.target_repo_id != run.repo_id || mr.source_repo_id != run.repo_id {
-            return cancel(deps, &run, "the dry-run's merge request belongs to another repository").await;
-        }
-        let base = common::Oid::new(run.base_sha.clone())?;
-        let head = common::Oid::new(run.head_sha.clone())?;
-        let diff = match deps.git_backend.diff_tree(run.repo_id, base, head, git::DiffBudget::default()).await {
-            Ok(diff) => diff,
-            Err(error) => return fail(deps, &run, "unavailable", &format!("the saved diff cannot be read: {error}")).await,
-        };
-        return drain_managed_process(deps, &run, &mr, &diff, &render_diff(&diff), true).await;
-    }
-    let Some(rule) = deps.runs.get_rule(run.repo_id).await? else {
-        return cancel(deps, &run, "the repository has no AI review rule").await;
-    };
-    if !rule.enabled {
-        return cancel(deps, &run, "the AI review rule is disabled").await;
-    }
-    let models = rule
-        .reviewers
-        .iter()
-        .map(|reviewer| reviewer.model.as_str())
-        .chain(rule.synthesizer_model.iter().map(String::as_str));
-    for model in models {
-        if let Err(reason) = deps.executor.authorize(run.repo_id, model).await {
             return cancel(
                 deps,
                 &run,
-                &format!("the run is not admitted by the current provider policy: {reason}"),
+                "the dry-run's merge request belongs to another repository",
             )
             .await;
         }
+        let base = common::Oid::new(run.base_sha.clone())?;
+        let head = common::Oid::new(run.head_sha.clone())?;
+        let diff = match deps
+            .git_backend
+            .diff_tree(run.repo_id, base, head, git::DiffBudget::default())
+            .await
+        {
+            Ok(diff) => diff,
+            Err(error) => {
+                return fail(
+                    deps,
+                    &run,
+                    "unavailable",
+                    &format!("the saved diff cannot be read: {error}"),
+                )
+                .await;
     }
+    };
+        return drain_managed_process(deps, &run, &mr, &diff, &render_diff(&diff), true).await;
+    }
+    if run.process_id.is_none() || run.process_version.is_none() {
+            return cancel(
+                deps,
+                &run,
+            "the queued run has no pinned managed review process",
+            )
+            .await;
+        }
     let mr = deps.merge_requests.get(run.mr_id).await?;
     if mr.target_repo_id != run.repo_id {
         return cancel(
@@ -338,16 +141,7 @@ pub(crate) async fn drain_one(
     if mr.status != MergeRequestStatus::Open {
         return cancel(deps, &run, "the merge request is not open").await;
     }
-    match rule.trigger_mode {
-        AiReviewTriggerMode::Title if !title_carries_marker(&mr.title) => {
-            return cancel(
-                deps,
-                &run,
-                "the merge request title no longer carries the AI Review marker",
-            )
-            .await;
-        }
-        AiReviewTriggerMode::Tags if !mr.tags.iter().any(|tag| tag == &run.selected_tag) => {
+    if !mr.tags.iter().any(|tag| tag == &run.selected_tag) {
             return cancel(
                 deps,
                 &run,
@@ -355,8 +149,6 @@ pub(crate) async fn drain_one(
             )
             .await;
         }
-        _ => {}
-    }
     let source =
         match resolve_branch_tip(deps.git_backend, mr.source_repo_id, &mr.source_branch).await {
             Ok(oid) => oid,
@@ -423,79 +215,17 @@ pub(crate) async fn drain_one(
         .await
     {
         Ok(diff) => diff,
-        Err(error) => return fail(deps, &run, "unavailable", &format!("the diff cannot be read: {error}")).await,
-    };
-    let rendered = render_diff(&diff);
-    if rule.trigger_mode == AiReviewTriggerMode::Tags {
-        return drain_managed_process(deps, &run, &mr, &diff, &rendered, false).await;
-    }
-    let snapshot = load_review_snapshot(deps.pool, run.id).await?;
-
-    let subject = AiReviewSubject {
-        title: &snapshot.title,
-        description: &snapshot.description,
-        diff: &rendered,
-        language: snapshot.language,
-    };
-    let outcome = match run_review(
-        &rule,
-        run.id,
-        run.repo_id,
-        deps.executor,
-        &subject,
-        AiReviewLimits::production(Duration::from_secs(600)),
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(failure) => return fail(deps, &run, "incomplete", &failure.to_string()).await,
-    };
-    let reviewers: Vec<(i16, &str)> = outcome
-        .reviewers
-        .iter()
-        .map(|reviewer| (reviewer.position, reviewer.text.as_str()))
-        .collect();
-    let (findings, _rejected) = validate_and_reject(&reviewers, &diff, snapshot.language);
-    let publish_deps = AiReviewPublishDeps {
-        pool: deps.pool,
-        runs: deps.runs,
-        merge_requests: deps.merge_requests,
-        git_backend: deps.git_backend,
-        comments: deps.comments,
-        summaries: deps.summaries,
-        agent_tasks: deps.agent_tasks,
-        follow_ups: deps.follow_ups,
-    };
-    match publish_review(
-        &publish_deps,
-        run.id,
-        &mr.author_subject,
-        &findings,
-        deps.follow_up_allowed,
-        Some((if findings.is_empty() { "passed" } else { "findings" }, None)),
-        snapshot.language,
-    )
-    .await?
-    {
-        AiReviewPublishOutcome::Published(summary) => {
-            deps.runs
-                .set_run_state(
-                    run.id,
-                    Some(AiReviewRunState::Running),
-                    AiReviewRunState::Published,
+        Err(error) => {
+            return fail(
+                deps,
+                &run,
+                "unavailable",
+                &format!("the diff cannot be read: {error}"),
                 )
-                .await?;
-            complete_review_check(deps, &run, &mr, &findings, if findings.is_empty() { "passed" } else { "findings" }, None).await?;
-            Ok(AiReviewDrainOutcome::Published {
-                run_id: run.id,
-                comment_id: summary.comment_id,
-            })
-        },
-        AiReviewPublishOutcome::Refused { reason } => Ok(AiReviewDrainOutcome::Refused {
-            run_id: run.id,
-            reason,
-        }),
+            .await;
     }
+    };
+    drain_managed_process(deps, &run, &mr, &diff, &render_diff(&diff), false).await
 }
 
 // A queued execution is durable and deduplicated by review run, head and task.
@@ -509,23 +239,37 @@ async fn review_preflight(
         return Ok(Some(Vec::new()));
     };
     let Some(gateway) = deps.validation else {
-        return Ok(Some(vec![serde_json::json!({"status": "unavailable", "reason": "Validation executor is unavailable."})]));
+        return Ok(Some(vec![
+            serde_json::json!({"status": "unavailable", "reason": "Validation executor is unavailable."}),
+        ]));
     };
     let head = common::Oid::new(run.head_sha.clone())?;
     let executions = metadata::PostgresValidationExecutionRepository::new(deps.pool.clone());
     let mut results = Vec::with_capacity(preflight.tasks.len());
     let mut pending = false;
     for task in &preflight.tasks {
-        let start = gateway.start_review_validation(
-            run.repo_id, head.clone(), &preflight.image, &mr.author_subject, run.id, task,
-        ).await;
+        let start = gateway
+            .start_review_validation(
+                run.repo_id,
+                head.clone(),
+                &preflight.image,
+                &mr.author_subject,
+                run.id,
+                task,
+            )
+            .await;
         match start {
             Ok(start) => {
                 let execution = executions.get(start.execution_id).await?;
                 if execution.implementation_sha != run.head_sha {
-                    return Err(Error::Other("validation execution head differs from the review head".into()));
+                    return Err(Error::Other(
+                        "validation execution head differs from the review head".into(),
+                    ));
                 }
-                pending |= matches!(execution.status.as_str(), "queued" | "preparing" | "running" | "cancelling");
+                pending |= matches!(
+                    execution.status.as_str(),
+                    "queued" | "preparing" | "running" | "cancelling"
+                );
                 results.push(serde_json::json!({
                     "task_id": task, "status": execution.status, "execution_id": execution.id,
                 }));
@@ -535,7 +279,12 @@ async fn review_preflight(
                     "task_id": task, "status": "unavailable", "reason": error.message,
                 }));
             }
-            Err(error) => return Err(Error::Other(format!("could not queue review preflight: {}", error.message))),
+            Err(error) => {
+                return Err(Error::Other(format!(
+                    "could not queue review preflight: {}",
+                    error.message
+                )));
+            }
         }
     }
     Ok((!pending).then_some(results))
@@ -553,9 +302,13 @@ async fn drain_managed_process(
         "SELECT block_path, requested_at FROM ai_review_stage_retry
          WHERE run_id = $1 ORDER BY requested_at DESC LIMIT 1",
     )
-    .bind(run.id).fetch_optional(deps.pool).await
+    .bind(run.id)
+    .fetch_optional(deps.pool)
+    .await
     .map_err(|error| Error::Other(format!("failed to read the review retry deadline: {error}")))?;
-    let started_at = retry.as_ref().map_or(run.created_at, |(_, started)| *started);
+    let started_at = retry
+        .as_ref()
+        .map_or(run.created_at, |(_, started)| *started);
     if chrono::Utc::now() - started_at >= chrono::Duration::minutes(10) {
         return fail(
             deps,
@@ -638,10 +391,13 @@ async fn drain_managed_process(
         finding_counts.insert(stage_id, count);
     }
     let changed_paths: Vec<_> = diff.files.iter().map(|file| file.path.as_str()).collect();
-    let requirements = if let Some(saved) = snapshot.coverage.as_ref().and_then(|value| value.get("referenced_requirements")) {
-        serde_json::from_value(saved.clone()).map_err(|error| {
-            Error::Other(format!("invalid saved review requirements: {error}"))
-        })?
+    let requirements = if let Some(saved) = snapshot
+        .coverage
+        .as_ref()
+        .and_then(|value| value.get("referenced_requirements"))
+    {
+        serde_json::from_value(saved.clone())
+            .map_err(|error| Error::Other(format!("invalid saved review requirements: {error}")))?
     } else {
         let mut requirements = spec::requirement_ids_in(&snapshot.description);
         let task_spec: Option<String> = sqlx::query_scalar(
@@ -655,11 +411,17 @@ async fn drain_managed_process(
         .bind(run.repo_id.as_uuid())
         .fetch_optional(deps.pool)
         .await
-        .map_err(|error| Error::Other(format!("failed to read linked review requirements: {error}")))?;
+        .map_err(|error| {
+            Error::Other(format!(
+                "failed to read linked review requirements: {error}"
+            ))
+        })?;
         if let Some(task_spec) = task_spec {
             requirements.extend(spec::requirement_ids_in(&task_spec));
         }
-        for line in diff.files.iter()
+        for line in diff
+            .files
+            .iter()
             .flat_map(|file| &file.hunks)
             .flat_map(|hunk| &hunk.lines)
             .filter(|line| line.kind != DiffLineKind::Context)
@@ -682,9 +444,11 @@ async fn drain_managed_process(
             || serde_json::json!({ "status": "unavailable" }),
             |(status, conclusion)| serde_json::json!({ "status": status, "conclusion": conclusion }),
         );
-        sqlx::query("UPDATE ai_review_run
+        sqlx::query(
+            "UPDATE ai_review_run
                      SET mr_snapshot = COALESCE(mr_snapshot, '{}'::jsonb) || $2
-                     WHERE id = $1 AND (mr_snapshot->'coverage') IS NULL")
+                     WHERE id = $1 AND (mr_snapshot->'coverage') IS NULL",
+        )
             .bind(run.id)
             .bind(serde_json::json!({
                 "coverage": {
@@ -695,7 +459,8 @@ async fn drain_managed_process(
                     "traceability": traceability,
                 }
             }))
-            .execute(deps.pool).await
+        .execute(deps.pool)
+        .await
             .map_err(|error| Error::Other(format!("failed to persist review coverage: {error}")))?;
     }
     let context = metadata::AiReviewConditionContext {
@@ -728,7 +493,9 @@ async fn drain_managed_process(
     }
     let mut frontier = process.tree.execution_frontier(&selection, &block_states);
     if let Some((retry_path, _)) = &retry
-        && block_states.get(retry_path).is_some_and(|status| status == "pending" || status == "running")
+        && block_states
+            .get(retry_path)
+            .is_some_and(|status| status == "pending" || status == "running")
     {
         frontier.ready_paths.retain(|path| path == retry_path);
     }
@@ -799,7 +566,13 @@ async fn drain_managed_process(
         if after_batch.ready_paths.is_empty()
             && block_states.values().any(|status| status == "failed")
         {
-            return fail(deps, run, "incomplete", "the review still has a failed stage").await;
+            return fail(
+                deps,
+                run,
+                "incomplete",
+                "the review still has a failed stage",
+            )
+            .await;
         }
         deps.runs
             .set_run_state(
@@ -888,7 +661,14 @@ async fn drain_managed_process(
         &mr.author_subject,
         &findings,
         deps.follow_up_allowed,
-        Some((if findings.is_empty() { "passed" } else { "findings" }, None)),
+        Some((
+            if findings.is_empty() {
+                "passed"
+            } else {
+                "findings"
+            },
+            None,
+        )),
         snapshot.language,
     )
     .await?
@@ -911,7 +691,19 @@ async fn drain_managed_process(
                     AiReviewRunState::Published,
                 )
                 .await?;
-            complete_review_check(deps, run, mr, &findings, if findings.is_empty() { "passed" } else { "findings" }, None).await?;
+            complete_review_check(
+                deps,
+                run,
+                mr,
+                &findings,
+                if findings.is_empty() {
+                    "passed"
+                } else {
+                    "findings"
+                },
+                None,
+            )
+            .await?;
             Ok(AiReviewDrainOutcome::Published {
                 run_id: run.id,
                 comment_id: summary.comment_id,
@@ -935,14 +727,18 @@ struct ReviewMrSnapshot {
     language: metadata::AiReviewLanguage,
 }
 
-async fn load_review_snapshot(pool: &PgPool, run_id: uuid::Uuid) -> Result<ReviewMrSnapshot, Error> {
-    let snapshot: sqlx::types::Json<ReviewMrSnapshot> = sqlx::query_scalar(
-        "SELECT mr_snapshot FROM ai_review_run WHERE id = $1",
-    )
+async fn load_review_snapshot(
+    pool: &PgPool,
+    run_id: uuid::Uuid,
+) -> Result<ReviewMrSnapshot, Error> {
+    let snapshot: sqlx::types::Json<ReviewMrSnapshot> =
+        sqlx::query_scalar("SELECT mr_snapshot FROM ai_review_run WHERE id = $1")
     .bind(run_id)
     .fetch_one(pool)
     .await
-    .map_err(|error| Error::Other(format!("failed to read the review snapshot: {error}")))?;
+            .map_err(|error| {
+                Error::Other(format!("failed to read the review snapshot: {error}"))
+            })?;
     Ok(snapshot.0)
 }
 
@@ -1016,7 +812,10 @@ async fn run_managed_stage(
             },
         )
         .await?;
-        if matches!(task.status, AgentTaskStatus::Cancelled | AgentTaskStatus::Blocked) {
+        if matches!(
+            task.status,
+            AgentTaskStatus::Cancelled | AgentTaskStatus::Blocked
+        ) {
             return Ok(ManagedStageProgress::Failed);
         }
         if task.status != AgentTaskStatus::Done {
@@ -1059,7 +858,10 @@ async fn run_managed_stage(
         },
     )
     .await?;
-    if matches!(supervisor_task.status, AgentTaskStatus::Cancelled | AgentTaskStatus::Blocked) {
+    if matches!(
+        supervisor_task.status,
+        AgentTaskStatus::Cancelled | AgentTaskStatus::Blocked
+    ) {
         return Ok(ManagedStageProgress::Failed);
     }
     if supervisor_task.status != AgentTaskStatus::Done || supervisor.result_body.is_none() {
@@ -1199,12 +1001,6 @@ async fn complete_review_check(
     outcome: &str,
     reason: Option<&str>,
 ) -> Result<(), Error> {
-    let trigger_mode = deps
-        .runs
-        .get_rule(run.repo_id)
-        .await?
-        .map(|rule| rule.trigger_mode)
-        .unwrap_or(AiReviewTriggerMode::Title);
     let rules = deps
         .branch_protection
         .list_effective_rules(run.repo_id)
@@ -1219,7 +1015,7 @@ async fn complete_review_check(
         deps.check_runs,
         Identity::from(run),
         mr,
-        trigger_mode,
+        AiReviewTriggerMode::Tags,
         Completion {
             required,
             scenario_failures: &scenario_failures,
@@ -1237,7 +1033,11 @@ async fn cancel(
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
     deps.runs
-        .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Cancelled)
+        .set_run_state(
+            run.id,
+            Some(AiReviewRunState::Running),
+            AiReviewRunState::Cancelled,
+        )
         .await?;
     Ok(AiReviewDrainOutcome::Refused {
         run_id: run.id,
@@ -1251,8 +1051,13 @@ async fn fail(
     outcome: &str,
     reason: &str,
 ) -> Result<AiReviewDrainOutcome, Error> {
-    let changed = deps.runs
-        .set_run_state(run.id, Some(AiReviewRunState::Running), AiReviewRunState::Failed)
+    let changed = deps
+        .runs
+        .set_run_state(
+            run.id,
+            Some(AiReviewRunState::Running),
+            AiReviewRunState::Failed,
+        )
         .await?;
     let dry_run: bool = sqlx::query_scalar("SELECT dry_run FROM ai_review_run WHERE id = $1")
         .bind(run.id)
@@ -1323,8 +1128,7 @@ pub(crate) fn render_diff(diff: &TreeDiff) -> String {
     out
 }
 
-/// The production drain: one pass every idle interval, using the configured model gateway. Without
-/// a gateway no reviewer can run, so the task is not started at all (the runs wait in the queue).
+/// The production drain: dispatches the pinned managed process on each queued review run.
 pub(crate) fn spawn(state: crate::AppState, validation: agentgw::AgentGateway) {
     let fix_state = state.clone();
     tokio::spawn(async move {
@@ -1339,14 +1143,6 @@ pub(crate) fn spawn(state: crate::AppState, validation: agentgw::AgentGateway) {
             }
         }
     });
-    let Some(gateway) = state.model_gateway.clone() else {
-        return;
-    };
-    let executor = GatewayAiReviewExecutor::new(
-        gateway.base_url,
-        gateway.service_token,
-        state.db_pool.clone(),
-    );
     tokio::spawn(async move {
         loop {
             let runs = PostgresAiReviewRuleRepository::new(state.db_pool.clone());
@@ -1366,7 +1162,6 @@ pub(crate) fn spawn(state: crate::AppState, validation: agentgw::AgentGateway) {
                 follow_ups: &follow_ups,
                 check_runs: state.check_runs.as_ref(),
                 branch_protection: state.branch_protection.as_ref(),
-                executor: &executor,
                 validation: Some(&validation),
                 follow_up_allowed: true,
             };
@@ -1376,7 +1171,9 @@ pub(crate) fn spawn(state: crate::AppState, validation: agentgw::AgentGateway) {
                     tracing::info!(%run_id, "AI review dry-run completed")
                 }
                 Ok(AiReviewDrainOutcome::Published { run_id, comment_id }) => {
-                    if let Err(error) = crate::ai_review_fix::enqueue_published(&state, run_id).await {
+                    if let Err(error) =
+                        crate::ai_review_fix::enqueue_published(&state, run_id).await
+                    {
                         tracing::warn!(%run_id, %error, "published AI review fixes could not be enqueued");
                     }
                     tracing::info!(%run_id, %comment_id, "AI review run published")

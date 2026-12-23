@@ -2083,33 +2083,9 @@ export interface AiReviewRule {
   reviewers: AiReviewRuleReviewer[];
 }
 
-export interface AiReviewRuleReviewerInput {
-  model: string;
-  focus: string;
-  skills: string[];
-}
-
-export interface AiReviewRuleInput {
-  enabled: boolean;
-  trigger_mode: "title" | "tags";
-  sequence_mode: "sequential" | "parallel";
-  synthesizer_model: string | null;
-  token_budget: number | null;
-  follow_up_tasks: boolean;
-  reviewers: AiReviewRuleReviewerInput[];
-}
-
-/// `GET /repos/{id}/ai-review-rule` -- requires `read` on the repo. A
-/// repository with no rule answers the disabled default.
+/// Read-only export for historical repository-level review configuration.
 export async function getAiReviewRule(repoId: string): Promise<AiReviewRule> {
   const res = await expectOk(await apiFetch(`/repos/${repoId}/ai-review-rule`), "GET AI review rule");
-  return (await res.json()) as AiReviewRule;
-}
-
-/// `PUT /repos/{id}/ai-review-rule` -- requires `admin` on the repo.
-export async function saveAiReviewRule(repoId: string, rule: AiReviewRuleInput): Promise<AiReviewRule> {
-  const res = await apiMutate(`/repos/${repoId}/ai-review-rule`, "PUT", rule);
-  await expectOk(res, "PUT AI review rule");
   return (await res.json()) as AiReviewRule;
 }
 
@@ -2197,20 +2173,6 @@ export async function saveOrgAiReviewDataPolicy(orgId: string, policy: Pick<AiRe
   const res = await apiMutate(`/orgs/${orgId}/ai-review-data-policy`, "PUT", policy);
   await expectOk(res, "PUT organization AI review data policy");
   return (await res.json()) as AiReviewDataPolicy;
-}
-
-export interface AiReviewPresetProfile {
-  id: string;
-  slug: string;
-  display_name: string;
-  role: "reviewer" | "supervisor";
-  origin: "predefined";
-}
-
-export async function installOrgAiReviewProfilePresets(orgId: string): Promise<AiReviewPresetProfile[]> {
-  const res = await apiMutate(`/orgs/${orgId}/ai-review-processes/predefined-profiles`, "POST", {});
-  await expectOk(res, "POST organization AI review profile presets");
-  return (await res.json()) as AiReviewPresetProfile[];
 }
 
 export async function listRepoAiReviewProcesses(repoId: string): Promise<AiReviewProcess[]> {

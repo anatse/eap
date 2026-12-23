@@ -7,8 +7,9 @@
 //! and posts no second comment -- and the previous generation is marked stale exactly once, with a
 //! reply that tells its discussion about the replacement.
 
-use crate::ai_review_findings::{FindingSeverity, ValidatedFinding, fingerprint_token, normalize_title};
-use crate::ai_review_trigger::title_carries_marker;
+use crate::ai_review_findings::{
+    FindingSeverity, ValidatedFinding, fingerprint_token, normalize_title,
+};
 use crate::merge_requests::resolve_branch_tip;
 use common::Error;
 use git::GitBackend;
@@ -81,15 +82,14 @@ pub(crate) async fn publish_review(
     if mr.status != MergeRequestStatus::Open {
         return refuse(deps, &run, "the merge request is not open").await;
     }
-    if run.process_id.is_some() {
-        if !mr.tags.contains(&run.selected_tag) {
-            return refuse(deps, &run, "the selected AI review tag is no longer present").await;
+    if run.process_id.is_none() || run.process_version.is_none() {
+        return refuse(deps, &run, "the run has no pinned managed review process").await;
         }
-    } else if !title_carries_marker(&mr.title) {
+    if !mr.tags.contains(&run.selected_tag) {
         return refuse(
             deps,
             &run,
-            "the merge request title no longer carries the AI Review marker",
+            "the selected AI review tag is no longer present",
         )
         .await;
     }
@@ -102,13 +102,14 @@ pub(crate) async fn publish_review(
         )
         .await;
     }
-    if run.process_id.is_some() {
         let target = resolve_branch_tip(deps.git_backend, mr.target_repo_id, &mr.target_branch).await?;
-        let base = deps.git_backend.merge_base(mr.target_repo_id, target, head, None).await?;
+    let base = deps
+        .git_backend
+        .merge_base(mr.target_repo_id, target, head, None)
+        .await?;
         if base.as_str() != run.base_sha {
             return refuse(deps, &run, "the merge base moved since the review started").await;
         }
-    }
     if let Some(existing) = deps
         .summaries
         .get(AiReviewSummaryIdentity {
@@ -301,12 +302,11 @@ async fn publish_inline_comments(
             normalize_title(finding.identity_title())
         );
         let comment_id = deterministic_uuid(Uuid::NAMESPACE_OID, key.as_bytes());
-        let fingerprint = fingerprint_token(&finding.file, finding.category, finding.identity_title());
+        let fingerprint =
+            fingerprint_token(&finding.file, finding.category, finding.identity_title());
         let marker = format!(
             "<!-- ai-review-inline:g{}:{}:{} -->",
-            run.generation,
-            comment_id,
-            fingerprint,
+            run.generation, comment_id, fingerprint,
         );
         let body = format!(
             "**{}: {}**\n\n{}\n\nReviewers: {}\n{}",
@@ -543,13 +543,22 @@ pub(crate) fn render_summary(
         body.push('\n');
     }
     if selected.is_empty() {
-        body.push_str(text("No major or critical findings.\n", "Серьёзных и критических находок нет.\n"));
+        body.push_str(text(
+            "No major or critical findings.\n",
+            "Серьёзных и критических находок нет.\n",
+        ));
         return body;
     }
     if russian {
-        body.push_str(&format!("Находок, требующих внимания: {}\n\n", selected.len()));
+        body.push_str(&format!(
+            "Находок, требующих внимания: {}\n\n",
+            selected.len()
+        ));
     } else {
-        body.push_str(&format!("{} finding(s) need attention:\n\n", selected.len()));
+        body.push_str(&format!(
+            "{} finding(s) need attention:\n\n",
+            selected.len()
+        ));
     }
     for finding in selected {
         let anchor = match finding.line {
@@ -573,14 +582,19 @@ pub(crate) fn render_summary(
             .join(", ");
         body.push_str(&format!(
             "  {}: {provenance}; {}: {}\n",
-            text("reviewers", "ревьюеры"), text("category", "категория"), finding.category.as_str()
+            text("reviewers", "ревьюеры"),
+            text("category", "категория"),
+            finding.category.as_str()
         ));
         if let Some((_, _, _, task_id)) = tracked.iter().find(|(file, category, title, _)| {
             *file == finding.file
                 && *category == finding.category.as_str()
                 && *title == normalize_title(finding.identity_title())
         }) {
-            body.push_str(&format!("  {} `{task_id}`\n", text("tracked as task", "задача")));
+            body.push_str(&format!(
+                "  {} `{task_id}`\n",
+                text("tracked as task", "задача")
+            ));
         }
     }
     body
@@ -652,7 +666,10 @@ mod tests {
         )]);
 
         assert!(filter_dismissed_findings(std::slice::from_ref(&finding), &dismissed).is_empty());
-        assert_eq!(filter_dismissed_findings(std::slice::from_ref(&finding), &HashSet::new()), vec![finding]);
+        assert_eq!(
+            filter_dismissed_findings(std::slice::from_ref(&finding), &HashSet::new()),
+            vec![finding]
+        );
     }
 
     struct Fixture {
@@ -662,6 +679,8 @@ mod tests {
         mr: Uuid,
         head: String,
         base: String,
+        process_id: Uuid,
+        process_version: i32,
         _root: tempfile::TempDir,
     }
 
@@ -669,9 +688,69 @@ mod tests {
         let repo_root = tempfile::tempdir().expect("test operation succeeds");
         let state = crate::tests::test_state_real_db(repo_root.path()).await;
         let pool = state.db_pool.clone();
-        let (repo, disk) =
-            crate::tests::create_test_repo(&state, &format!("publish-{}", Uuid::new_v4().simple()))
-                .await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let org_id = common::OrgId::generate();
+        state
+            .organizations
+            .create_organization(
+                org_id,
+                None,
+                "Publish tests",
+                common::OrgSlug::new(format!("publish_{}", suffix)).expect("valid org slug"),
+            )
+            .await
+            .expect("test operation succeeds");
+        let repo = RepoId::generate();
+        state
+            .git_backend
+            .create_repo(repo)
+            .await
+            .expect("test operation succeeds");
+        let disk = state.storage.repo_dir(repo);
+        state
+            .metadata
+            .create_repository(
+                repo,
+                common::RepoPath::new(&format!("publish-{suffix}")).expect("valid repo path"),
+                Some(org_id.as_uuid()),
+                &disk.to_string_lossy(),
+            )
+            .await
+            .expect("test operation succeeds");
+        let profile = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO catalog_entity (org_id, kind, slug, current_version, created_by) \
+             VALUES ($1, 'profile', $2, 1, 'test') RETURNING id",
+        )
+        .bind(org_id.as_uuid())
+        .bind(format!("publish-reviewer-{}", Uuid::new_v4().simple()))
+        .fetch_one(&pool)
+        .await
+        .expect("test operation succeeds");
+        sqlx::query(
+            "INSERT INTO catalog_entity_version (entity_id, version, body, changed_by) \
+             VALUES ($1, 1, '{\"ready\":true}'::jsonb, 'test')",
+        )
+        .bind(profile)
+        .execute(&pool)
+        .await
+        .expect("test operation succeeds");
+        let tag = "managed-review";
+        let process = PostgresAiReviewRuleRepository::new(pool.clone())
+            .save_process(metadata::AiReviewProcessConfig {
+                preflight: None,
+                org_id: None,
+                repo_id: Some(repo),
+                tag: tag.to_owned(),
+                stages: vec![metadata::AiReviewProcessStage {
+                    profiles: vec![profile],
+                    mode: AiReviewSequenceMode::Parallel,
+                }],
+                tree: None,
+                supervisor_profile_id: profile,
+                updated_by: "test".to_owned(),
+            })
+            .await
+            .expect("test operation succeeds");
         crate::tests::seed_bare_repo(&disk).await;
         let main =
             crate::merge_requests::resolve_branch_tip(state.git_backend.as_ref(), repo, "main")
@@ -722,6 +801,24 @@ mod tests {
             )
             .await
             .expect("test operation succeeds");
+        state
+            .merge_requests
+            .update_fields_with_tags(mr, None, None, Some(&[tag.to_owned()]))
+            .await
+            .expect("test operation succeeds");
+        let rules = PostgresAiReviewRuleRepository::new(pool.clone());
+        rules
+            .observe_selection(metadata::AiReviewSelection {
+                repo_id: repo,
+                mr_id: mr,
+                trigger_mode: metadata::AiReviewTriggerMode::Tags,
+                selected_tag: Some(tag),
+                process_id: Some(process.id),
+                process_version: Some(process.version),
+                active: true,
+            })
+            .await
+            .expect("test operation succeeds");
         Fixture {
             state,
             pool,
@@ -729,11 +826,29 @@ mod tests {
             mr,
             head: head.to_string(),
             base: main.to_string(),
+            process_id: process.id,
+            process_version: process.version,
             _root: repo_root,
         }
     }
 
     impl Fixture {
+        async fn observe_process(&self, active: bool) -> i64 {
+            PostgresAiReviewRuleRepository::new(self.pool.clone())
+                .observe_selection(metadata::AiReviewSelection {
+                    repo_id: self.repo,
+                    mr_id: self.mr,
+                    trigger_mode: metadata::AiReviewTriggerMode::Tags,
+                    selected_tag: active.then_some("managed-review"),
+                    process_id: active.then_some(self.process_id),
+                    process_version: active.then_some(self.process_version),
+                    active,
+                })
+                .await
+                .expect("test operation succeeds")
+                .generation
+        }
+
         async fn run(&self, generation: i64) -> AiReviewRun {
             PostgresAiReviewRuleRepository::new(self.pool.clone())
                 .enqueue_run(metadata::NewAiReviewRun {
@@ -742,9 +857,9 @@ mod tests {
                     mr_id: self.mr,
                     head_sha: &self.head,
                     base_sha: &self.base,
-                    selected_tag: "AI Review",
-                    process_id: None,
-                    process_version: None,
+                    selected_tag: "managed-review",
+                    process_id: Some(self.process_id),
+                    process_version: Some(self.process_version),
                     generation,
                 })
                 .await
@@ -779,7 +894,15 @@ mod tests {
                 agent_tasks: self.state.agent_tasks.as_ref(),
                 follow_ups: &follow_ups,
             };
-            let outcome = publish_review(&deps, run.id, "ai-review", findings, follow_up_allowed, None, metadata::AiReviewLanguage::En)
+            let outcome = publish_review(
+                &deps,
+                run.id,
+                "ai-review",
+                findings,
+                follow_up_allowed,
+                None,
+                metadata::AiReviewLanguage::En,
+            )
                 .await
                 .expect("test operation succeeds");
             if matches!(outcome, AiReviewPublishOutcome::Published(_)) {
@@ -790,7 +913,7 @@ mod tests {
             outcome
         }
 
-        async fn enabled_rule(&self) {
+        async fn enable_follow_up_policy(&self) {
             PostgresAiReviewRuleRepository::new(self.pool.clone())
                 .save_rule(
                     self.repo,
@@ -854,10 +977,7 @@ mod tests {
     #[tokio::test]
     async fn the_summary_and_inline_comment_retry_without_duplicates() {
         let fixture = fixture("AI Review").await;
-        PostgresAiReviewRuleRepository::new(fixture.pool.clone())
-            .observe_title(fixture.repo, fixture.mr, true)
-            .await
-            .expect("test operation succeeds");
+        fixture.observe_process(true).await;
         let run = fixture.run(1).await;
         let findings = [
             finding(FindingSeverity::Critical, "A real problem", Some(5)),
@@ -919,30 +1039,69 @@ mod tests {
         use crate::ai_review_admin::record_ai_review_confirmation;
 
         let fixture = fixture("AI Review").await;
-        PostgresAiReviewRuleRepository::new(fixture.pool.clone())
-            .observe_title(fixture.repo, fixture.mr, true).await.unwrap();
+        fixture.observe_process(true).await;
         let run = fixture.run(1).await;
         let mut issue = finding(FindingSeverity::Critical, "A real problem", Some(5));
         issue.requirement_id = Some("REQ-CR-030".into());
         let summary = published_summary(fixture.publish(&run, &[issue]).await).unwrap();
-        let inline = fixture.comments().await.into_iter().find(|comment| comment.line.is_some()).unwrap();
+        let inline = fixture
+            .comments()
+            .await
+            .into_iter()
+            .find(|comment| comment.line.is_some())
+            .unwrap();
         assert!(matches!(
-            record_ai_review_confirmation(&fixture.state, fixture.repo, fixture.mr, summary.comment_id, "alice").await,
+            record_ai_review_confirmation(
+                &fixture.state,
+                fixture.repo,
+                fixture.mr,
+                summary.comment_id,
+                "alice"
+            )
+            .await,
             Err(Error::Conflict(_))
         ));
         for subject in ["alice", "bob"] {
-            record_ai_review_confirmation(&fixture.state, fixture.repo, fixture.mr, inline.id, subject)
-                .await.unwrap();
+            record_ai_review_confirmation(
+                &fixture.state,
+                fixture.repo,
+                fixture.mr,
+                inline.id,
+                subject,
+            )
+            .await
+            .unwrap();
         }
         let confirmation: (Uuid, String, String, String, String) = sqlx::query_as(
             "SELECT review_run_id, confirmed_by, category, severity, requirement_id
              FROM ai_review_finding WHERE comment_id = $1",
-        ).bind(inline.id).fetch_one(&fixture.pool).await.unwrap();
-        assert_eq!(confirmation, (run.id, "alice".into(), "correctness".into(), "critical".into(), "REQ-CR-030".into()));
+        )
+        .bind(inline.id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            confirmation,
+            (
+                run.id,
+                "alice".into(),
+                "correctness".into(),
+                "critical".into(),
+                "REQ-CR-030".into()
+            )
+        );
 
-        fixture.state.git_backend.update_ref(
-            fixture.repo, "refs/heads/main", Oid::new(fixture.base.clone()).unwrap(), Oid::new(fixture.head.clone()).unwrap(),
-        ).await.unwrap();
+        fixture
+            .state
+            .git_backend
+            .update_ref(
+                fixture.repo,
+                "refs/heads/main",
+                Oid::new(fixture.base.clone()).unwrap(),
+                Oid::new(fixture.head.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
         assert!(matches!(
             record_ai_review_confirmation(&fixture.state, fixture.repo, fixture.mr, inline.id, "alice").await,
             Err(Error::Conflict(reason)) if reason == "the review head or merge base has changed"
@@ -952,13 +1111,12 @@ mod tests {
     #[tokio::test]
     async fn a_human_dismissal_is_audited_and_suppresses_the_fingerprint_next_generation() {
         let fixture = fixture("AI Review").await;
-        PostgresAiReviewRuleRepository::new(fixture.pool.clone())
-            .observe_title(fixture.repo, fixture.mr, true)
-            .await
-            .expect("test operation succeeds");
+        fixture.observe_process(true).await;
         let finding = finding(FindingSeverity::Critical, "A real problem", Some(5));
         let first_run = fixture.run(1).await;
-        fixture.publish(&first_run, std::slice::from_ref(&finding)).await;
+        fixture
+            .publish(&first_run, std::slice::from_ref(&finding))
+            .await;
         let inline = fixture
             .comments()
             .await
@@ -988,7 +1146,10 @@ mod tests {
             .list_review_task_history(fixture.repo, inline.id)
             .await
             .expect("test operation succeeds");
-        assert_eq!(history.last().map(|event| event.to_state), Some(metadata::ReviewTaskState::Dismissed));
+        assert_eq!(
+            history.last().map(|event| event.to_state),
+            Some(metadata::ReviewTaskState::Dismissed)
+        );
 
         let second_run = fixture.run(2).await;
         let second = published_summary(
@@ -1004,22 +1165,25 @@ mod tests {
             .into_iter()
             .filter(|comment| comment.body.contains("<!-- ai-review-inline:"))
             .collect();
-        assert_eq!(inline_comments.len(), 1, "dismissal is retained and the finding is not republished");
-        assert_eq!(inline_comments[0].review_state, Some(metadata::ReviewTaskState::Dismissed));
+        assert_eq!(
+            inline_comments.len(),
+            1,
+            "dismissal is retained and the finding is not republished"
+        );
+        assert_eq!(
+            inline_comments[0].review_state,
+            Some(metadata::ReviewTaskState::Dismissed)
+        );
     }
 
     #[tokio::test]
-    async fn the_gate_reads_the_live_title_and_head_and_cancels_on_a_mismatch() {
+    async fn the_gate_reads_the_live_process_tag_and_head_and_cancels_on_a_mismatch() {
         let no_marker = fixture("AI Review").await;
-        PostgresAiReviewRuleRepository::new(no_marker.pool.clone())
-            .observe_title(no_marker.repo, no_marker.mr, true)
-            .await
-            .expect("test operation succeeds");
         let run = no_marker.run(1).await;
         no_marker
             .state
             .merge_requests
-            .update_fields(no_marker.mr, Some("Plain title, no tag"), None)
+            .update_fields_with_tags(no_marker.mr, None, None, Some(&[]))
             .await
             .expect("test operation succeeds");
         assert!(matches!(
@@ -1039,10 +1203,6 @@ mod tests {
         assert_eq!(state, AiReviewRunState::Cancelled);
 
         let moved = fixture("AI Review").await;
-        PostgresAiReviewRuleRepository::new(moved.pool.clone())
-            .observe_title(moved.repo, moved.mr, true)
-            .await
-            .expect("test operation succeeds");
         let run = moved.run(1).await;
         let tip = Oid::new(moved.head.clone()).expect("test operation succeeds");
         let tree = moved
@@ -1090,12 +1250,8 @@ mod tests {
     #[tokio::test]
     async fn a_new_generation_marks_the_old_summary_stale_once_and_replies_once() {
         let fixture = fixture("AI Review").await;
-        let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
         let summaries = PostgresAiReviewSummaryRepository::new(fixture.pool.clone());
-        rules
-            .observe_title(fixture.repo, fixture.mr, true)
-            .await
-            .expect("test operation succeeds");
+        fixture.observe_process(true).await;
         let first_run = fixture.run(1).await;
         let first = published_summary(
             fixture
@@ -1107,15 +1263,8 @@ mod tests {
         )
         .expect("the first generation publishes its summary");
 
-        rules
-            .observe_title(fixture.repo, fixture.mr, false)
-            .await
-            .expect("test operation succeeds");
-        let generation = rules
-            .observe_title(fixture.repo, fixture.mr, true)
-            .await
-            .expect("test operation succeeds")
-            .generation;
+        fixture.observe_process(false).await;
+        let generation = fixture.observe_process(true).await;
         assert_eq!(generation, 2);
         let second_run = fixture.run(generation).await;
         let second = published_summary(
@@ -1128,7 +1277,10 @@ mod tests {
         )
         .expect("the second generation publishes its summary");
         assert_ne!(first.comment_id, second.comment_id);
-        assert!(second.body.contains("Repeated problem"), "system-resolved feedback must not suppress a finding");
+        assert!(
+            second.body.contains("Repeated problem"),
+            "system-resolved feedback must not suppress a finding"
+        );
         let stale = summaries
             .get(AiReviewSummaryIdentity {
                 repo_id: fixture.repo,
@@ -1188,12 +1340,7 @@ mod tests {
     async fn follow_up_tasks_need_their_own_permission_are_critical_only_and_reuse_the_fingerprint()
     {
         let fixture = fixture("AI Review").await;
-        fixture.enabled_rule().await;
-        let rules = PostgresAiReviewRuleRepository::new(fixture.pool.clone());
-        rules
-            .observe_title(fixture.repo, fixture.mr, true)
-            .await
-            .expect("test operation succeeds");
+        fixture.enable_follow_up_policy().await;
         let critical = finding(FindingSeverity::Critical, "A critical problem", Some(4));
 
         let first_run = fixture.run(1).await;
@@ -1218,16 +1365,7 @@ mod tests {
 
         // The same finding on a later generation reuses the same task; the fingerprint has no SHA
         // or generation in it.
-        rules
-            .observe_title(fixture.repo, fixture.mr, false)
-            .await
-            .expect("test operation succeeds");
-        let generation = rules
-            .observe_title(fixture.repo, fixture.mr, true)
-            .await
-            .expect("test operation succeeds")
-            .generation;
-        let second_run = fixture.run(generation).await;
+        let second_run = fixture.run(2).await;
         let second = fixture
             .publish_with(&second_run, std::slice::from_ref(&critical), true)
             .await;
@@ -1248,16 +1386,7 @@ mod tests {
         assert_eq!(same.0, task_id.0);
 
         // Without the separate permission the rule's flag alone creates nothing.
-        rules
-            .observe_title(fixture.repo, fixture.mr, false)
-            .await
-            .expect("test operation succeeds");
-        let generation = rules
-            .observe_title(fixture.repo, fixture.mr, true)
-            .await
-            .expect("test operation succeeds")
-            .generation;
-        let third_run = fixture.run(generation).await;
+        let third_run = fixture.run(3).await;
         let third = fixture
             .publish_with(
                 &third_run,
