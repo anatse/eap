@@ -4222,10 +4222,24 @@ export async function listConversationSessions(repoId: string): Promise<Conversa
   return (await res.json()) as ConversationSessionInfo[];
 }
 
-export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent"; client_key?: string; spec_sha?: string; inherited_source?: { target_ref: string; source_ref: string; source_sha: string; source_path: string; source_change_id?: string } } = {}): Promise<ConversationSessionInfo> {
-  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode, client_key: options.client_key, spec_sha: options.spec_sha, inherited_source: options.inherited_source });
+export async function createConversationSession(repoId: string, options: { title?: string; mode?: "explore" | "intent"; client_key?: string; spec_sha?: string; linked_source_session_id?: string; inherited_source?: { target_ref: string; source_ref: string; source_sha: string; source_path: string; source_change_id?: string } } = {}): Promise<ConversationSessionInfo> {
+  const res = await apiMutate(`/repos/${repoId}/conversations`, "POST", { title: options.title?.trim() || undefined, mode: options.mode, client_key: options.client_key, spec_sha: options.spec_sha, linked_source_session_id: options.linked_source_session_id, inherited_source: options.inherited_source });
   await expectOk(res, "POST conversation session");
   return (await res.json()) as ConversationSessionInfo;
+}
+
+/// ITD-R01 (intent-to-delivery-short-path): the owner publishes the first
+/// intent/spec version of an intent session straight from the Conversation
+/// UI. The server computes the real content hashes (client SHAs are not
+/// accepted anywhere), stores the published texts in the provenance event so
+/// a page reload recovers them exactly, and does NOT approve anything — the
+/// person approves the exact pair through the usual conversation action.
+export interface PublishSpecFileInput { capability: string; content: string }
+export interface PublishVersionResult { intent_sha: string; spec_sha: string; inserted: boolean }
+export async function publishConversationVersion(repoId: string, sessionId: string, clientEventId: string, intentText: string, specs: PublishSpecFileInput[]): Promise<PublishVersionResult> {
+  const res = await apiMutate(`/repos/${repoId}/conversations/${sessionId}/publish-version`, "POST", { client_event_id: clientEventId, intent_text: intentText, specs });
+  await expectOk(res, "POST conversation version");
+  return (await res.json()) as PublishVersionResult;
 }
 
 /// `afterSequence`: the last sequence the caller already has -- omit (or
