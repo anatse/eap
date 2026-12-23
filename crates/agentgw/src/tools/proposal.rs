@@ -307,21 +307,52 @@ impl AgentGateway {
             .list_events(session.id, 0, 500)
             .await
             .map_err(Self::map_conversation_error)?;
-        let messages = events
+        // ITD-R01 (intent-to-delivery-short-path): an intent session linked to
+        // an exploration carries that research context into the proposal — the
+        // source session's messages are read through the durable
+        // `session_linked` provenance, oldest first, before the intent
+        // session's own dialogue.
+        let linked_source: Option<Uuid> = events
             .iter()
-            .filter(|event| event.kind == "message")
-            .filter_map(|event| {
-                let text = event
-                    .payload
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)?;
+            .rev()
+            .find(|event| {
+                event.kind == "provenance"
+                    && event.payload.get("action").and_then(serde_json::Value::as_str) == Some("session_linked")
+            })
+            .and_then(|event| event.payload.get("source_session_id").and_then(serde_json::Value::as_str))
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let mut messages: Vec<ProposalContextMessage> = Vec::new();
+        if let Some(source_session_id) = linked_source {
+            let source_events = conversations
+                .list_events(source_session_id, 0, 500)
+                .await
+                .map_err(Self::map_conversation_error)?;
+            messages.extend(source_events.iter().filter(|event| event.kind == "message").filter_map(|event| {
+                let text = event.payload.get("text").and_then(serde_json::Value::as_str)?;
                 Some(ProposalContextMessage {
                     sequence: event.sequence,
                     actor_subject: event.actor_subject.clone(),
-                    text: text.chars().take(4000).collect(),
+                    text: format!("[explore] {}", text.chars().take(4000).collect::<String>()),
                 })
-            })
-            .collect();
+            }));
+        }
+        messages.extend(
+            events
+                .iter()
+                .filter(|event| event.kind == "message")
+                .filter_map(|event| {
+                    let text = event
+                        .payload
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)?;
+                    Some(ProposalContextMessage {
+                        sequence: event.sequence,
+                        actor_subject: event.actor_subject.clone(),
+                        text: text.chars().take(4000).collect(),
+                    })
+                }),
+        );
+        let messages = messages;
         let published_payload: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT event.payload FROM conversation_event event
              WHERE event.session_id = $1
