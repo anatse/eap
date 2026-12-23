@@ -932,3 +932,115 @@ async fn an_agent_token_cannot_approve_a_version_and_only_a_human_approval_count
     sqlx::query("UPDATE conversation_version_approval SET approved_kind = NULL WHERE intent_sha = 'intent-v2'").execute(&pool).await.unwrap();
     assert!(!state.conversations.has_version_approval(session_id, "intent-v2", "spec-v2").await.unwrap(), "a row from before the kind was recorded does not count either -- the approval returns to a person");
 }
+
+/// intent-to-delivery-short-path REQ-ITD-001 (ITD-R01/D2): the owner forms the
+/// intent from the Conversation UI itself. The Explore source is checked
+/// before the linked Intent session is saved, the version pair plus its
+/// provenance land in one transaction, a repeated `client_event_id` never
+/// moves the current version, only a human publishes, and the existing
+/// approval gate stays shut until the exact pair is approved by a person.
+#[tokio::test]
+async fn the_owner_publishes_the_first_version_without_client_shas_and_only_a_human_publishes() {
+    let fixture = proposal_fixture(false).await;
+    let human = authenticated_as(&fixture.pool, &fixture.subject).await;
+    let repo = fixture.repo_id;
+
+    // The research context lives in an exploration.
+    let (_, explore) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({"title": "Research"})).await;
+    let explore_id = explore["id"].as_str().unwrap().to_owned();
+
+    // A link requires an intent session; an explore session cannot be linked.
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({"linked_source_session_id": explore_id})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a linked source only makes sense for an intent session");
+
+    // ITD-R01: the action starts a LINKED intent session; the source keeps its mode.
+    let (status, linked) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({"mode": "intent", "title": "Greeting", "linked_source_session_id": explore_id})).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    let intent_id = linked["id"].as_str().unwrap().to_owned();
+    assert_eq!(linked["mode"].as_str(), Some("intent"));
+    let (_, source) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{explore_id}")).await;
+    assert_eq!(source["mode"].as_str(), Some("explore"), "the exploration keeps its mode");
+    let (_, events) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/events")).await;
+    assert!(events.to_string().contains("session_linked"), "the link provenance is durable: {events}");
+
+    // Only an exploration can be linked as the source.
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations"), serde_json::json!({"mode": "intent", "linked_source_session_id": intent_id})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "an intent session is not a research source");
+
+    // A stranger's exploration is not found, so not linked either.
+    let other = format!("other-{}", Uuid::new_v4().simple());
+    bind_and_invalidate(&fixture.state, common::OrgId::new(sqlx::query_scalar::<_, Uuid>("SELECT org_id FROM repository WHERE id = $1").bind(repo.as_uuid()).fetch_one(&fixture.pool).await.unwrap()), &other, metadata::Role::Developer, metadata::Effect::Allow).await;
+    let stranger = authenticated_as(&fixture.pool, &other).await;
+    let (status, _) = post_json_as(&fixture.app, Some(&stranger), &format!("/repos/{repo}/conversations"), serde_json::json!({"mode": "intent", "linked_source_session_id": explore_id})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another person's session is not a source");
+
+    // The owner publishes the first version: the server, never the client, names the SHAs.
+    let publish_uri = format!("/repos/{repo}/conversations/{intent_id}/publish-version");
+    let body = serde_json::json!({"client_event_id": "pv-1", "intent_text": "Add a greeting command", "specs": [{"capability": "demo", "content": "# Demo\n\nPrint ci/demo/greeting."}]});
+    let (status, published) = post_json_as(&fixture.app, Some(&human), &publish_uri, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    assert_eq!(published["inserted"].as_bool(), Some(true), "{published}");
+    let intent_sha = published["intent_sha"].as_str().unwrap().to_owned();
+    let spec_sha = published["spec_sha"].as_str().unwrap().to_owned();
+    use sha2::Digest as _;
+    let expected_intent = sha2::Sha256::digest(body["intent_text"].as_str().unwrap().as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(intent_sha, expected_intent, "the hash is the real content hash, computed server-side");
+
+    // The pair is the session's current one, and the page reload recovers the
+    // exact published content from the durable provenance event.
+    let (_, session) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}")).await;
+    assert_eq!((session["intent_sha"].as_str(), session["spec_sha"].as_str()), (Some(intent_sha.as_str()), Some(spec_sha.as_str())));
+    let (_, events) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/events")).await;
+    let provenance = events.as_array().unwrap().iter().find(|e| e["payload"]["action"] == serde_json::json!("version_published")).expect("the publication provenance is in the log");
+    assert_eq!(provenance["payload"]["action"].as_str(), Some("version_published"));
+    assert_eq!(provenance["payload"]["intent_text"].as_str(), Some("Add a greeting command"), "the exact content survives a reload: {provenance}");
+    assert!(provenance["payload"]["specs"].is_array());
+
+    // An agent token may not publish the owner's version, and records nothing.
+    let agent_token = auth::pat::create_agent(&fixture.pool, &fixture.subject, "publish test agent", None).await.unwrap();
+    let agent_basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{}", agent_token.token)));
+    let (status, refused) = post_json_as(&fixture.app, Some(&agent_basic), &publish_uri, serde_json::json!({"client_event_id": "pv-agent", "intent_text": "hijack"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+
+    // A stranger may not publish into someone else's session.
+    let (status, _) = post_json_as(&fixture.app, Some(&stranger), &publish_uri, serde_json::json!({"client_event_id": "pv-stranger", "intent_text": "mine now"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another person's intent session is not found");
+
+    // No approval yet: the existing gate stays shut on the published pair.
+    let (status, pr_body) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/proposal-request"), serde_json::json!({"client_event_id": "pr-1", "instruction": "Write the proposal"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the published version is not approved yet: {pr_body}");
+
+    // Repeating the same client_event_id with the same content is idempotent:
+    // the stored pair comes back and the current version does not move.
+    let (status, again) = post_json_as(&fixture.app, Some(&human), &publish_uri, body.clone()).await;
+    assert_eq!((status, again["inserted"].as_bool(), again["intent_sha"].as_str()), (StatusCode::OK, Some(false), Some(intent_sha.as_str())), "{again}");
+
+    // The same client_event_id with different content is a conflict, and the
+    // session's current version is untouched by the refused call.
+    let mut different = body.clone();
+    different["intent_text"] = serde_json::json!("A different intent");
+    let (status, conflict) = post_json_as(&fixture.app, Some(&human), &publish_uri, different).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    let (_, session) = get_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}")).await;
+    assert_eq!(session["intent_sha"].as_str(), Some(intent_sha.as_str()), "a refused republication leaves the version alone");
+
+    // The person approves the exact pair through the usual action, and the
+    // existing gate opens.
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/actions"), serde_json::json!({"client_event_id": "a-1", "action": "approval", "intent_sha": intent_sha, "spec_sha": spec_sha})).await;
+    assert!(status.is_success(), "the owner approves the exact pair: {status}");
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/proposal-request"), serde_json::json!({"client_event_id": "pr-2", "instruction": "Write the proposal"})).await;
+    assert_eq!(status, StatusCode::CREATED, "the approved version carries the proposal request");
+
+    // Changing the approved version invalidates the approval: a new
+    // publication leaves the old approval standing but no longer matching, so
+    // the gate shuts again until a person approves the new pair.
+    let (status, republished) = post_json_as(&fixture.app, Some(&human), &publish_uri, serde_json::json!({"client_event_id": "pv-2", "intent_text": "Add a greeting command, revised", "specs": [{"capability": "demo", "content": "# Demo\n\nPrint ci/demo/greeting, revised."}]})).await;
+    assert_eq!(status, StatusCode::OK, "{republished}");
+    let new_intent_sha = republished["intent_sha"].as_str().unwrap().to_owned();
+    assert_ne!(new_intent_sha, intent_sha);
+    let approved_old: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM conversation_version_approval WHERE session_id = $1 AND intent_sha = $2 AND spec_sha = $3 AND approved_kind = 'human')")
+        .bind(Uuid::parse_str(&intent_id).unwrap()).bind(&intent_sha).bind(&spec_sha).fetch_one(&fixture.pool).await.unwrap();
+    assert!(approved_old, "the old approval stands in the record");
+    let (status, _) = post_json_as(&fixture.app, Some(&human), &format!("/repos/{repo}/conversations/{intent_id}/proposal-request"), serde_json::json!({"client_event_id": "pr-3", "instruction": "Write the proposal"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an approval of an older version does not carry after an edit");
+}
