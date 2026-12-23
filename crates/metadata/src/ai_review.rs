@@ -633,6 +633,7 @@ pub struct AiReviewPreflight {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewProcess {
+    pub policy: AiReviewProcessPolicy,
     pub preflight: Option<AiReviewPreflight>,
     pub id: Uuid,
     pub org_id: Option<Uuid>,
@@ -648,6 +649,7 @@ pub struct AiReviewProcess {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiReviewProcessConfig {
+    pub policy: AiReviewProcessPolicy,
     pub preflight: Option<AiReviewPreflight>,
     pub org_id: Option<Uuid>,
     pub repo_id: Option<RepoId>,
@@ -656,6 +658,13 @@ pub struct AiReviewProcessConfig {
     pub tree: Option<AiReviewBlock>,
     pub supervisor_profile_id: Uuid,
     pub updated_by: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiReviewProcessPolicy {
+    pub follow_up_tasks: bool,
+    pub auto_fix_categories: Vec<AiReviewFindingCategory>,
 }
 
 /// Which user-controlled signal opts a merge request into AI review.
@@ -933,6 +942,8 @@ pub trait AiReviewRuleRepository: Send + Sync {
         repo_id: Option<RepoId>,
     ) -> Result<Vec<AiReviewProcess>>;
     async fn save_process(&self, config: AiReviewProcessConfig) -> Result<AiReviewProcess>;
+    async fn select_process(&self, repo_id: RepoId, tags: &[String]) -> Result<Option<(AiReviewProcess, String)>>;
+
     async fn get_process_version(&self, id: Uuid, version: i32) -> Result<Option<AiReviewProcess>>;
     /// `None` means the repository has no configured rule — the default,
     /// disabled state.
@@ -1471,6 +1482,12 @@ async fn cancel_managed_review_tasks(conn: &mut sqlx::PgConnection, run_ids: &[U
     crate::agent_task::cancel_review_tasks(conn, &task_ids).await
 }
 
+fn read_process_policy(config: &serde_json::Value) -> Result<AiReviewProcessPolicy> {
+    config.get("policy").cloned().map(serde_json::from_value).transpose()
+        .map(|policy| policy.unwrap_or_default())
+        .map_err(|error| Error::Other(format!("invalid AI review process policy: {error}")))
+}
+
 #[async_trait]
 impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
     async fn list_processes(
@@ -1479,7 +1496,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         repo_id: Option<RepoId>,
     ) -> Result<Vec<AiReviewProcess>> {
         let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, String, serde_json::Value, serde_json::Value, Uuid, i32, String, DateTime<Utc>, Option<serde_json::Value>)> =
-            sqlx::query_as("SELECT id, org_id, repo_id, tag, stages, tree, supervisor_profile_id, version, updated_by, updated_at  , (SELECT h.config->'preflight' FROM ai_review_process_history h WHERE h.process_id = ai_review_process.id AND h.version = ai_review_process.version) FROM ai_review_process WHERE ($1::uuid IS NULL OR org_id = $1) AND ($2::uuid IS NULL OR repo_id = $2) ORDER BY tag")
+            sqlx::query_as("SELECT id, org_id, repo_id, tag, stages, tree, supervisor_profile_id, version, updated_by, updated_at  , (SELECT h.config FROM ai_review_process_history h WHERE h.process_id = ai_review_process.id AND h.version = ai_review_process.version) FROM ai_review_process WHERE ($1::uuid IS NULL OR org_id = $1) AND ($2::uuid IS NULL OR repo_id = $2) ORDER BY tag")
                 .bind(org_id).bind(repo_id.map(|id| id.as_uuid())).fetch_all(&self.pool).await.map_err(|e| Error::Other(e.to_string()))?;
         rows.into_iter()
             .map(
@@ -1494,16 +1511,18 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                     version,
                     updated_by,
                     updated_at,
-                    preflight,
+                    history,
                 )| {
                     let stages = serde_json::from_value(stages).map_err(|e| {
                         Error::Other(format!("invalid stored AI review stages: {e}"))
                     })?;
                     let tree: AiReviewBlock = serde_json::from_value(tree)
                         .map_err(|e| Error::Other(format!("invalid stored AI review tree: {e}")))?;
-                    let preflight = serde_json::from_value(preflight.unwrap_or_default())
+                    let history = history.unwrap_or_default();
+                    let preflight = serde_json::from_value(history["preflight"].clone())
                         .map_err(|error| Error::Other(format!("invalid AI review preflight history: {error}")))?;
                     Ok(AiReviewProcess {
+                        policy: read_process_policy(&history)?,
                         preflight,
                         id,
                         org_id,
@@ -1519,6 +1538,19 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
                 },
             )
             .collect()
+    }
+
+    async fn select_process(&self, repo_id: RepoId, tags: &[String]) -> Result<Option<(AiReviewProcess, String)>> {
+        let selected: Option<(Uuid, i32, String)> = sqlx::query_as(
+            "SELECT * FROM ai_review_selected_process($1, $2)",
+        )
+        .bind(repo_id.as_uuid())
+        .bind(tags)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| Error::Other(error.to_string()))?;
+        let Some((id, version, tag)) = selected else { return Ok(None); };
+        self.get_process_version(id, version).await.map(|process| process.map(|process| (process, tag)))
     }
 
     async fn get_process_version(&self, id: Uuid, version: i32) -> Result<Option<AiReviewProcess>> {
@@ -1563,6 +1595,7 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
         let preflight = serde_json::from_value(config.get("preflight").cloned().unwrap_or_default())
             .map_err(|error| Error::Other(format!("invalid AI review preflight history: {error}")))?;
         Ok(Some(AiReviewProcess {
+            policy: read_process_policy(&config)?,
             preflight,
             id,
             org_id: uuid_field("org_id")?,
@@ -1652,12 +1685,13 @@ impl AiReviewRuleRepository for PostgresAiReviewRuleRepository {
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| Error::Other(e.to_string()))?;
-        let history_config = serde_json::json!({"tag": &row.3, "org_id": row.1, "repo_id": row.2, "stages": &row.4, "tree": &tree_value, "supervisor_profile_id": row.5, "preflight": &config.preflight});
+        let history_config = serde_json::json!({"tag": &row.3, "org_id": row.1, "repo_id": row.2, "stages": &row.4, "tree": &tree_value, "supervisor_profile_id": row.5, "preflight": &config.preflight, "policy": &config.policy});
         sqlx::query("INSERT INTO ai_review_process_history (process_id, version, config, changed_by) VALUES ($1, $2, $3, $4)")
             .bind(row.0).bind(row.6).bind(history_config).bind(&config.updated_by).execute(&mut *tx).await.map_err(|e| Error::Other(e.to_string()))?;
         tx.commit().await.map_err(|e| Error::Other(e.to_string()))?;
         let stages = serde_json::from_value(row.4).map_err(|e| Error::Other(e.to_string()))?;
         Ok(AiReviewProcess {
+            policy: config.policy,
             preflight: config.preflight,
             id: row.0,
             org_id: row.1,
@@ -2925,6 +2959,10 @@ mod tests {
         let repo = PostgresAiReviewRuleRepository::new(pool.clone());
         let saved = repo
             .save_process(AiReviewProcessConfig {
+                policy: AiReviewProcessPolicy {
+                    follow_up_tasks: true,
+                    auto_fix_categories: vec![AiReviewFindingCategory::Correctness],
+                },
                 preflight: Some(AiReviewPreflight {
                     image: "validation-image".into(),
                     tasks: vec!["lint".into(), "trace".into()],
@@ -2952,8 +2990,20 @@ mod tests {
             repo.list_processes(Some(org_id), None).await.unwrap(),
             vec![saved.clone()]
         );
+        let tags = vec![saved.tag.clone()];
+        let current_policy = |version| {
+            sqlx::query_scalar::<_, Option<serde_json::Value>>(
+                "SELECT ai_review_current_process_policy($1, $2, $3, $4, $5)",
+            )
+            .bind(repo_id.as_uuid()).bind(&tags).bind(saved.id).bind(version).bind(&saved.tag)
+            .fetch_one(&pool)
+        };
+        assert_eq!(current_policy(saved.version).await.unwrap().unwrap(), serde_json::json!({
+            "follow_up_tasks": true, "auto_fix_categories": ["correctness"]
+        }));
         let updated = repo
             .save_process(AiReviewProcessConfig {
+                policy: Default::default(),
                 preflight: None,
                 org_id: Some(org_id),
                 repo_id: None,
@@ -2976,6 +3026,10 @@ mod tests {
         assert!(updated.preflight.is_none());
         let pinned = repo.get_process_version(saved.id, saved.version).await.unwrap().unwrap();
         assert_eq!(pinned.preflight, saved.preflight);
+        assert_eq!(pinned.policy, saved.policy);
+        assert!(current_policy(saved.version).await.unwrap().is_none());
+        assert_eq!(updated.policy, AiReviewProcessPolicy::default());
+
 
         assert_eq!(updated.updated_by, "editor");
         assert_eq!(
@@ -3006,5 +3060,41 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        // Exercise the registered migration against legacy rows inserted after test setup.
+        // All DDL and data changes remain inside the test transaction.
+        let unconfigured = make_repo(&pool).await;
+        let disabled = make_repo(&pool).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("UPDATE repository SET org_id = $2 WHERE id = $1")
+            .bind(disabled.as_uuid()).bind(org_id).execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ai_review_rule (repo_id, enabled, trigger_mode, synthesizer_model,
+                token_budget, follow_up_tasks, auto_fix_categories)
+             SELECT id, id <> $3, 'tags', 'test', 1000, true, ARRAY['correctness'] FROM repository
+             WHERE id IN ($1, $2, $3)",
+        )
+        .bind(repo_id.as_uuid()).bind(unconfigured.as_uuid()).bind(disabled.as_uuid())
+        .execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(
+            "DROP FUNCTION ai_review_current_process_policy(UUID, TEXT[], UUID, INTEGER, TEXT);
+             DROP FUNCTION ai_review_selected_process(UUID, TEXT[])",
+        ).execute(&mut *tx).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../db/changelogs/0284-ai-review-process-fix-policy.sql"))
+            .execute(&mut *tx).await.unwrap();
+
+        let overrides: std::collections::HashMap<Uuid, serde_json::Value> = sqlx::query_as(
+            "SELECT process.repo_id, history.config->'policy'
+             FROM ai_review_process process JOIN ai_review_process_history history
+                  ON history.process_id = process.id AND history.version = process.version
+             WHERE process.repo_id IN ($1, $2, $3)",
+        )
+        .bind(repo_id.as_uuid()).bind(unconfigured.as_uuid()).bind(disabled.as_uuid())
+        .fetch_all(&mut *tx).await.unwrap().into_iter().collect();
+        assert_eq!(overrides, std::collections::HashMap::from([
+            (repo_id.as_uuid(), serde_json::json!({"follow_up_tasks": true, "auto_fix_categories": ["correctness"]})),
+            (disabled.as_uuid(), serde_json::json!({"follow_up_tasks": false, "auto_fix_categories": ["correctness"]})),
+        ]));
+        tx.rollback().await.unwrap();
     }
 }

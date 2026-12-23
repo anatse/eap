@@ -2110,7 +2110,15 @@ export type AiReviewBlock =
   | { type: "parallel"; blocks: AiReviewBlock[] }
   | { type: "branch"; cases: { condition: AiReviewCondition; block: AiReviewBlock }[]; default: AiReviewBlock };
 
+export type AiReviewCategory = "correctness" | "security" | "tests" | "performance" | "style" | "other";
+
+export interface AiReviewProcessPolicy {
+  follow_up_tasks: boolean;
+  auto_fix_categories: AiReviewCategory[];
+}
+
 export interface AiReviewProcess {
+  policy: AiReviewProcessPolicy;
   preflight?: { image: string; tasks: string[] } | null;
   id: string;
   tag: string;
@@ -2126,6 +2134,7 @@ export interface AiReviewProcess {
 }
 
 export interface AiReviewProcessInput {
+  policy: AiReviewProcessPolicy;
   preflight?: { image: string; tasks: string[] } | null;
   tag: string;
   stages: AiReviewProcessStage[];

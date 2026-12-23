@@ -105,8 +105,6 @@ async fn fire(fixture: &Fixture, topic: &str, payload: serde_json::Value) -> Han
         check_runs: &check_runs,
         merge_requests: fixture.state.merge_requests.as_ref(),
         git_backend: fixture.state.git_backend.as_ref(),
-        metadata: fixture.state.metadata.as_ref(),
-        organizations: fixture.state.organizations.as_ref(),
     };
     handle(&deps, topic, &serde_json::to_vec(&payload).unwrap()).await
 }
@@ -157,6 +155,7 @@ async fn process_tag_dispatches_without_repo_rule_and_repeated_push_keeps_one_id
     let rules = PostgresAiReviewRuleRepository::new(f.pool.clone());
     let process = rules
         .save_process(metadata::AiReviewProcessConfig {
+            policy: Default::default(),
             preflight: None,
             org_id: Some(f.org_id.as_uuid()),
             repo_id: None,
